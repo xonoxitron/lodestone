@@ -1,0 +1,55 @@
+# LODESTONE 2 GB Small-Pod Configuration (PodProfile::Small2Gb)
+# Hardware envelope: 2 vCPU / 2 GB RAM
+# Enforced PodBudget ceilings:
+#   - tokio_worker_threads = 2, max_external_procs = 1, serialize_heavy_stages = true
+#   - GOMEMLIMIT = 700 MiB, GOGC = 50, pod_max_rps = 10.0, ai_window_budget = 20.0
+#   - SQLite cache_size = -4000 KiB, mmap_size = 0, read_conns = 2
+#   - max_assets_per_program = 5_000, max_nuclei_templates_per_batch = 150
+#   - max_chaos_zip_bytes = 25 MiB
+#   - Tier 0 (EV/Bandit/Knapsack/STADS) + Tier 1 (Pure-Rust LeJEPA/MPC/Venn-Abers) CPU-only
+
+profile = "2gb"
+data_dir = "./lodestone-data"
+
+[shard]
+index = 0
+total = 1
+
+[ecosystem]
+# Auto-discovers LODESTONE_SUITE_ROOT, BORESIGHT_DATA_DIR, BORESIGHT_DB, and bounty-studio.mjs by default.
+# Uncomment to pin explicit paths:
+# suite_root = "/opt/lodestone-suite"
+# boresight_data_dir = "/var/lib/boresight/data"
+# boresight_db = "/var/lib/boresight/data/boresight.db"
+# bounty_studio_cli = "/opt/lodestone-suite/bounty-report-studio/cli/bounty-studio.mjs"
+caplock_wrap_addr = "127.0.0.1:8788"
+
+[scope]
+enable_bounty_targets_data = true
+enable_chaos_public = true
+enable_disclose_io = true
+local_fixture_paths = []
+sync_interval_secs = 1800
+paid_bounty_only = false
+
+[valuation]
+explore_mode = "thompson"
+bandit_seed = 1215505926167658497
+scheduling_window_secs = 30.0
+
+[ai]
+# Strict Tier 0 + Tier 1 CPU-only on 2 GB pods (zero external model weights required)
+enable_tier15_laya = false
+laya_endpoint = "http://127.0.0.1:8081"
+enable_tier2_asmie = false
+allow_remote_tier3 = false
+lejepa_seed = 5498686485099138894
+
+[runtime]
+ui_bind = "127.0.0.1:8420"
+ui_read_only = false
+watchdog_poll_ms = 1000
+cycle_interval_secs = 60
+pause_on_start = false
+# MUST remain false in production (loopback simulation is strictly for offline demos/tests)
+allow_loopback_sim = false

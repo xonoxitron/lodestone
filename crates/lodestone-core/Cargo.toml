@@ -1,0 +1,43 @@
+[package]
+name = "lodestone-core"
+description = "Core DTOs, RFC 8785 JCS/Merkle, FIDES IFC, Hypothesis FSM, SSRF/DNS guards, and shared traits for LODESTONE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+hmac.workspace = true
+idna.workspace = true
+ipnet.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+ryu-js.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

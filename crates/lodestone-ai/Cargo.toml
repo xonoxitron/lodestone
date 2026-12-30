@@ -1,0 +1,32 @@
+[package]
+name = "lodestone-ai"
+description = "Pure-Rust LeJEPA+SIGReg world model, 3-head MPC planner, Laya System-1 heads, Venn-Abers calibration, ASMIE/LLM adapters, and tiered decision router"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+blake3.workspace = true
+hex.workspace = true
+lodestone-core.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+proptest.workspace = true
+tempfile.workspace = true

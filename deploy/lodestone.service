@@ -1,0 +1,66 @@
+[Unit]
+Description=LODESTONE Autonomous Attack-Surface Monitoring & Verification Daemon
+Documentation=https://github.com/xonoxitron/lodestone
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lodestone
+Group=lodestone
+WorkingDirectory=/var/lib/lodestone
+StateDirectory=lodestone
+StateDirectoryMode=0750
+ConfigurationDirectory=lodestone
+ConfigurationDirectoryMode=0750
+
+# Optional environment file for read-only feed keys (e.g. PDCP_API_KEY, CHAOS_KEY, LODESTONE_SUITE_ROOT)
+EnvironmentFile=-/etc/lodestone/lodestone.env
+Environment=RUST_LOG=info,lodestone=info
+
+# Default to the recommended 4 GB pod profile; swap to pod-2gb.toml or pod-8gb.toml to match host RAM
+ExecStart=/usr/local/bin/lodestone --config /etc/lodestone/pod-4gb.toml daemon
+
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+KillSignal=SIGINT
+TimeoutStopSec=30s
+
+# Cgroup v2 resource ceilings matching PodProfile::Standard4Gb (adjust for 2G / 8G pods)
+MemoryAccounting=yes
+MemoryHigh=3200M
+MemoryMax=4G
+MemorySwapMax=0
+CPUAccounting=yes
+CPUQuota=200%
+TasksMax=256
+LimitNOFILE=8192
+
+# Strict systemd sandboxing & least privilege
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @module @raw-io @obsolete
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0027
+ReadWritePaths=/var/lib/lodestone
+
+[Install]
+WantedBy=multi-user.target

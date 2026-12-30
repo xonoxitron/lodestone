@@ -1,0 +1,58 @@
+[package]
+name = "lodestone-app"
+description = "LODESTONE single-binary daemon, cgroup watchdog, CausalDeltaRouter, Axum+SSE local dashboard, 24-tool (19 core, 5 full) stdio MCP server, and CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "lodestone"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+http.workspace = true
+lodestone-ai.workspace = true
+lodestone-bridges.workspace = true
+lodestone-core.workspace = true
+lodestone-evidence.workspace = true
+lodestone-runner.workspace = true
+lodestone-scope.workspace = true
+lodestone-store.workspace = true
+lodestone-valuation.workspace = true
+owo-colors.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rand_core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

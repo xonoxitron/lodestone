@@ -1,0 +1,191 @@
+# LODESTONE (`v0.1.0`) — Complete Self-Contained AI-Agent Technical Reference (`llms-full.txt`)
+
+> Single-file, 100% source-verified technical manual for autonomous AI agents, security engineers, MCP clients, and researchers operating **LODESTONE** (`https://github.com/xonoxitron/lodestone`, Apache-2.0): a single-binary, pure-safe-Rust (`#![forbid(unsafe_code)]`), brokerless SQLite WAL autonomous attack-surface monitoring, quantitative prioritization, CPU-first LeJEPA+SIGReg/MPC/Conformal Risk Control, deterministic Blind `3x+1` verification, and zero-auto-submission coordinated vulnerability disclosure (CVD) workbench engineered for small rented Linux pods (`2 GB` / `4 GB` / `8 GB` RAM).
+
+- Fast index: `llms.txt` | Portable 3-Skill Suite: `skills/lodestone/SKILL.md`, `skills/lodestone-triage-and-steering/SKILL.md`, `skills/lodestone-collision-and-chains/SKILL.md` | Engineering contract: `AGENTS.md`
+- Deep docs: `docs/VISUAL_ARCHITECTURE.md`, `docs/MATHEMATICS.md`, `docs/MICRO_AI.md`, `docs/CHAOS_AND_SCOPE.md`, `docs/SMALL_POD_OPERATIONS.md`, `docs/ECOSYSTEM_INTEGRATION.md`, `docs/MCP_AND_AGENTS.md`, `docs/BENCHMARKS.md`, `docs/REFERENCES.md`, `docs/BRAND_AND_SEO.md`, `docs/adr/ADR-0001..0010`, `CITATIONS.bib`
+
+---
+
+## 1. Non-Negotiable Safety & Build Invariants
+
+1. **Zero Unsafe Code & Dependency Hygiene (`deny.toml`):** `#![forbid(unsafe_code)]` enforced across all `9` workspace crates. Pure-Rust TLS (`reqwest` + `rustls-tls`), pure-Rust compression (`flate2/rust_backend`, `zip/deflate-flate2`), pure-Rust X.509 (`x509-parser`), pure-Rust RFC 8785 JCS (`ryu-js`). Banned crates: `openssl-sys`, `serde_yaml`, `chrono`, `libz-sys`, and any private/proprietary third-party catalogs. Zero-panic production lint gate (`-D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented`).
+2. **Fail-Closed Scope & SSRF Pinning:** Zero raw `reqwest::Client` in workspace. Public feeds use `FeedHttpClient` (`HardBlockOnlyResolver` + `redirect::Policy::none()`, HTTPS enforced when `!allow_loopback_sim`). Target probes use `ScopedHttpClient` (`PinnedScopeResolver` + `redirect::Policy::none()`) or in-process RFC 9110 HTTP + `CONNECT` `ScopeEgressProxy` (`127.0.0.1:0`, constant-time 256-bit `Proxy-Authorization`, upstream auth stripping, single-lookup 100%-RRset DNS pin, dual GCRA). `allow_loopback_sim` defaults to `false` everywhere outside isolated `demo`/tests.
+3. **Compile-Time FIDES/CaMeL IFC (`lodestone-core::ifc`):** All external target responses enter wrapped in `Untrusted<T>` (no `Deref`/`AsRef<str>`/`Into<String>`), pass through deterministic `declassify_http_response` + `TarpitGuard`, preserve monotone `FidesLabel::join` (`Confidentiality::max`, `Integrity::min`), and are gated by `CapabilitySinkPolicy::evaluate_sink` before any sink.
+4. **Zero Automated Exploitation & Zero Automated Submission (`ZERO_AUTO_SUBMISSION_ENFORCED = true`):** Zero exploit payloads and zero bug bounty platform submission HTTP calls or credentials anywhere in the workspace. Every corroborated finding requires a validated `OracleProofReceipt` (`>= 2/3` strict-majority positive replays + rejected negative control + `SecretRedactor` scrubbed recipe) and halts strictly at `FindingStatus::PendingHumanReview` after offline `bounty-report-studio` packaging.
+5. **Final Verified `--release` Performance Envelope (`x86_64` Linux, Pure Safe Rust, `885 / 885` Tests PASS in Debug & `--release`, Release Binary `18.58 MiB` / `19,479,704` B):**
+   - Hardened `2 GB` Docker Cgroup v2 (`lodestone:local`, `118.01 MiB` image): kernel `memory.peak` = **`7.64 MiB`** (`daemon --max-cycles 1`, `0.37%` of `2,048 MiB`), **`10.70 MiB`** (`bench --json`), **`24.91 MiB`** (full `demo --json`, `1.22%` of `2,048 MiB`).
+   - Host 3-run medians (`./target/release/lodestone bench --json`): Tier-0+1 steady RSS **`10.02 MiB`** (`<= 50 MiB` budget; Docker `9.82 MiB`), `10,000`-job Knapsack **`0.65 ms`**, LeJEPA forward (`109,711` params) **`51.48 us`**, LeJEPA 64-batch update **`6.24 ms`**, Whittle **`29.16 ns/asset`**, Dinic Min-Cut **`243.48 us`**, F1 Competition Race **`220.57 us/asset`**, F2 Posture Drift **`12.44 us/snapshot`**, F3 Blast-Radius **`78.53 us/query`**, F4 EIG-Policy **`17.39 us/asset`**, F5 Shapley+Cluster **`186.20 us/graph`**, F6 ONS e-Value+e-CUSUM **`926.96 ns/probe`**.
+
+---
+
+## 2. Flat Star 9-Crate Workspace Architecture
+
+Every library crate (`2`..`8`) depends strictly on `lodestone-core` and ZERO peer library crates; `lodestone-app` is the sole binary integrator.
+
+1. **`crates/lodestone-core`** (`10` modules: `error`, `jcs`, `redact`, `ifc`, `hypothesis`, `gatekeeper`, `calibration_dto`, `net_guard`, `shard`, `types`):
+   - `gatekeeper.rs`: Fail-closed 7-invariant `BehavioralGatekeeper` (Zero-Auto-Submit, FIDES/CaMeL, Hard Scope/Shard/Policy, Tarpit, Loop `A->A->A` & Oscillation `A->B->A->B`, Step/Window/Spend Caps, Goal Alignment), non-overridable `GatekeeperPolicy` (`allow_llm_override = false`, `enforce_zero_auto_submit = true`), `GatekeeperActionKind` (`8`), `DerailmentReason` (`15`), `GatekeeperVerdict` (`6`), `BehavioralTelemetry`, domain-separated JCS+BLAKE3 hash-chained `GatekeeperReceipt` + `verify_receipt_chain`.
+   - `net_guard.rs`: IPv4/IPv6/IMDS/NAT64/6to4/Teredo/RFC-1918/CGNAT/`192.88.99.0/24`/`::ffff:0:0:0/96`/`fec0::/10` hard-blocks, `parse_ambiguous_ipv4_literal` (decimal/octal/hex/shorthand), IDNA UTS#46 homoglyph & zone-ID checks, URL path-evasion hygiene (`%2e`/`%2f`/`%5c`/`%00`/`//`), `FeedHttpClient`, `ScopedHttpClient`, `read_http_body_bounded`.
+   - `ifc.rs`: `FidesLabel` (`Confidentiality`, `Integrity`, `DataProvenance`), `FidesLabel::trusted_policy`, `FidesLabel::join`, `SinkKind` (`HttpProbeTarget`, `SubprocessArg`, `PolicyExport`, `McpFileWrite`, `Tier2LlmPrompt`, `CvdDossierLeaf`), `CapabilitySinkPolicy::evaluate_sink`, `Trusted<T>`, `Untrusted<T>`, `Declassified<T>`, `declassify_http_response`, `TarpitGuard`, `nonce_fence_untrusted`.
+   - `hypothesis.rs`: `HypothesisLedger` FSM (immutable terminal states, iterative DFS cycle detection in `link_parent`, per-hypothesis probe budget), `OracleProofReceipt` (`#[serde(try_from = "RawOracleProofReceipt")]`, `verify_invariants()`, `MAX_ORACLE_POSITIVE_ATTEMPTS = 10`, strict majority `2*p > n`), `ProbeAction` (`12` closed defensive actions).
+   - `jcs.rs`: Direct `JcsSerializer` (`MAX_JCS_DEPTH = 128`, non-finite `f32`/`f64` rejection, `ryu-js`, UTF-16 key sort with `< 0xEE` ASCII fast-path), RFC 6962 Merkle v2 (`merkle_root_v2_blake3`/`sha256`), `SYNC_DELTA_SIG_DOMAIN` (`b"lodestone.sync-delta.sig/v1\0"`), `SYNC_BUNDLE_SCHEMA` (`"lodestone.sync-delta/v1"`), `canonical_finding_key`, `deterministic_graph_node_id`.
+   - `calibration_dto.rs`: Zero-alloc `tag_skeleton_simhash64` (`ShingleRing` + `SplitMix64(FNV-1a)`), `OriginBaseline::matches_soft_404`, `AuthProfile` (`Zeroizing`), `VennAbersInterval::from_bounds`, `CalibrationMetrics` (incl. `crc_threshold`, `crc_target_alpha`, `crc_empirical_risk`), `StoppingDecision`, `DuplicateRiskScore`, `ChainFinding`, `SyncDeltaBundle`.
+   - `redact.rs`: Linear-time `SecretRedactor` (all `Authorization`/`Proxy-Authorization` schemes, sensitive API/CSRF/session headers, cookies, PEM/OpenSSH/PGP keys, URIs, JWTs) + `sanitize_ansi_cwe150`.
+   - `shard.rs`: Lamping & Veach Jump Consistent Hash (`ShardConfig` with `TryFrom`, `owns_asset`, zero-alloc `shard_key_for_asset`).
+   - `types.rs`: `Platform` (`9`), `AssetKind` (`9`), `DeltaEventKind` (`21`), `Stage` (`8`), `PodProfile` (`3`) & `PodBudget`, `FindingStatus` (no auto-submitted variant), `OamEntityKind` (`13`), `OamRelation` (`14`), `is_valid_oam_relation`.
+2. **`crates/lodestone-scope`**: `CompiledScopeAst` (`HashMap` + `WildcardTrie` + `BitRadixTrie`, URL prefix exclusion enforcement, `evaluate_connect_target`, PSL rejection, bidirectional CIDR/IMDS overlap), `9` `ScopeConnector`s + RFC 9116 `SecurityTxtFetcher`, zero-key `ChaosPublicDatasetConnector` (canonical LE `64 MiB` `seen_hashes_zblob`, `100x` zip-bomb & dirty-line guards, post-parse ETag commit), `export_caplock_toml` & `export_lazarus_allow_txt` + HMAC-SHA256 `allow.sig` (`O_CREAT|O_EXCL` atomic writes).
+3. **`crates/lodestone-valuation`** (`10` modules): `EvScorer` (`21` `DeltaEventKind`s), `ContextualBandit` (discounted Beta-Gamma `gamma=0.985` + `24x24` direct Cholesky SPD + log-USD `y_resid` + ACI CRDT merge), `WhittleRescanIndex` (Mate et al. `arXiv:2007.04432` exact `O(1)` closed-form + conjugate Beta learning), `RarityExplorationEngine` (6-facet Good-Turing/Laplace surprisal + Dirichlet-Multinomial combo novelty + crowding neglect, `[1.0, 4.0]` multiplier), `ValuePerStepPlanner` (`VoS` + `erfcx` Wald/SPRT reachability + `StepPlanDecision`), `LagrangianKnapsackScheduler` (`20/10/70` + `SchedulerScratch` + per-program RPS cap + complementary-slackness shadow price), `OptimalStoppingTracker` (STADS Good-Turing/Chao1 `128`-slot + `256 B` `overflow_sketch`), `TransferPriorEngine` (`<= 4,096` `R^64` k-NN + `DuplicateRiskScore`), **Frontier 1 `CompetitionEngine`** (`competition.rs`: sub-critical Hawkes `alpha/beta <= 0.95` + adaptive 8-point Gauss-Legendre Weibull-Hawkes survival + Empirical-Bayes Gamma-Exponential right-censored SLA liquidity & `ZombieProgramVerdict`), **Frontier 4 `ExpectedInformationGainPlanner` & `RolePolicyMatrixSolver`** (`eig_policy.rs`: Lindley Shannon `EIG_ROI` + per-program passive RBAC/ABAC/BOLA tensor & `TestAccountRoiPlan`), **Frontier 6 `HypothesisEProcess`, `FleetEbhController` & `ComplianceStressMartingale`** (`e_value.rs`: dual ONS betting-score Ville test martingales, Wang-Ramdas fleet e-BH `FdrCertificate`, and Page e-CUSUM origin stress detector).
+4. **`crates/lodestone-ai`**: Pure-safe-Rust `LeJepaWorldModel` (`R^160->R^64`, `109,711` params, `M=32`/`K=17` SIGReg angle-addition, transposed 4-batch GEMM, `TrainScratch`, `PriorityFenwick`, atomic AdamW, CRC32 `LDSTJEPA` checkpoints), `JepaMpcPlanner` (batched-12 3-head bootstrapped MPC), `VennAbersCalibrator` (`W=256` PAVA), `ConformalRiskController` (Split CRC `arXiv:2208.02814` + Online Conformal PID `arXiv:2307.16895`), `CalibrationScorecard` + `AutoDemotionGuard`, `NativeJepaLayaDecider`, loopback `HttpLayaSystemOneDecider`, optional `AsmieCliBackend`, loopback `OpenAiCompatBackend`, opt-in `FrontierApiBackend` (`OpenAi`, `Anthropic`, `Gemini`, `OpenAiCompatible`; HTTPS-only, `Zeroizing` keys, `SecretRedactor` egress scrubbing) & `AdaptiveTierSelector` (`VoE` local-first routing + per-tier Brier auto-demotion), `DeterministicFallbackBackend`, `TieredDecisionRouter`.
+5. **`crates/lodestone-store`**: Dedicated OS-thread SQLite WAL single-writer actor + `spawn_blocking` read-only pool (`query_only=ON`), `24` tables (`CURRENT_SCHEMA_VERSION = 2` with `EXPLAIN QUERY PLAN`-verified covering indexes), resumable `work_units` lease/dead-letter engine (`max_attempts=3`, immutable terminal states), `PASSIVE`/`TRUNCATE` checkpoints, `15`-table atomic MVCC RFC 6962 Merkle v2 + Ed25519 ACI CRDT sync (`DeltaBundleExporter`/`DeltaBundleImporter`, `serde_bytes_b64`).
+6. **`crates/lodestone-runner`** (`12` modules): RFC 9110 HTTP + `CONNECT` `ScopeEgressProxy` (`127.0.0.1:0`, constant-time 256-bit `Proxy-Authorization`, upstream auth stripping, 100%-RRset DNS pin), `DualGcraLimiter` + `BackoffController`, `TokioCommandExecutor` (`read_line_capped` `1 MiB`, `GOMEMLIMIT`/`GOGC`), `TargetFootprintClassifier` (`8` auth surfaces, `12` auth mechanisms, `0`/`1`/`2` test accounts) & 4-lane `BatchLanePartitioner`, passive inventory + `DnsGateStage` + `AsnMapEnricher` + `TelemetryIngestStage`, C2SP `StaticCtMonitor`, offline `ArtifactDiffEngine`, `PassiveExcavator`, `BaselineCalibrator`, `DanglingRecordAnalyzer`, `AuthResponseDiffer`, **Frontier 2 `PostureDriftEngine`** (`posture_drift.rs`: 6-axis monotone security-posture lattice, zero raw cookie values, JSD, closed-form 16-bin 1D Wasserstein-1 EMD, `SimHash64` shift, and Page-Hinkley slow-drift "boiling-frog" detector).
+7. **`crates/lodestone-evidence`** (`9` modules): `BlindOracleVerifier` (`3..=10` strict-majority positive + `1x` negative-control via `ScopedHttpClient`, unauthorized `Host`-header override rejection), verdict-stripped `BlindCritic`, redacted `ReproRecipe`, `FindingStormBreaker` (`50`/host, `25`/program+rule, OOM-safe), `CollisionAvoidanceEngine` (5-axis prior-art collision + 4 non-colliding pivot strategies), `seal_evidence_bundle`/`verify_evidence_bundle` (`lodestone.evidence-bundle/v1`, `pinned_pubkey_verified`), `ChainGraph` (`17` `CapabilityTag`s, Pareto-hop capability-automaton Dijkstra, PSL+SaaS `org_boundary_key`, `O(F)` org hubs, `BayesianRiskPropagator` Noisy-OR BAG, `ChokePointMinCutAnalyzer` Dinic Max-Flow/Min-Cut + `RemediationCutPlan`, `export_oam_json` `lodestone.oam-graph/v1`), OASIS SARIF 2.1.0 (`shell_single_quote`), `CvdHandoffPipeline` (`bounty-report-studio` 6-step offline packaging halting at `PendingHumanReview`), **Frontier 3 `BlastRadiusCorrelator`** (`blast_radius.rs`: FIDES public-only `O(k log P)` cross-program inverted index + IDF cosine affinity + portfolio vendor `HHI`, 4 mandatory safety attestations, zero cross-program leakage), **Frontier 5 `ShapleyChainAttributor` & `RootCauseClusterer`** (`shapley_cluster.rs`: exact Gray-code `|N| <= 12` & stratified antithetic MC `13 <= |N| <= 128` Shapley values + Grabisch-Roubens synergy + 5-signal per-program root-cause CVD consolidation preventing self-duplicates).
+8. **`crates/lodestone-bridges`**: `EcosystemRegistry::doctor()` (concurrent `tokio::join!`) across the `11` public optional sibling suite adapters (`BoresightBridge` + `BoresightChaosSeeder` `SQLITE_OPEN_READ_ONLY` canonical LE `seen_hashes_zblob`, `CaplockBridge`, `AsmieBridge`, `LazarusBridge`, `LazarusGymModelDiscovery`, `IronforgeBridge`, `ShearwallBridge`, `CaissonBridge`, `BulkheadBridge` `--ebpf-mode userspace`, offline-only `MetamorphBridge`, `BountyStudioBridge`).
+9. **`crates/lodestone-app`**: Single `lodestone` binary (`LodestoneConfig` incl. `[ai.frontier]`, unified `ControlPlaneSnapshot` + `FrontiersSnapshot` + `SteeringController` + `AlertEngine` + `SessionRegistry`, `75%`/`85%`/`92%` cgroup v2/v1 watchdog, daemon + `CausalDeltaRouter`, 6-tab CLI `lodestone tui` on `crossterm 0.29`, `57.7 KB (< 60 KB)` 6-tab loopback Axum + SSE UI (`14` routes incl. `GET /api/frontiers`), `24`-tool stdio MCP `2025-11-25` server (`19` core / `5` full), `27` top-level / `47` leaf CLI, zero-network `demo`, `bench`).
+
+---
+
+## 3. Complete CLI Grammar (`27` Top-Level Subcommands / `47` Leaf Commands)
+
+### Top-Level & Global Flags
+
+- **Global flags** (accepted before OR after any subcommand):
+  - `--config <PATH>` (`env: LODESTONE_CONFIG`): Declarative `lodestone.toml` path.
+  - `--json`: Emit machine-readable JSON on `stdout` (tracing logs go to `stderr`).
+  - `--no-color`: Disable ANSI terminal colors.
+  - `--data-dir <DIR>` (`env: LODESTONE_DATA_DIR`): Override persistent SQLite/artifact directory.
+  - `--shard-index <N>` (`env: LODESTONE_SHARD_INDEX`): Fleet shard index (`0 <= index < total`).
+  - `--shard-total <M>` (`env: LODESTONE_SHARD_TOTAL`): Total fleet shards (`>= 1`).
+- **Top-level-ONLY flag (MUST appear BEFORE the subcommand):**
+  - `--profile <2gb|4gb|8gb>` (`env: LODESTONE_PROFILE`): Override `PodProfile`. Intentionally NOT `global = true` so it never collides with `lodestone mcp --profile <core|full>` (e.g. run `lodestone --profile 2gb init`, NOT `lodestone init --profile 2gb`).
+
+### All `27` Top-Level Subcommands (`47` Leaf Commands) & Deterministic Exit Codes
+
+| # | Command & Flags | Behavior / Exit Codes |
+| :-: | :--- | :--- |
+| 1 | `lodestone init [--out ./lodestone.toml] [--force]` | Scaffold validated TOML & initialize SQLite WAL schema v2 (`0` OK; non-zero if exists without `--force`). |
+| 2 | `lodestone doctor` | Inspect 16 PD CLIs + `massdns`, optional sibling suite tools, cgroup watchdog RAM %, and CVD readiness (`0`). |
+| 3 | `lodestone scope sync [--offline-only]` | Sync local/public scope feeds, persist diffs, cancel revoked `work_units` (`0`). |
+| 3b | `lodestone scope diff [--program ID] [--limit 30]` | List stored cryptographic scope diff events (`0`). |
+| 3c | `lodestone scope eval <TARGET> [--action active_safe\|passive\|authorized_auth_diff\|whitebox_repo]` | Fail-closed `CompiledScopeAst` decision (**exit `0` = Allow, exit `2` = Deny**). |
+| 3d | `lodestone scope export --program <ID> --out-dir <DIR>` | Compile verified `caplock.toml` & `L.A.Z.A.R.U.S.` `allow.txt` (+ optional HMAC `allow.sig`) (`0`). |
+| 4 | `lodestone chaos sync [--dry-run] [--fixture PATH]` | Zero-key conditional sync against Chaos `index.json` + streaming `.zip` diff (gated by `scope.enable_chaos_public` on live runs) (`0`). |
+| 4b | `lodestone chaos diff [--program ID] [--limit 30]` | Show Chaos subdomain delta events (`0`). |
+| 4c | `lodestone chaos status` | Show tracked Chaos program watermarks & hash counts (`0`). |
+| 4d | `lodestone chaos seed-boresight [--handle H]` | Cold-start seed canonical LE `seen_hashes_zblob` read-only from `boresight` `.txt.gz` files (`0`). |
+| 5 | `lodestone rank [--limit 20]` | Rank targets by `EV_0`, Rarity, Whittle urgency, `ValuePerStep (VoS)`, Bandit utility, Knapsack slice & transfer priors (`0`). |
+| 6 | `lodestone scorecard [--fdr]` | Show Brier, BSS, 10-bin ECE, CRC (`crc_threshold`/`crc_target_alpha`/`crc_empirical_risk`), STADS `pod_hours_saved`, `auto_demoted`; `--fdr` appends Frontier 6 Wang-Ramdas fleet e-BH `FdrCertificate` + Page e-CUSUM `ComplianceStressSummary` (`0`). |
+| 7 | `lodestone run [--cycles 1]` | Execute bounded autonomous scheduling cycles and exit cleanly (`0`). |
+| 8 | `lodestone daemon [--with-ui] [--max-cycles N]` | Run long-lived daemon with cgroup watchdog and optional loopback Axum UI (`0`). |
+| 9 | `lodestone replay --dir <FIXTURE_DIR>` | Deterministically replay offline scope fixtures through AST, diff, valuation & Tier-1 AI (`0`). |
+| 10 | `lodestone sync export [--since 0] --out <FILE>` | Export signed `lodestone.sync-delta/v1` RFC 6962 Merkle v2 + Ed25519 CRDT bundle (`0`). |
+| 10b | `lodestone sync import <BUNDLE> --pubkey <64_HEX>` | Strictly verify & atomically CRDT-merge a peer delta bundle (`0`). |
+| 10c | `lodestone sync status` | Show shard assignment (`index/total`), local sync sequence & peer cursors (`0`). |
+| 11 | `lodestone findings list [--program ID] [--limit 50]` | List secret-redacted persisted findings newest-first (`0`). |
+| 11b | `lodestone findings show <FINDING_KEY>` | Show secret-redacted details & verification receipt (`0`). |
+| 11c | `lodestone findings chains [--program ID] [--oam]` | Synthesize compound `ChainGraph` chains, Bayesian Noisy-OR risk, Dinic Min-Cut `RemediationCutPlan`, and optional OWASP OAM JSON (`0`). |
+| 11d | `lodestone findings cluster [--program ID]` | Compute Frontier 5 exact/MC Shapley chain attributions, Grabisch-Roubens synergy & 5-signal consolidated root-cause CVD clusters preventing self-duplicates (`0`). |
+| 12 | `lodestone verify-evidence <BUNDLE> [--pubkey 64_HEX]` | Independently verify `lodestone.evidence-bundle/v1` offline (`0` valid; non-zero tamper/key mismatch). |
+| 13 | `lodestone export --format <sarif\|policy\|cvd> [--program ID] [--finding-key KEY] --out <PATH>` | Export OASIS SARIF 2.1.0, sibling policies, or offline `bounty-report-studio` CVD package (`0`). |
+| 14 | `lodestone ui [--bind 127.0.0.1:8420] [--read-only]` | Launch `57.7 KB (< 60 KB)` 6-tab loopback-only Axum + SSE console (`14` routes incl. `GET /api/frontiers`, `POST /api/steer`, `0o600` `ui-session.csrf`). |
+| 15 | `lodestone tui [--once] [--plain] [--refresh-ms 1000] [--attach URL] [--csrf-token HEX] [--tab 1..6] [--width W] [--height H]` | Launch 6-tab interactive Terminal TUI (`crossterm 0.29`, CWE-150 sanitized, loopback-only `--attach` without opening local SQLite, live steering). |
+| 16 | `lodestone steer <action>` (`10` leaves) | Gatekeeper-audited per-bounty steering: `pause`, `resume`, `boost --multiplier M [--pin-fast-lane]`, `unstick [--no-requeue-dead-letters] [--no-reset-backoff]`, `set-rps --max-rps R` (alias `rps`), `focus --mode <all\|rare_corners_first\|fresh_deltas_only\|credentialed_only>`, `mute-asset --asset A [--unmute]`, `provision-accounts --roles 0..2 [--asset A] [--label L]... [--expires-at-unix T]` (alias `accounts`), `pivot --source-id ID`, `emergency-halt --reason R` (all take `--program ID`). |
+| 17 | `lodestone alerts [--severity critical\|warn\|info] [--program ID]` | Inspect prioritized `AlertEngine` alerts (`9` kinds) with 1-click/CLI remediation hints (`0`). |
+| 18 | `lodestone footprint [--fixture PATH]` | Classify passive auth footprints (`8` surfaces / `12` mechanisms) & partition shard targets into 4 parallel execution lanes (`0`). |
+| 19 | `lodestone collision [--finding-key K \| --program P --hypothesis-id H \| --program P --title T --target U [--cwe C] [--component K]]` | Evaluate 5-axis prior-art duplicate collision & propose ranked non-colliding pivots (`0`). |
+| 20 | `lodestone gatekeeper` | Inspect `BehavioralGatekeeper` policy, tripwire counters (`rerouted_loops`, `halted_budget`, etc.), and BLAKE3 receipt-chain validity (`0`). |
+| 21 | `lodestone race [--program ID]` | Evaluate Frontier 1 Hawkes/Weibull First-Mover Duplicate-Race half-lives, urgency & Empirical-Bayes zombie SLA liquidity (`0`). |
+| 22 | `lodestone drift [--program ID]` | Inspect Frontier 2 passive 6-axis security-posture lattice regressions, JSD/Wasserstein-1 & Page-Hinkley boiling-frog drift (`0`). |
+| 23 | `lodestone blast-radius [--program ID]` | Run Frontier 3 FIDES public-only cross-program authorized blast-radius correlation & portfolio vendor `HHI` (`0`). |
+| 24 | `lodestone policy-matrix [--program ID]` | Audit Frontier 4 multi-hypothesis Shannon `EIG_ROI` plans, passive role-policy anomalies & marginal test-account ROI (`0`). |
+| 25 | `lodestone mcp [--profile core\|full] [--workspace-root .]` | Start async stdio JSON-RPC 2.0 MCP `2025-11-25` server (`19` read-only `core` / `24` `full` tools). |
+| 26 | `lodestone demo [--out-dir ./lodestone-out/demo]` | Run 100% zero-network E2E showcase across all 8 library crates, loopback twin & all 6 SOTA Frontier engines (`0`). |
+| 27 | `lodestone bench` | Measure Tier-0+1 `VmRSS`, 10k Knapsack, LeJEPA fwd/64-batch, Whittle, Dinic Min-Cut, and all 6 SOTA Frontier CPU latencies (`0`). |
+
+---
+
+## 4. Complete MCP `2025-11-25` Wire Contract (`19` Core / `24` Full Tools)
+
+- **Handshake:** Client sends `initialize` (`protocolVersion: "2025-11-25"`), then optional `notifications/initialized`. Any `tools/list` or `tools/call` before `initialize` returns JSON-RPC `-32600`.
+- **Framing & Error Codes:** Async non-blocking Tokio stdio auto-detecting NDJSON or incremental chunked `Content-Length: <N>\r\n\r\n`; `MAX_MCP_FRAME_BYTES = 16 MiB`; `MAX_MCP_HEADER_LINE_BYTES = 8 KiB`; `MAX_MCP_HEADER_LINES = 32`; `-32700` parse error, `-32600` pre-init/missing method/batch array/JSON primitives/`id: null`/composite ID, `-32601` unknown method/tool or tool disallowed by `core` profile, `-32602` depth `> 64`/NUL byte/missing param; list `limit` clamped to `1..=500`; `verify_evidence` blocks `.db*`/`lodestone-signing.key` (`16 MiB` cap); write tools enforce `CapabilitySinkPolicy::evaluate_sink(..., SinkKind::McpFileWrite)`.
+- **Core Profile (`19` read-only tools, `readOnlyHint: true`, `destructiveHint: false`):**
+  1. `doctor({})` -> `DoctorReport`
+  2. `scope_list({})` -> `{ count, programs[] }`
+  3. `scope_eval({ target: string, action?: "passive"|"active_safe"|"authorized_auth_diff"|"whitebox_repo" })` -> `ScopeDecision`
+  4. `chaos_status({})` -> Chaos program watermarks & hash counts
+  5. `rank_targets({ limit?: integer })` -> `{ count, rankings[] }` (`rank_targets_enriched`: Rarity, Whittle, ValuePerStep `VoS`, Collision)
+  6. `scorecard({})` -> `CalibrationMetrics`
+  7. `hypotheses_list({ program_id?: string, limit?: integer })` -> `{ count, hypotheses[] }`
+  8. `findings_list({ program_id?: string, limit?: integer })` -> `{ count, findings[], chains[], chain_analysis, zero_auto_submission_enforced: true }` (all findings scrubbed via `SecretRedactor` + Bayesian Noisy-OR & Dinic Min-Cut)
+  9. `verify_evidence({ bundle_path: string, expected_pubkey_hex?: string })` -> `BundleVerificationReport` (path ancestor-jailed to `--workspace-root`)
+  10. `sync_status({})` -> `{ shard_index, shard_total, current_sync_seq, peer_cursors[] }`
+  11. `alerts_list({ severity?: "critical"|"warn"|"info", program_id?: string })` -> `{ alerts[], alert_counts }`
+  12. `footprint_batch({ inputs?: TargetFootprintInput[] })` -> 4-lane `BatchPartitionPlan` + `sessions`
+  13. `collision_check({ finding_key? | (program_id + hypothesis_id) | candidate })` -> `{ assessment, advisory, non_colliding_pivots }`
+  14. `gatekeeper_status({})` -> `GatekeeperStatusSnapshot` (`policy`, `telemetry`, `receipt_chain_valid`, `recent_receipts`)
+  15. `competition_race({ program_id?: string })` -> `CompetitionRaceSummary` (Hawkes/Weibull half-lives, urgency & zombie SLA alerts)
+  16. `posture_drift({ program_id?: string })` -> `PostureDriftSummary` (6-axis posture lattice regressions, JSD/Wasserstein-1 & boiling-frog alerts)
+  17. `blast_radius_scan({ program_id?: string, finding_class?: string, facets?: LabeledFacet[] })` -> `BlastRadiusSnapshot` (`facets` capped `<= 500`, fail-closed FIDES Public+Declassified gate, portfolio `HHI`, `auto_submit_prohibited: true`)
+  18. `policy_matrix_audit({ program_id?: string })` -> `{ count, summaries[], passive_analysis_only: true, auto_submit_prohibited: true }` (per-program isolated EIG-ROI, role-policy anomalies & `TestAccountRoiPlan`)
+  19. `chain_shapley_cluster({ program_id?: string })` -> `ChainShapleyClusterSnapshot` (exact/MC Shapley reports, Grabisch-Roubens synergy & 5-signal consolidated root-cause CVD clusters, `auto_submit_prohibited: true`)
+- **Full Profile Additions (`5` local-only tools, `readOnlyHint: false`, `destructiveHint: false`, ZERO auto-submit):**
+  20. `scope_sync({ offline_only?: boolean })` *(default `true`)*
+  21. `chaos_sync({ dry_run?: boolean })` *(default `true`)*
+  22. `export_policy({ program_id: string, out_dir: string })` *(confined `out_dir`)*
+  23. `prepare_cvd_draft({ finding_key: string, out_dir: string })` *(confined `out_dir`, halts at `PendingHumanReview`)*
+  24. `steer_program({ action: SteeringAction, reason?: string })` *(Gatekeeper-audited live steering; returns BLAKE3 `GatekeeperReceipt`; refused `-32601` in `core`)*
+
+---
+
+## 5. Exact Mathematical Equations & Complexity Bounds
+
+1. **Tier-0 EV (`lodestone-valuation::ev`):**
+   `EV_0(p, a, s) = (V_prog(p, a) * M_delta(a, t) * R_surf(a) * P_tech(a) * p_hit_0(s)) / C_scan(p, a, s)`
+   with `M_delta = 1 + M_max * tanh(sum_e A_e * 2^(-dt_h / h_e) / M_max)` (`M_max = 6.0`, bounded in `[1.0, 7.0]`).
+2. **Hierarchical Bandit (`lodestone-valuation::bandit`):**
+   Discounted Beta-Gamma (`gamma = 0.985`, `rho = n / (n + 20)`) + direct `24x24` Cholesky SPD (`L L^T = lambda_r I + M`) on log-USD residual `y_resid = clamp(ln(realized / EV_0), -3, +3)` + ACI CRDT merge.
+3. **Collapsing-Bandit Whittle Rescan Index (`lodestone-valuation::whittle`, `arXiv:2007.04432`):**
+   Passive belief `b(dt) = pi_inf + (b0 - pi_inf)*(p11 - p01)^dt`, `pi_inf = p01 / (1 - p11 + p01)`; exact `O(1)` Whittle index `W(b; p01, p11, beta)` mapped via `M_whittle = 1 + 2 * W / (W + W_scale) in [1.0, 3.0]` (`~30 ns/asset`, `32 B`/asset state).
+4. **Primal-Dual Knapsack (`lodestone-valuation::knapsack`):**
+   4 pod dims (`CPU`, `Net`, `RAM <= 70%`, `AI`) + per-program RPS cap; `20%` Delta Fast-Lane (`m_delta >= 2.0`), `10%` Exploration Floor (highest `sigma`), `70%` EV Exploitation + spillover; `~0.7 ms` per `10,000` jobs.
+5. **STADS Optimal Stopping (`lodestone-valuation::stopping`, `arXiv:1803.02130`):**
+   `p_new = (f1 + 1)/(n + 2)`, `S_rem = f1 * max(f1 - 1, 0) / (2 * (f2 + 1))`, `C_hat = S_obs / (S_obs + S_rem + 1e-9)`, `VoI = V_prog * p_new * p_vuln * sqrt(1 - C_hat)`; stops when `n >= n_min` and (`VoI / dc < tau_stop * lambda_alt` or `consecutive_zero_novelty >= 6`).
+6. **Tier-1 LeJEPA + SIGReg + 3-Head MPC (`lodestone-ai::lejepa`, `mpc`, `arXiv:2511.08544`, `arXiv:2506.09985`):**
+   `E_phi: R^160 -> R^64`, `P_theta: R^64 x R^32 -> R^64`, `109,711` params, `M = 32` 1D unit sketches & `K = 17` Epps-Pulley nodes (`lambda_sig = 0.25`), 4 Native Laya heads on `[z_t; z_{t+1} - z_t; E_t]`, `Q_mpc(z_t, a_k) = (V_prag + beta_epist * sqrt(IG_epist)) / cost(a_k)` over `12` closed `ProbeAction`s.
+7. **Venn-Abers + Conformal Risk Control (`lodestone-ai::calibration`, `arXiv:1211.0025`, `arXiv:2208.02814`, `arXiv:2307.16895`):**
+   `W = 256` PAVA bounds `(p0, p1)`, `p_cal = p1 / (1 - p0 + p1)`, `u_va = |p1 - p0|`; Split CRC `lambda_hat = inf{lambda : (fp(lambda) + 1)/(n + 1) <= alpha}` + Online Conformal PID `I_{t+1} = rho I_t + (l_t - alpha)`, `lambda_{t+1} = clamp(lambda_t + eta(l_t - alpha) + k_I tanh(I_{t+1}/C_I), lo, hi)`; `AutoDemotionGuard` clamps AI weight to `0.25` if `BSS < -0.05` or `ECE > 0.15` over `n >= 64`.
+8. **Bayesian Noisy-OR BAG + Dinic Min-Cut (`lodestone-evidence::chains`, DOI `10.1109/TDSC.2011.34`, `arXiv:1510.02427`, `arXiv:2212.04326`):**
+   `P(v) = 1 - (1 - p_base(v)) * prod_{u in pa(v)} (1 - P(u) * p_uv)` (exact Kahn DAG / Knaster-Tarski cyclic fixed point); vertex-split `S -> T` Dinic's Max-Flow/Min-Cut (`O(E sqrt(V))`, `FLOW_INF` on structural nodes/edges, finite integer effort on remediable vertices) + counterfactual `Delta R(v) = sum_{t in T} [P_G(t) - P_{G\{v}}(t)]`.
+9. **Six Non-Overlapping SOTA Frontier Engines:**
+   - **F1 (`competition.rs`, Hawkes 1971):** Sub-critical recursive Hawkes (`alpha/beta <= 0.95`) + zero-heap adaptive 8-point Gauss-Legendre Weibull-Hawkes survival (`< 1e-10` accuracy) -> `P_first_mover`, `first_mover_half_life_hours`, `race_urgency_multiplier in [1.0, 3.5]`, plus Gamma-Exponential right-censored SLA liquidity `L_sla(p) = exp(-r * E[T_pay]) * p_resp` (`ActiveResponsive` / `SlowSlaDegraded` / `ZombieUnresponsive`).
+   - **F2 (`posture_drift.rs`, Page 1954):** 6-axis monotone partial-order lattice (`CSP`, `CORS`, `Cookie flags-only`, `Transport/Framing`, `API/Debug`, `Cache-Boundary`) + `JSD in [0, ln 2]` + closed-form 16-bin 1D `Wasserstein-1 in [0, 1]` + `SimHash64` Hamming + Page-Hinkley boiling-frog detector.
+   - **F3 (`blast_radius.rs`):** FIDES `Confidentiality::Public` + `Integrity >= Declassified` gate + pre-lowercasing `SecretRedactor` + `O(k log P)` 6-facet inverted index (`<= 200k` assets) + smooth IDF cosine affinity + portfolio `HHI in [0, 1]` + 4 mandatory per-opportunity isolation/safety flags.
+   - **F4 (`eig_policy.rs`, Lindley 1956):** Joint belief simplex `b in Delta^{H-1}` (`<= 32` hypotheses), Shannon `EIG(a; b) = H_2(b) - sum_o P(o|a,b) H_2(P(H|o,a,b)) >= 0`, compliance-weighted `EIG_ROI`, per-program `RolePolicyMatrixSolver` (`PrivilegeInversion`, `CrossTenantSymmetryGap`, `VerbMethodSymmetryGap`) + marginal `TestAccountRoiPlan`.
+   - **F5 (`shapley_cluster.rs`, Shapley 1953, Grabisch & Roubens 1999):** Exact `2^n` Gray-code (`|N| <= 12`, `< 1e-12` Efficiency/Symmetry/Dummy/Additivity) or BLAKE3-seeded `SplitMix64` stratified antithetic MC (`13 <= |N| <= 128`) Shapley attribution + dual Grabisch-Roubens synergy `I_ij^chain` + 5-signal per-program `RootCauseClusterer` greedy set-cover preventing self-duplicates.
+   - **F6 (`e_value.rs`, Grünwald et al. 2024, Waudby-Smith & Ramdas 2024, Wang & Ramdas 2022, Shin et al. 2023):** Dual ONS betting-score Ville test martingales (`E_t >= 1/alpha` -> `AwaitingOracle`, dual futility Ville bound -> `FutilityPrune`), Wang-Ramdas fleet e-BH `FdrCertificate` (`FDR <= alpha_fdr` under arbitrary dependence using stopping-time `E_t`), and Page e-CUSUM `ComplianceStressMartingale`.
+
+---
+
+## 6. SQLite Schema (`24` Tables, Schema v2), `[ai.frontier]` TOML, Pod Ceilings & Wire Formats
+
+- **All `24` `EXPECTED_TABLES` (`CURRENT_SCHEMA_VERSION = 2`):**
+  `schema_migrations`, `sync_sequence`, `programs`*, `scope_snapshots`, `delta_events`, `assets`*, `asset_snapshots`*, `artifact_snapshots`*, `stage_watermarks`*, `work_units`, `findings`*, `hypotheses`*, `hypothesis_edges`*, `graph_nodes`*, `graph_edges`*, `chaos_program_state`*, `stack_cwe_priors`*, `latent_prototypes`*, `calibration_telemetry`, `bandit_shard_stats`*, `bandit_state`, `jepa_checkpoints`*, `audit_log`, `sync_cursors`. (*`*` = `15` tables included in signed CRDT `lodestone.sync-delta/v1` snapshots.*)
+- **Opt-In `[ai.frontier]` TOML Configuration (`crates/lodestone-app/src/config.rs`, `lodestone-ai::frontier::FrontierApiConfig`):**
+  - Fails closed offline by default (`frontier = None`, `allow_remote_tier3 = false`, `allow_loopback_broker = false`, `strict_redact_egress = true`).
+  - Dual-gate invariant: `LodestoneConfig::validate()` rejects `[ai].allow_remote_tier3 = false` with `[ai.frontier].allow_remote_tier3 = true`; runtime enforces `effective = ai.allow_remote_tier3 && frontier.allow_remote_tier3`.
+  - Fields under `[ai.frontier]`: `provider` (`"openai" | "anthropic" | "gemini" | "openai_compatible"`), `model` (e.g. `"gpt-4o-mini"`, `"claude-sonnet-4-20250514"`, `"gemini-2.5-flash"`), `base_url_override` *(optional; rejects `?query`/`#fragment`)*, `api_key_env` (defaults: `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `LODESTONE_FRONTIER_API_KEY`, loaded into `Zeroizing<String>`), `allow_remote_tier3` (`false`), `allow_loopback_broker` (`false`, enables `http://127.0.0.1:8788` `caplock` without remote egress), `strict_redact_egress` (`true`), `max_tokens` (`512`), `timeout_secs` (`30`), `cost_per_1k_input_usd`, `cost_per_1k_output_usd`.
+- **`PodProfile::budget()` Ceilings:**
+  - `Small2Gb` (`pod-2gb.toml`): `2048 MiB`, `2` Tokio threads, `1` external proc, `serialize_heavy_stages=true`, `GOMEMLIMIT=700MiB/GOGC=50`, `10.0` RPS, `20.0` AI budget, SQLite `-4000 KiB` / `mmap=0` / `2` readers, `5k` assets/prog, `150` templates, `25 MiB` Chaos cap.
+  - `Standard4Gb` (`pod-4gb.toml`, recommended): `4096 MiB`, `2` Tokio threads, `2` external procs, `serialize_heavy_stages=true`, `GOMEMLIMIT=1100MiB/GOGC=60`, `25.0` RPS, `100.0` AI budget, SQLite `-8000 KiB` / `16 MiB mmap` / `2` readers, `20k` assets/prog, `400` templates, `50 MiB` Chaos cap.
+  - `Performance8Gb` (`pod-8gb.toml`): `8192 MiB`, `4` Tokio threads, `3` external procs, `serialize_heavy_stages=false`, `GOMEMLIMIT=1800MiB/GOGC=75`, `50.0` RPS, `300.0` AI budget, SQLite `-8000 KiB` / `16 MiB mmap` / `4` readers, `50k` assets/prog, `1,000` templates, `50 MiB` Chaos cap.
+- **Canonical Wire Schemas:**
+  - `lodestone.evidence-bundle/v1` (`EvidenceBundleV1`): JCS-canonicalized leaves, dual RFC 6962 Merkle v2 roots (BLAKE3 + SHA-256), inclusion proofs, Ed25519 `verify_strict`.
+  - `lodestone.sync-delta/v1` (`SyncDeltaBundle`): `SYNC_DELTA_SIG_DOMAIN` (`b"lodestone.sync-delta.sig/v1\0"`), base64 gzipped JCS JSONL (`<= 64 MiB` uncompressed), dual Merkle v2 roots, Ed25519 `verify_strict`.
+  - `lodestone.oam-graph/v1` (`OamGraphExport`): `13` `OamEntityKind`s, `14` `OamRelation`s validated by `is_valid_oam_relation`.
+  - `LDSTJEPA` v1 binary checkpoint: IEEE CRC32 verified before deserialization.
+- **Local Control Plane (`127.0.0.1:8420` Web UI & `lodestone tui`):** Rejects `!ip.is_loopback()`, enforces `Host`-port pinning in `{127.0.0.1, [::1], localhost}`, single-header constant-time `X-Lodestone-Csrf` + `Origin` + `Sec-Fetch-Site` (`403` in `--read-only`, `422` on Gatekeeper deny), `0o600` `ui-session.csrf` & `steering-state.json` (zero tokens on disk), `64 KiB` route body limits on `POST /api/steer` & `/api/sync/trigger`, unified security headers across all **`14` routes** incl. `Semaphore(16)` `/api/events` SSE and `GET /api/frontiers` (`57.7 KB < 60 KB` zero-CDN pure-DOM console); routes: `GET /`, `/api/{status,control-plane,alerts,scorecard,rankings,hypotheses,findings,frontiers,events}`, `POST /api/{pause,resume,sync/trigger,steer}`.
+
+---
+
+## 7. Optional 11-Tool Public Sibling Security Suite (Zero-Overlap Delegation)
+
+Auto-discovered under `LODESTONE_SUITE_ROOT` (`$SUITE_ROOT`), strictly delegating domain-exclusive work with zero rebuild in LODESTONE: `caplock` (`:8788` L7 capability/LLM proxy), `boresight` (`SQLITE_OPEN_READ_ONLY` CTI + canonical LE 2M Chaos `.txt.gz` seeder + H1 prior art), `bounty-report-studio` (6-step offline CVD pipeline, `env_clear()`, zero auto-submit), `asmie` (`>= 1 MiB` model guard, constrained JSON local SLM), `L.A.Z.A.R.U.S.` (pinned `/usr/bin/python3`, `!apex` + HMAC `allow.sig`), `L.A.Z.A.R.U.S.-GYM` (`>= 50 MiB` GGUF + `llama-server` discovery), `ironforge` (Datalog `SBM/v1` AuthZ-drift on `SourceRepo`), `shearwall` (`export --target suite` + `attack-sim` kill-graph), `caisson` (C7 Wasm declassifier), `bulkhead` (`--ebpf-mode userspace` host containment), and `metamorph` (strictly offline dossier validation/export ONLY; live target subcommands forbidden).

@@ -1,0 +1,46 @@
+# LODESTONE 2 GB Small-Pod Docker Compose Profile (PodProfile::Small2Gb)
+# Hardware target: 2 vCPU / 2 GB RAM · 1 external proc slot · GOMEMLIMIT=700MiB · Tier 0+1 CPU-only
+#
+# Run from repo root:
+#   docker compose -f deploy/docker-compose.2gb.yml up -d
+
+services:
+  lodestone:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: lodestone:local
+    container_name: lodestone-2gb
+    user: "10001:10001"
+    command: ["--config", "/etc/lodestone/pod-2gb.toml", "daemon"]
+    read_only: true
+    init: false # Image entrypoint already uses /usr/bin/tini as PID 1
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cpus: "2.0"
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 128
+    environment:
+      RUST_LOG: ${RUST_LOG:-info,lodestone=info}
+      # Optional read-only feed keys (never baked into image or CLI argv):
+      # PDCP_API_KEY: ${PDCP_API_KEY:-}
+      # CHAOS_KEY: ${CHAOS_KEY:-}
+    # `lodestone ui` fail-closed binds exclusively to container loopback (127.0.0.1:8420),
+    # which Docker bridge `ports:` cannot forward across network namespaces.
+    # For local browser access, run `lodestone ui` on the host against the shared volume,
+    # or open an interactive `docker exec` / SSH loopback tunnel into the container.
+    volumes:
+      - lodestone_2gb_data:/var/lib/lodestone
+      - ./pod-2gb.toml:/etc/lodestone/pod-2gb.toml:ro
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  lodestone_2gb_data:
+    driver: local

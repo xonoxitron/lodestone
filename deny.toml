@@ -1,0 +1,57 @@
+# cargo-deny configuration for LODESTONE (v2 schema)
+# Enforces 100% open-source permissive licensing, pure-Rust TLS/crypto hygiene,
+# and strict bans on openssl-sys, chrono, and unmaintained serde_yaml.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # curve25519-dalek 4.1.x AVX-512 advisory only affects nightly builds on AVX-512 CPUs;
+    # LODESTONE compiles strictly on stable Rust.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.x AVX-512 issue only affects nightly builds; LODESTONE compiles strictly on stable Rust" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unlicense",
+    "MPL-2.0",
+]
+exceptions = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = [
+    { name = "chrono", reason = "Forbidden across lodestone; use deterministic UNIX epochs and lodestone-core pure-Rust RFC 3339 math" },
+    { name = "serde_yaml", reason = "Unmaintained (RUSTSEC-2024-0320); use JSON/TOML or line-oriented frontmatter parsing" },
+    { name = "openssl-sys", reason = "Forbidden C OpenSSL dependency; LODESTONE uses pure-Rust rustls" },
+]
+skip = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

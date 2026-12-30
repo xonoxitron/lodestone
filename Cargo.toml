@@ -1,0 +1,127 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lodestone-core",
+    "crates/lodestone-scope",
+    "crates/lodestone-valuation",
+    "crates/lodestone-ai",
+    "crates/lodestone-store",
+    "crates/lodestone-runner",
+    "crates/lodestone-evidence",
+    "crates/lodestone-bridges",
+    "crates/lodestone-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.86"
+license = "Apache-2.0"
+authors = ["Matteo Pisani (@xonoxitron)"]
+homepage = "https://github.com/xonoxitron/lodestone"
+repository = "https://github.com/xonoxitron/lodestone"
+keywords = ["security", "bug-bounty", "asm", "jepa", "mcp"]
+categories = ["command-line-utilities", "network-programming", "cryptography"]
+
+[workspace.dependencies]
+# Internal workspace crates
+lodestone-core = { path = "crates/lodestone-core", version = "0.1.0" }
+lodestone-scope = { path = "crates/lodestone-scope", version = "0.1.0" }
+lodestone-valuation = { path = "crates/lodestone-valuation", version = "0.1.0" }
+lodestone-ai = { path = "crates/lodestone-ai", version = "0.1.0" }
+lodestone-store = { path = "crates/lodestone-store", version = "0.1.0" }
+lodestone-runner = { path = "crates/lodestone-runner", version = "0.1.0" }
+lodestone-evidence = { path = "crates/lodestone-evidence", version = "0.1.0" }
+lodestone-bridges = { path = "crates/lodestone-bridges", version = "0.1.0" }
+
+# Serialization & RFC 8785 JCS
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+ryu-js = "1.0"
+toml = "0.8"
+
+# Pure-Rust Cryptography, Hashing & Constant-Time Primitives (rand_core 0.6 / digest 0.10)
+blake3 = "1.8"
+sha2 = "0.10"
+ed25519-dalek = { version = "2.2", features = ["rand_core", "fast", "zeroize"] }
+hmac = "0.12"
+rand = "0.8"
+rand_core = "0.6"
+rand_chacha = "0.3"
+rand_distr = "0.4"
+subtle = "2.6"
+zeroize = { version = "1.8", features = ["derive"] }
+
+# Encoding & Identifiers
+hex = "0.4"
+base64 = "0.22"
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
+
+# Pure-Rust Compression, Archives & X.509 (MSRV <= 1.86, zero C/zlib/OpenSSL)
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+zip = { version = "6.0", default-features = false, features = ["deflate-flate2"] }
+x509-parser = "0.18"
+
+# Networking, Scope Parsing, HTTP, Async & SQLite
+ipnet = "2.12"
+idna = "1.0"
+url = "2.5"
+psl = "2.1"
+regex = "1.11"
+regex-automata = "0.4"
+aho-corasick = "1.1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "gzip", "http2"] }
+axum = "0.8"
+tower = { version = "0.5", features = ["util", "timeout", "limit"] }
+tower-http = { version = "0.6", features = ["trace", "limit"] }
+http = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tokio-stream = "0.1"
+futures-util = "0.3"
+bytes = "1"
+async-trait = "0.1"
+parking_lot = "0.12"
+rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
+
+# Error Handling, CLI, Tracing & Terminal UX
+thiserror = "2.0"
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+owo-colors = "4.4"
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
+
+# Testing & Property Verification
+tempfile = "3"
+proptest = { version = "1.6", default-features = false, features = ["std", "bit-set"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

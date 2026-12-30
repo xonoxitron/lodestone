@@ -1,0 +1,58 @@
+# LODESTONE 8 GB Performance-Pod Configuration (PodProfile::Performance8Gb)
+# Hardware envelope: 4 vCPU / 8 GB RAM
+# Enforced PodBudget ceilings:
+#   - tokio_worker_threads = 4, max_external_procs = 3, serialize_heavy_stages = false
+#   - GOMEMLIMIT = 1800 MiB, GOGC = 75, pod_max_rps = 50.0, ai_window_budget = 300.0
+#   - SQLite cache_size = -8000 KiB, mmap_size = 16 MiB, read_conns = 4
+#   - max_assets_per_program = 50_000, max_nuclei_templates_per_batch = 1000
+#   - max_chaos_zip_bytes = 50 MiB
+#   - Tier 0 + Tier 1 active by default; headroom for local Tier 1.5/2/3 loopback SLMs
+
+profile = "8gb"
+data_dir = "./lodestone-data"
+
+[shard]
+index = 0
+total = 1
+
+[ecosystem]
+# Auto-discovers LODESTONE_SUITE_ROOT, BORESIGHT_DATA_DIR, BORESIGHT_DB, and bounty-studio.mjs by default.
+# Uncomment to pin explicit paths:
+# suite_root = "/opt/lodestone-suite"
+# boresight_data_dir = "/var/lib/boresight/data"
+# boresight_db = "/var/lib/boresight/data/boresight.db"
+# bounty_studio_cli = "/opt/lodestone-suite/bounty-report-studio/cli/bounty-studio.mjs"
+caplock_wrap_addr = "127.0.0.1:8788"
+
+[scope]
+enable_bounty_targets_data = true
+enable_chaos_public = true
+enable_disclose_io = true
+local_fixture_paths = []
+sync_interval_secs = 900
+paid_bounty_only = false
+
+[valuation]
+explore_mode = "thompson"
+bandit_seed = 1215505926167658497
+scheduling_window_secs = 60.0
+
+[ai]
+# Tier 0 + Tier 1 active by default; enable local Tier 1.5/2/3 only with verified local endpoints/weights
+enable_tier15_laya = false
+laya_endpoint = "http://127.0.0.1:8081"
+enable_tier2_asmie = false
+# asmie_model_path = "/var/lib/lodestone/models/micro-slm.asmie"
+# openai_compat_url = "http://127.0.0.1:8080"
+# openai_compat_model = "local-micro-slm"
+allow_remote_tier3 = false
+lejepa_seed = 5498686485099138894
+
+[runtime]
+ui_bind = "127.0.0.1:8420"
+ui_read_only = false
+watchdog_poll_ms = 1000
+cycle_interval_secs = 15
+pause_on_start = false
+# MUST remain false in production (loopback simulation is strictly for offline demos/tests)
+allow_loopback_sim = false

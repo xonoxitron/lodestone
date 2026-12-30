@@ -1,0 +1,46 @@
+# LODESTONE 8 GB Performance-Pod Docker Compose Profile (PodProfile::Performance8Gb)
+# Hardware target: 4 vCPU / 8 GB RAM · 3 proc slots · GOMEMLIMIT=1800MiB · Tier 0+1+1.5+2+burst Tier 3
+#
+# Run from repo root:
+#   docker compose -f deploy/docker-compose.8gb.yml up -d
+
+services:
+  lodestone:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: lodestone:local
+    container_name: lodestone-8gb
+    user: "10001:10001"
+    command: ["--config", "/etc/lodestone/pod-8gb.toml", "daemon"]
+    read_only: true
+    init: false # Image entrypoint already uses /usr/bin/tini as PID 1
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cpus: "4.0"
+    mem_limit: 8g
+    memswap_limit: 8g
+    pids_limit: 512
+    environment:
+      RUST_LOG: ${RUST_LOG:-info,lodestone=info}
+      # Optional read-only feed keys (never baked into image or CLI argv):
+      # PDCP_API_KEY: ${PDCP_API_KEY:-}
+      # CHAOS_KEY: ${CHAOS_KEY:-}
+    # `lodestone ui` fail-closed binds exclusively to container loopback (127.0.0.1:8420),
+    # which Docker bridge `ports:` cannot forward across network namespaces.
+    # For local browser access, run `lodestone ui` on the host against the shared volume,
+    # or open an interactive `docker exec` / SSH loopback tunnel into the container.
+    volumes:
+      - lodestone_8gb_data:/var/lib/lodestone
+      - ./pod-8gb.toml:/etc/lodestone/pod-8gb.toml:ro
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid,nodev
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  lodestone_8gb_data:
+    driver: local

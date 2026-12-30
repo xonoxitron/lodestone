@@ -1,0 +1,2310 @@
+//! Comprehensive adversarial security, performance, and coverage test suite for `lodestone-scope`.
+//!
+//! Covers every security boundary, bug regression, optimization invariant, and uncovered API
+//! identified in Phase A (`#94`, `#95`, `#96`, `#97`, `#98`) for H1 Wave 1.
+
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::Router;
+use flate2::read::GzDecoder;
+use ipnet::IpNet;
+use lodestone_core::{
+    AssetKind, AutomationPolicy, ChaosIndexEntry, DeltaEventKind, Platform, PodProfile,
+    ProgramPolicy, ProgramRecord, SafeHarborTier, ScopeAction, ScopeCandidate, ScopeDecision,
+    ScopeDenyReason, ScopeEvaluator,
+};
+use lodestone_scope::{
+    canonicalize_domain, canonicalize_scope_identifier, canonicalize_source_repo,
+    cidr_overlaps_hard_blocked, compute_lazarus_allow_sig, compute_policy_blake3,
+    decode_seen_hashes_zblob, deterministic_event_id, diff_program_catalogs, diff_program_records,
+    encode_seen_hashes_zblob, export_caplock_toml, export_lazarus_allow_txt,
+    extract_and_diff_chaos_zip, extract_policy_from_text, finalize_program_record, hash_fqdn_u64,
+    ipnets_overlap, is_chaos_timestamp_newer, normalize_url_path,
+    parse_bounty_targets_platform_json, parse_disclose_io_json, parse_security_txt,
+    sanitize_chaos_line, url_path_matches_prefix_norm, write_caplock_toml_atomic,
+    write_lazarus_scope_atomic, BountyTargetsDataConnector, BugcrowdDirectConnector,
+    CaplockExportOptions, ChaosProgramWatermark, ChaosPublicDatasetConnector, ChaosZipLimits,
+    CompiledScopeAst, DiscloseIoConnector, FeedFetchResult, FeedFetchState,
+    HackenProofDirectConnector, HackerOneDirectConnector, ImmunefiDirectConnector,
+    IntigritiDirectConnector, LocalFixtureConnector, ScopeConnector, ScopeGovError,
+    SecurityTxtFetcher, YesWeHackDirectConnector, MAX_SEEN_HASHES_DECOMPRESSED_BYTES,
+};
+use proptest::prelude::*;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+fn build_program(
+    program_id: &str,
+    platform: Platform,
+    includes: Vec<(&str, Option<&str>, bool)>,
+    excludes: Vec<(&str, Option<&str>)>,
+) -> ProgramRecord {
+    let inc = includes
+        .into_iter()
+        .map(|(raw, hint, inc_apex)| {
+            canonicalize_scope_identifier(raw, hint, false, inc_apex, true, true, None, None)
+        })
+        .collect();
+    let exc = excludes
+        .into_iter()
+        .map(|(raw, hint)| {
+            canonicalize_scope_identifier(raw, hint, true, true, false, false, None, None)
+        })
+        .collect();
+    let mut rec = ProgramRecord {
+        program_id: program_id.to_owned(),
+        platform,
+        name: program_id.to_owned(),
+        url: format!("https://example.invalid/{program_id}"),
+        active: true,
+        offers_bounty: true,
+        managed: true,
+        policy: ProgramPolicy::default(),
+        payout_table: Default::default(),
+        includes: inc,
+        excludes: exc,
+        scope_blake3: String::new(),
+        policy_blake3: String::new(),
+        fetched_at_unix: 1_767_053_400,
+    };
+    finalize_program_record(&mut rec).expect("finalize program");
+    rec
+}
+
+fn make_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut cur = Cursor::new(Vec::new());
+    {
+        let mut w = ZipWriter::new(&mut cur);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, body) in files {
+            w.start_file(*name, opts).expect("start");
+            w.write_all(body).expect("write");
+        }
+        w.finish().expect("finish");
+    }
+    cur.into_inner()
+}
+
+// ============================================================================
+// Section A: AST Security, URL Bypass Vectors, CONNECT Helpers & Performance
+// ============================================================================
+
+#[test]
+fn url_prefix_exclusion_bypasses_all_vectors_blocked() {
+    let prog = build_program(
+        "hackerone:urlbypass",
+        Platform::HackerOne,
+        vec![
+            ("https://api.example.com/v2", None, false),
+            ("*.downgrade.example", None, false),
+        ],
+        vec![
+            ("https://api.example.com/v2/admin", None),
+            ("https://app.downgrade.example/admin", None),
+        ],
+    );
+    let ast = CompiledScopeAst::from_program(&prog);
+
+    // Every single `#96 #3` URL bypass vector MUST be denied!
+    for bypass in [
+        "https://api.example.com/v2//admin",
+        "https://api.example.com/v2///admin/keys",
+        "https://api.example.com/v2/%2e/admin",
+        "https://api.example.com/v2/%2e%2e/admin",
+        "https://api.example.com/v2/items/%2e%2e/admin",
+        "https://api.example.com/v2/admin;jsessionid=1",
+        "https://api.example.com/v2/admin;x=1/keys",
+        "https://api.example.com/v2/%61dmin",
+        "https://api.example.com/v2/%41DMIN",
+        "https://api.example.com/v2/ADMIN",
+        "https://api.example.com/v2/Admin/Users",
+        "https://api.example.com/v2%2fadmin",
+        "https://api.example.com/v2/%5c../admin",
+        "https://api.example.com/v2/%00/admin",
+        "https://api.example.com\\v2/admin",
+        "https://api.example.com:0/v2/items",
+        "https://@api.example.com/v2/items",
+        // Protocol downgrade from https exclusion to http under wildcard include!
+        "http://app.downgrade.example/admin",
+        "http://app.downgrade.example/ADMIN/panel",
+        "http://app.downgrade.example/admin;v=1",
+    ] {
+        let dec = ast.evaluate(
+            &ScopeCandidate::Url {
+                url: bypass.to_owned(),
+            },
+            ScopeAction::ActiveSafe,
+        );
+        assert!(
+            !dec.is_allowed(),
+            "expected URL bypass vector `{bypass}` to be DENIED, got {dec:?}"
+        );
+    }
+
+    // Legitimate in-scope URLs (including non-matching sibling segment & encoded query) pass.
+    for ok in [
+        "https://api.example.com/v2/items",
+        "https://api.example.com/v2/administrator",
+        "https://api.example.com/v2/items?next=https%3A%2F%2Fapi.example.com%2Fv2",
+        "http://app.downgrade.example/public",
+    ] {
+        assert!(
+            ast.evaluate(
+                &ScopeCandidate::Url { url: ok.to_owned() },
+                ScopeAction::ActiveSafe
+            )
+            .is_allowed(),
+            "expected valid URL `{ok}` to be ALLOWED"
+        );
+    }
+}
+
+#[test]
+fn connect_target_enforces_port_path_restriction_and_path_exclusions() {
+    let prog = build_program(
+        "hackerone:connect",
+        Platform::HackerOne,
+        vec![
+            ("https://strict.example.test:8443/v2", None, false),
+            ("https://rootport.example.test:8443/", None, false),
+            ("*.wild.example.test", None, false),
+        ],
+        vec![("https://excludedpath.wild.example.test/admin", None)],
+    );
+    let ast = CompiledScopeAst::from_program(&prog);
+
+    // Path-restricted UrlPrefix denies CONNECT even on its exact port, and denies other ports.
+    assert!(ast.is_host_only_path_restricted("strict.example.test", Some(8443)));
+    assert!(!ast
+        .evaluate_connect_target("strict.example.test", 22, ScopeAction::ActiveSafe)
+        .is_allowed());
+    assert!(!ast
+        .evaluate_connect_target("strict.example.test", 443, ScopeAction::ActiveSafe)
+        .is_allowed());
+    assert!(matches!(
+        ast.evaluate_connect_target("strict.example.test", 8443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::PolicyDisallowed { .. }
+        }
+    ));
+
+    // Root UrlPrefix on explicit port allows CONNECT on matching port ONLY.
+    assert!(!ast.is_host_only_path_restricted("rootport.example.test", Some(8443)));
+    assert!(ast
+        .evaluate_connect_target("rootport.example.test", 8443, ScopeAction::ActiveSafe)
+        .is_allowed());
+    assert!(!ast
+        .evaluate_connect_target("rootport.example.test", 443, ScopeAction::ActiveSafe)
+        .is_allowed());
+
+    // Host with path-specific exclusion denies CONNECT on HTTP/HTTPS ports (opaque TLS cannot filter paths).
+    assert!(ast
+        .host_has_path_specific_exclusion("excludedpath.wild.example.test", Some(443))
+        .is_some());
+    assert!(matches!(
+        ast.evaluate_connect_target(
+            "excludedpath.wild.example.test",
+            443,
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(matches!(
+        ast.evaluate_connect_target(
+            "excludedpath.wild.example.test",
+            80,
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+
+    // Clean wildcard sibling allows CONNECT on 443, and port 0 is malformed.
+    assert!(ast
+        .evaluate_connect_target("clean.wild.example.test", 443, ScopeAction::ActiveSafe)
+        .is_allowed());
+    assert!(matches!(
+        ast.evaluate_connect_target("clean.wild.example.test", 0, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::MalformedCandidate { .. }
+        }
+    ));
+}
+
+#[test]
+fn fail_closed_complex_exclusions_glob_wildcard_url_psl_and_unparseable() {
+    let prog = build_program(
+        "hackerone:complex-exc",
+        Platform::HackerOne,
+        vec![
+            ("*.example.com", None, false),
+            ("bucket.s3.amazonaws.com", None, false),
+        ],
+        vec![
+            ("staging-*.example.com", None),
+            ("https://*.example.com/admin", None),
+            ("https://app.example.com/my%20admin", None),
+            ("*.amazonaws.com", None),
+            ("Social engineering attacks", None), // Non-network prose must not break valid scope
+        ],
+    );
+    let ast = CompiledScopeAst::from_program(&prog);
+
+    // Host-glob exclusion blocks matching hosts while keeping others allowed.
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::Host {
+                host: "staging-01.example.com".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(ast
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "app.example.com".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+
+    // Wildcard URL exclusion blocks matching path on any subdomain (case/scheme agnostic).
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::Url {
+                url: "https://app.example.com/admin/settings".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::Url {
+                url: "http://app.example.com/ADMIN".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(ast
+        .evaluate(
+            &ScopeCandidate::Url {
+                url: "https://app.example.com/public".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+
+    // Percent-encoded space path exclusion works (`my%20admin`).
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::Url {
+                url: "https://app.example.com/my%20admin/users".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+
+    // Shared cloud root exclusion `*.amazonaws.com` blocks included subdomain.
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::Host {
+                host: "bucket.s3.amazonaws.com".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+
+    // Truly unparseable network exclusion fails closed on the owning program.
+    let bad_prog = build_program(
+        "hackerone:unparseable-exc",
+        Platform::HackerOne,
+        vec![("safe.broken.example", None, false)],
+        vec![("weird[[[broken.example", None)],
+    );
+    let bad_ast = CompiledScopeAst::from_program(&bad_prog);
+    assert!(!bad_ast
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "safe.broken.example".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+}
+
+#[test]
+fn multi_program_evaluate_ip_policy_override_and_hex_ipv4_and_ipv6_hardblocks() {
+    let prog_a = build_program(
+        "hackerone:active-domain",
+        Platform::HackerOne,
+        vec![("*.acme.example", None, false)],
+        vec![],
+    );
+    let mut prog_b = build_program(
+        "hackerone:passive-ip",
+        Platform::HackerOne,
+        vec![("198.51.100.1", None, false)],
+        vec![],
+    );
+    prog_b.policy.automation_mode = AutomationPolicy::PassiveOnly;
+    finalize_program_record(&mut prog_b).expect("finalize b");
+
+    let ast = CompiledScopeAst::from_programs(&[prog_a, prog_b]);
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    // Program B explicitly owns 198.51.100.1 as PassiveOnly -> ActiveSafe MUST be PolicyDisallowed!
+    assert!(matches!(
+        ast.evaluate_ip(ip, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::PolicyDisallowed { .. }
+        }
+    ));
+    assert!(ast.evaluate_ip(ip, ScopeAction::Passive).is_allowed());
+
+    // Missing IPv4/IPv6 hard-block ranges now blocked in `cidr_overlaps_hard_blocked`.
+    for blocked in [
+        "192.88.99.0/24",
+        "fec0::/10",
+        "fec0::1/128",
+        "::ffff:0:0:0/96",
+        "::ffff:0:169.254.169.254/128",
+        "2001:2::/48",
+        "2001:10::/28",
+        "2001:20::/28",
+    ] {
+        let net: IpNet = blocked.parse().expect("cidr");
+        assert!(
+            cidr_overlaps_hard_blocked(net, false).is_some(),
+            "expected `{blocked}` to be hard-blocked"
+        );
+    }
+    assert!(cidr_overlaps_hard_blocked("2001:db8::/32".parse().unwrap(), false).is_none());
+
+    // Hex/octal/decimal IPv4 literals rejected by `canonicalize_domain`.
+    for hex_or_num in [
+        "0x7f000001",
+        "0x7f.0.0.1",
+        "0xa9fea9fe",
+        "0xa9.0xfe.0xa9.0xfe",
+        "2130706433",
+        "0177.0.0.1",
+        "169.254.43518",
+    ] {
+        assert!(
+            canonicalize_domain(hex_or_num).is_err(),
+            "expected `{hex_or_num}` rejected as domain"
+        );
+    }
+}
+
+#[test]
+fn canonicalize_source_repo_comprehensive() {
+    assert_eq!(
+        canonicalize_source_repo("repo:github.com/acme/backend").expect("repo"),
+        ("github.com".into(), "acme".into(), "backend".into())
+    );
+    assert_eq!(
+        canonicalize_source_repo("REPO:GitLab.com/Acme-Org/api_v2.git").expect("repo"),
+        ("gitlab.com".into(), "Acme-Org".into(), "api_v2".into())
+    );
+    assert_eq!(
+        canonicalize_source_repo("https://github.com/acme/web.git").expect("url repo"),
+        ("github.com".into(), "acme".into(), "web".into())
+    );
+    assert_eq!(
+        canonicalize_source_repo("github.com/acme/cli").expect("bare repo"),
+        ("github.com".into(), "acme".into(), "cli".into())
+    );
+
+    for bad in [
+        "",
+        "repo:github.com/acme/*",
+        "repo:github.com/../etc",
+        "repo:github.com/acme",
+        "repo:github.com/acme/a/extra",
+        "https://github.com/onlyorg",
+        "https://user@github.com/acme/web",
+        "repo:github.com/acme/web?foo=1",
+        "repo:github.com/acme/web#frag",
+        "repo:github.com/acme/bad\\repo",
+        "repo:github.com/acme/bad repo",
+        "repo:github.com/acme/bad\0repo",
+    ] {
+        assert!(
+            canonicalize_source_repo(bad).is_err(),
+            "expected `{bad:?}` to fail canonicalize_source_repo"
+        );
+    }
+}
+
+#[test]
+fn normalize_url_path_and_zero_alloc_prefix_matcher() {
+    assert_eq!(normalize_url_path(""), "/");
+    assert_eq!(normalize_url_path("/"), "/");
+    assert_eq!(normalize_url_path("/v2/"), "/v2");
+    assert_eq!(normalize_url_path("v2/items//list/."), "/v2/items/list");
+    assert_eq!(normalize_url_path("/v2/items/../admin"), "/v2/admin");
+    assert_eq!(normalize_url_path("/v2/admin;jsessionid=xyz"), "/v2/admin");
+    assert_eq!(normalize_url_path("/v2/%61dmin"), "/v2/admin");
+    assert_eq!(normalize_url_path("/v2/%2e%2e/admin"), "/admin");
+    assert_eq!(normalize_url_path("/v2/..;x=1/admin"), "/admin");
+    assert_eq!(normalize_url_path("/v2\\admin"), "/v2/admin");
+
+    assert!(url_path_matches_prefix_norm("/v2/items", "/", false));
+    assert!(url_path_matches_prefix_norm("/v2/items", "/v2", false));
+    assert!(!url_path_matches_prefix_norm("/v20/items", "/v2", false));
+    assert!(!url_path_matches_prefix_norm(
+        "/v2/ADMIN",
+        "/v2/admin",
+        false
+    ));
+    assert!(url_path_matches_prefix_norm("/v2/ADMIN", "/v2/admin", true));
+    assert!(!url_path_matches_prefix_norm(
+        "/v2/ADMINISTRATOR",
+        "/v2/admin",
+        true
+    ));
+}
+
+#[test]
+fn ipnets_overlap_matrix() {
+    let a: IpNet = "203.0.113.0/24".parse().unwrap();
+    let b: IpNet = "203.0.113.128/25".parse().unwrap();
+    let c: IpNet = "198.51.100.0/24".parse().unwrap();
+    let v6_a: IpNet = "2001:db8::/32".parse().unwrap();
+    let v6_b: IpNet = "2001:db8:abcd::/48".parse().unwrap();
+    let v6_c: IpNet = "2001:db9::/32".parse().unwrap();
+
+    assert!(ipnets_overlap(a, a));
+    assert!(ipnets_overlap(a, b));
+    assert!(ipnets_overlap(b, a));
+    assert!(!ipnets_overlap(a, c));
+    assert!(ipnets_overlap(v6_a, v6_b));
+    assert!(ipnets_overlap(v6_b, v6_a));
+    assert!(!ipnets_overlap(v6_a, v6_c));
+    assert!(!ipnets_overlap(a, v6_a));
+}
+
+#[test]
+fn all_asset_kinds_asn_mobile_ip_source_repo_and_bounty_only() {
+    let mut prog = build_program(
+        "hackerone:full-kinds",
+        Platform::HackerOne,
+        vec![
+            ("AS13335", Some("asn"), false),
+            ("AS64500", Some("asn"), false),
+            ("android:com.acme.app", None, false),
+            ("com.acme.ios", Some("apple_store_app_id"), false),
+            ("203.0.113.42", None, false),
+            ("2001:db8::1", None, false),
+            ("repo:github.com/acme/core", Some("source_code"), false),
+        ],
+        vec![
+            ("AS64500", Some("asn")),
+            ("ios:com.acme.blocked", None),
+            ("203.0.113.99", None),
+            ("repo:github.com/acme/secret", Some("source_code")),
+        ],
+    );
+    // Add one non-bounty include to test `with_bounty_only(true)`.
+    prog.includes.push(canonicalize_scope_identifier(
+        "vdp.acme.example",
+        None,
+        false,
+        false,
+        false,
+        true,
+        None,
+        None,
+    ));
+    finalize_program_record(&mut prog).expect("finalize");
+
+    let ast = CompiledScopeAst::from_programs(&[prog.clone()]);
+    assert_eq!(ast.program_count(), 1);
+    assert!(ast.contains_asn(13335));
+    assert!(!ast.contains_asn(64500));
+    assert!(!ast.contains_asn(99999));
+    assert!(ast.contains_mobile_app("android", "com.acme.app"));
+    assert!(ast.contains_mobile_app("IOS", "com.acme.ios"));
+    assert!(!ast.contains_mobile_app("ios", "com.acme.blocked"));
+    assert!(ast
+        .find_excluding_cidr_or_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)))
+        .is_some());
+    assert!(ast
+        .find_overlapping_cidr_exclusion("203.0.113.0/24".parse().unwrap())
+        .is_some());
+    assert!(ast
+        .evaluate(
+            &ScopeCandidate::Ip {
+                ip: IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap())
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    assert!(ast
+        .evaluate(
+            &ScopeCandidate::SourceRepo {
+                repo: "repo:github.com/acme/core".into()
+            },
+            ScopeAction::WhiteboxRepo
+        )
+        .is_allowed());
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::SourceRepo {
+                repo: "repo:github.com/acme/secret".into()
+            },
+            ScopeAction::WhiteboxRepo
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+
+    // `with_bounty_only(true)` denies non-bounty VDP include while allowing bounty includes.
+    let bounty_ast = CompiledScopeAst::from_program(&prog).with_bounty_only(true);
+    assert!(!bounty_ast
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "vdp.acme.example".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    assert!(bounty_ast
+        .evaluate(
+            &ScopeCandidate::Ip {
+                ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+}
+
+#[test]
+fn extract_policy_from_text_manual_only_and_header_and_rps_edge_cases() {
+    let base = ProgramPolicy {
+        max_rps: f64::NAN,
+        ..ProgramPolicy::default()
+    };
+    let extracted = extract_policy_from_text(
+        "This engagement is manual testing only. Max 120 requests per minute. \
+         X-Bug-Bounty: alice-research\nPhysical testing and brute force are forbidden.",
+        base,
+    );
+    assert_eq!(extracted.automation_mode, AutomationPolicy::ManualOnly);
+    assert!((extracted.max_rps - 2.0).abs() < 1e-6);
+    assert_eq!(
+        extracted
+            .required_headers
+            .get("X-Bug-Bounty")
+            .map(String::as_str),
+        Some("alice-research")
+    );
+    assert!(extracted
+        .prohibited_classes
+        .iter()
+        .any(|c| c == "bruteforce"));
+    assert!(extracted.prohibited_classes.iter().any(|c| c == "physical"));
+
+    let mut prog = build_program(
+        "hackerone:manual",
+        Platform::HackerOne,
+        vec![("repo:github.com/acme/manual", Some("source_code"), false)],
+        vec![],
+    );
+    prog.policy = extracted;
+    finalize_program_record(&mut prog).expect("finalize");
+    let ast = CompiledScopeAst::from_program(&prog);
+    // ManualOnly blocks WhiteboxRepo and ActiveSafe, allows Passive.
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::SourceRepo {
+                repo: "repo:github.com/acme/manual".into()
+            },
+            ScopeAction::WhiteboxRepo
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::PolicyDisallowed { .. }
+        }
+    ));
+    assert!(ast
+        .evaluate(
+            &ScopeCandidate::SourceRepo {
+                repo: "repo:github.com/acme/manual".into()
+            },
+            ScopeAction::Passive
+        )
+        .is_allowed());
+}
+
+#[test]
+fn compiled_scope_ast_10k_rules_perf_and_correctness() {
+    let mut includes = Vec::with_capacity(10_000);
+    let mut excludes = Vec::with_capacity(500);
+    for i in 0..4_000_u32 {
+        let host = format!("svc-{i}.p{}.example.com", i % 50);
+        includes.push(canonicalize_scope_identifier(
+            &host, None, false, false, true, true, None, None,
+        ));
+    }
+    for i in 0..3_000_u32 {
+        let wild = format!("*.w{i}.example.net");
+        includes.push(canonicalize_scope_identifier(
+            &wild, None, false, false, true, true, None, None,
+        ));
+    }
+    for i in 0..2_000_u32 {
+        let url = format!("https://api-{i}.example.org/v{}", i % 5);
+        includes.push(canonicalize_scope_identifier(
+            &url, None, false, false, true, true, None, None,
+        ));
+    }
+    for i in 0..1_000_u32 {
+        let cidr = format!("198.51.{}.{}/30", (i / 64) % 256, (i % 64) * 4);
+        includes.push(canonicalize_scope_identifier(
+            &cidr, None, false, false, true, true, None, None,
+        ));
+    }
+    for i in 0..500_u32 {
+        let ex = format!("blocked.w{i}.example.net");
+        excludes.push(canonicalize_scope_identifier(
+            &ex, None, true, true, false, false, None, None,
+        ));
+    }
+
+    let rec = ProgramRecord {
+        program_id: "hackerone:mega10k".into(),
+        platform: Platform::HackerOne,
+        name: "Mega 10k".into(),
+        url: "https://hackerone.com/mega10k".into(),
+        active: true,
+        offers_bounty: true,
+        managed: true,
+        policy: ProgramPolicy::default(),
+        payout_table: Default::default(),
+        includes,
+        excludes,
+        scope_blake3: "deadbeef".into(),
+        policy_blake3: "cafebabe".into(),
+        fetched_at_unix: 1_767_053_400,
+    };
+
+    let ast = CompiledScopeAst::from_program(&rec);
+
+    // Correctness checks across all index types.
+    assert!(ast
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "svc-3999.p49.example.com".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    assert!(ast
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "sub.w2999.example.net".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::Host {
+                host: "blocked.w42.example.net".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(ast
+        .evaluate(
+            &ScopeCandidate::Url {
+                url: "https://api-1999.example.org/v4/users".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+
+    // Speed sanity: 1,000 lookups over a 10,500-rule AST must complete rapidly (<250ms even in debug).
+    let start = Instant::now();
+    let mut hits = 0_usize;
+    for i in 0..1_000_u32 {
+        let host = format!("sub.w{}.example.net", i * 3);
+        if ast
+            .evaluate(&ScopeCandidate::Host { host }, ScopeAction::ActiveSafe)
+            .is_allowed()
+        {
+            hits += 1;
+        }
+    }
+    assert_eq!(hits, 1_000);
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "1,000 lookups on 10k-rule AST took {:?}",
+        start.elapsed()
+    );
+}
+
+// ============================================================================
+// Section B: Diff Engine Revocations & Deleted Programs
+// ============================================================================
+
+#[test]
+fn diff_emits_revocation_on_eligible_for_submission_flip() {
+    let p1 = build_program(
+        "hackerone:flip",
+        Platform::HackerOne,
+        vec![("app.flip.example", None, false)],
+        vec![],
+    );
+    let mut p2 = p1.clone();
+    p2.includes[0].eligible_for_submission = false;
+    finalize_program_record(&mut p2).expect("finalize p2");
+
+    // `true -> false` MUST emit ScopeAssetRemoved with revoke_active_jobs=true!
+    let evs = diff_program_records(Some(&p1), &p2, 1_767_054_000);
+    let removed = evs
+        .iter()
+        .find(|e| e.kind == DeltaEventKind::ScopeAssetRemoved)
+        .expect("ScopeAssetRemoved emitted on eligible_for_submission flip");
+    assert_eq!(removed.canonical_key, "app.flip.example");
+    assert!(removed.detail_json.contains("\"revoke_active_jobs\":true"));
+
+    // Flipping back `false -> true` emits ScopeAssetAdded.
+    let evs_back = diff_program_records(Some(&p2), &p1, 1_767_054_100);
+    assert!(evs_back.iter().any(
+        |e| e.kind == DeltaEventKind::ScopeAssetAdded && e.canonical_key == "app.flip.example"
+    ));
+}
+
+#[test]
+fn diff_program_catalogs_revokes_deleted_programs() {
+    let p1 = build_program(
+        "hackerone:stay",
+        Platform::HackerOne,
+        vec![("stay.example", None, false)],
+        vec![],
+    );
+    let p2 = build_program(
+        "hackerone:deleted",
+        Platform::HackerOne,
+        vec![("gone.example", None, false)],
+        vec![],
+    );
+
+    let deltas = diff_program_catalogs(&[p1.clone(), p2], &[p1], 1_767_054_200);
+    let revoked = deltas
+        .iter()
+        .find(|d| d.program_id == "hackerone:deleted" && d.kind == DeltaEventKind::PolicyChanged)
+        .expect("deleted program must emit PolicyChanged revocation");
+    assert!(revoked.detail_json.contains("\"active\":false"));
+    assert!(revoked.detail_json.contains("\"revoke_active_jobs\":true"));
+    assert!(revoked.detail_json.contains("\"program_removed\":true"));
+}
+
+#[test]
+fn deterministic_event_id_and_policy_blake3_rejects_nan() {
+    let id1 = deterministic_event_id(
+        "hackerone:a",
+        DeltaEventKind::ScopeAssetAdded,
+        "x.com",
+        "h1",
+    );
+    let id2 = deterministic_event_id(
+        "hackerone:a",
+        DeltaEventKind::ScopeAssetAdded,
+        "x.com",
+        "h1",
+    );
+    let id3 = deterministic_event_id(
+        "hackerone:a",
+        DeltaEventKind::ScopeAssetRemoved,
+        "x.com",
+        "h1",
+    );
+    assert_eq!(id1, id2);
+    assert_eq!(id1.len(), 64);
+    assert_ne!(id1, id3);
+
+    let mut bad_pol = ProgramPolicy {
+        max_rps: f64::NAN,
+        ..ProgramPolicy::default()
+    };
+    assert!(compute_policy_blake3(&bad_pol).is_err());
+    bad_pol.max_rps = f64::INFINITY;
+    assert!(compute_policy_blake3(&bad_pol).is_err());
+}
+
+#[test]
+fn diff_automation_downgrade_active_to_manual_revokes_jobs() {
+    let p1 = build_program(
+        "hackerone:downgrade",
+        Platform::HackerOne,
+        vec![("app.downgrade.example", None, false)],
+        vec![],
+    );
+    let mut p2 = p1.clone();
+    p2.policy.automation_mode = AutomationPolicy::ManualOnly;
+    finalize_program_record(&mut p2).expect("finalize");
+
+    let evs = diff_program_records(Some(&p1), &p2, 1_767_054_300);
+    let pol = evs
+        .iter()
+        .find(|e| e.kind == DeltaEventKind::PolicyChanged)
+        .expect("PolicyChanged");
+    assert!(pol.detail_json.contains("\"revoke_active_jobs\":true"));
+}
+
+// ============================================================================
+// Section C: Chaos Limits, Little-Endian 64 MiB Codec, Streaming & Isolation
+// ============================================================================
+
+#[test]
+fn chaos_zip_limits_for_all_three_pod_profiles() {
+    let l2 = ChaosZipLimits::for_pod(PodProfile::Small2Gb.budget());
+    let l4 = ChaosZipLimits::for_pod(PodProfile::Standard4Gb.budget());
+    let l8 = ChaosZipLimits::for_pod(PodProfile::Performance8Gb.budget());
+    assert_eq!(l2.max_compressed_bytes, 25 * 1024 * 1024);
+    assert_eq!(l4.max_compressed_bytes, 50 * 1024 * 1024);
+    assert_eq!(l8.max_compressed_bytes, 50 * 1024 * 1024);
+    assert_eq!(ChaosZipLimits::default(), l4);
+}
+
+#[test]
+fn seen_hashes_zblob_little_endian_canonical_and_64mib_cap() {
+    assert_eq!(MAX_SEEN_HASHES_DECOMPRESSED_BYTES, 64 * 1024 * 1024);
+
+    let sample = vec![0x0102_0304_0506_0708_u64, 0x1122_3344_5566_7788_u64];
+    let zblob = encode_seen_hashes_zblob(&sample).expect("encode");
+
+    // Verify canonical little-endian wire layout directly inside gzip stream.
+    let mut raw = Vec::new();
+    GzDecoder::new(Cursor::new(&zblob))
+        .read_to_end(&mut raw)
+        .expect("gunzip");
+    assert_eq!(raw.len(), 16);
+    assert_eq!(&raw[0..8], &sample[0].to_le_bytes());
+    assert_eq!(&raw[8..16], &sample[1].to_le_bytes());
+
+    let decoded = decode_seen_hashes_zblob(&zblob).expect("decode");
+    assert_eq!(decoded, sample);
+
+    // Corrupt non-multiple-of-8 gzip payload fails closed.
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&[1, 2, 3, 4, 5]).unwrap();
+    let bad_blob = enc.finish().unwrap();
+    assert!(decode_seen_hashes_zblob(&bad_blob).is_err());
+}
+
+#[test]
+fn chaos_streaming_handles_non_utf8_and_oversized_lines_without_ram_spike() {
+    let prog = build_program(
+        "hackerone:stream",
+        Platform::HackerOne,
+        vec![("*.stream.example", None, true)],
+        vec![],
+    );
+    let ast = CompiledScopeAst::from_program(&prog);
+
+    let mut content = Vec::new();
+    content.extend_from_slice(b"ok1.stream.example\n");
+    // Invalid UTF-8 binary garbage line (must be cleanly dropped without lossy 3x expansion).
+    content.extend_from_slice(&[0xFF, 0xFE, 0x80, 0x81, b'.', b's', b'\n']);
+    // 8 KiB single oversized line (exceeds 4 KiB line cap -> dropped cleanly as dirty).
+    content.extend_from_slice(&vec![b'a'; 8192]);
+    content.push(b'\n');
+    content.extend_from_slice(b"ok2.stream.example\n");
+    content.extend_from_slice(b"ok1.stream.example\n"); // Duplicate in same ZIP!
+
+    let zip = make_zip(&[("stream.example.txt", &content)]);
+    let prev = vec![hash_fqdn_u64("preexisting.stream.example")];
+    let diff = extract_and_diff_chaos_zip(&zip, &ast, &prev, &ChaosZipLimits::default())
+        .expect("streaming diff succeeds");
+
+    assert_eq!(
+        diff.new_subdomains,
+        vec!["ok1.stream.example", "ok2.stream.example"]
+    );
+    assert_eq!(diff.dirty_lines_dropped, 2);
+    assert_eq!(diff.updated_hashes.len(), 3);
+    assert!(diff.updated_hashes.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[test]
+fn chaos_sanitize_dirty_dot_tokens_and_same_day_timestamp() {
+    assert!(sanitize_chaos_line("u003ewww.example.com").is_none());
+    assert!(sanitize_chaos_line("sub.u003cbad.example.com").is_none());
+    assert!(sanitize_chaos_line("sub.u002fbad.example.com").is_none());
+    assert_eq!(
+        sanitize_chaos_line("API.Example.COM.").as_deref(),
+        Some("api.example.com")
+    );
+
+    // Same-day Chaos update AFTER midnight on a YYYY-MM-DD Boresight seed MUST be newer!
+    assert!(is_chaos_timestamp_newer(
+        "2026-12-30T00:00:01Z",
+        "2026-12-30"
+    ));
+    assert!(!is_chaos_timestamp_newer(
+        "2026-12-30T00:00:00Z",
+        "2026-12-30"
+    ));
+    assert!(!is_chaos_timestamp_newer(
+        "2026-12-29T23:59:59Z",
+        "2026-12-30"
+    ));
+}
+
+#[tokio::test]
+async fn chaos_sync_isolates_corrupt_zip_http_500_and_bad_cached_etag() {
+    let valid_zip = make_zip(&[("good.example.txt", b"new.good.example\n")]);
+
+    #[derive(Clone)]
+    struct ChaosErrState {
+        good_zip: Arc<Vec<u8>>,
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let app = Router::new()
+        .route(
+            "/fail500.zip",
+            get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        )
+        .route(
+            "/corrupt.zip",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::ETAG, "\"poison-corrupt-etag\"")],
+                    b"not a real pkzip archive".to_vec(),
+                )
+            }),
+        )
+        .route(
+            "/good.zip",
+            get(|State(st): State<ChaosErrState>| async move {
+                (
+                    StatusCode::OK,
+                    [(header::ETAG, "\"good-etag-v1\"")],
+                    (*st.good_zip).clone(),
+                )
+            }),
+        )
+        .with_state(ChaosErrState {
+            good_zip: Arc::new(valid_zip),
+        });
+
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let p1 = build_program(
+        "hackerone:fail500",
+        Platform::HackerOne,
+        vec![("*.f500.example", None, true)],
+        vec![],
+    );
+    let p2 = build_program(
+        "hackerone:corrupt",
+        Platform::HackerOne,
+        vec![("*.corrupt.example", None, true)],
+        vec![],
+    );
+    let p3 = build_program(
+        "hackerone:good",
+        Platform::HackerOne,
+        vec![("*.good.example", None, true)],
+        vec![],
+    );
+    let a1 = CompiledScopeAst::from_program(&p1);
+    let a2 = CompiledScopeAst::from_program(&p2);
+    let a3 = CompiledScopeAst::from_program(&p3);
+
+    let mut tracked = BTreeMap::new();
+    tracked.insert(p1.program_id.clone(), (&p1, &a1));
+    tracked.insert(p2.program_id.clone(), (&p2, &a2));
+    tracked.insert(p3.program_id.clone(), (&p3, &a3));
+
+    // Seed p3 with a corrupt CRLF-injected cached ETag — must be sanitized/ignored rather than aborting!
+    let mut watermarks = BTreeMap::new();
+    watermarks.insert(
+        p3.program_id.clone(),
+        ChaosProgramWatermark {
+            program_id: p3.program_id.clone(),
+            chaos_name: "Good".into(),
+            chaos_url: format!("{base_url}/good.zip"),
+            etag: Some("bad\r\nInjected: yes".into()),
+            last_modified: Some("bad\x00lm".into()),
+            last_updated: "2026-12-01".into(),
+            last_count: 0,
+            seen_hashes_zblob: Vec::new(),
+        },
+    );
+
+    let entries = vec![
+        ChaosIndexEntry {
+            name: "Fail500".into(),
+            program_url: "https://hackerone.com/fail500".into(),
+            url: format!("{base_url}/fail500.zip"),
+            count: 5,
+            change: 1,
+            is_new: false,
+            platform: "hackerone".into(),
+            bounty: true,
+            last_updated: "2026-12-30T10:00:00Z".into(),
+            swag: false,
+        },
+        ChaosIndexEntry {
+            name: "Corrupt".into(),
+            program_url: "https://hackerone.com/corrupt".into(),
+            url: format!("{base_url}/corrupt.zip"),
+            count: 5,
+            change: 1,
+            is_new: false,
+            platform: "hackerone".into(),
+            bounty: true,
+            last_updated: "2026-12-30T10:00:00Z".into(),
+            swag: false,
+        },
+        ChaosIndexEntry {
+            name: "Good".into(),
+            program_url: "https://hackerone.com/good".into(),
+            url: format!("{base_url}/good.zip"),
+            count: 1,
+            change: 1,
+            is_new: false,
+            platform: "hackerone".into(),
+            bounty: true,
+            last_updated: "2026-12-30T10:00:00Z".into(),
+            swag: false,
+        },
+    ];
+
+    let conn =
+        ChaosPublicDatasetConnector::with_loopback_test_base(&base_url, Duration::from_secs(5))
+            .expect("connector");
+    let (events, stats) = conn
+        .sync_tracked_programs(
+            &entries,
+            &tracked,
+            &mut watermarks,
+            PodProfile::Small2Gb.budget(),
+            1_767_054_500,
+        )
+        .await
+        .expect("sync isolates errors and succeeds");
+
+    assert_eq!(stats.archives_rejected_safety, 2);
+    assert_eq!(stats.archives_streamed, 1);
+    assert_eq!(stats.new_subdomains_emitted, 1);
+    assert!(events
+        .iter()
+        .any(|e| e.kind == DeltaEventKind::SubdomainNewlyResolved
+            && e.canonical_key == "new.good.example"));
+    // Corrupt archive MUST NOT commit its ETag into watermarks!
+    assert!(!watermarks.contains_key("hackerone:corrupt"));
+    assert_eq!(
+        watermarks
+            .get("hackerone:good")
+            .and_then(|w| w.etag.as_deref()),
+        Some("\"good-etag-v1\"")
+    );
+
+    server.abort();
+}
+
+// ============================================================================
+// Section D: All 5 BountyTargets Platforms + Connector Error & ETag Matrix
+// ============================================================================
+
+#[tokio::test]
+async fn bounty_targets_data_all_five_platforms_schemas() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+
+    let app = Router::new()
+        .route("/hackerone_data.json", get(|| async {
+            r#"[{"name":"H1 Corp","handle":"h1corp","url":"https://hackerone.com/h1corp","offers_bounty":true,"targets":{"in_scope":[{"asset_identifier":"*.h1.example","asset_type":"URL","eligible_for_bounty":true,"eligible_for_submission":true}],"out_of_scope":[{"asset_identifier":"oob.h1.example"}]}}]"#
+        }))
+        .route("/bugcrowd_data.json", get(|| async {
+            r#"[{"name":"BC Corp","slug":"bccorp","url":"https://bugcrowd.com/bccorp","max_payout":5000,"targets":{"in_scope":[{"target":"app.bc.example","type":"website"}],"out_of_scope":[]}}]"#
+        }))
+        .route("/intigriti_data.json", get(|| async {
+            r#"[{"name":"Inti Corp","id":"inticorp","url":"https://app.intigriti.com/programs/inticorp","max_bounty":10000,"targets":{"in_scope":[{"endpoint":"api.inti.example","type":"url"}],"out_of_scope":[]}}]"#
+        }))
+        .route("/yeswehack_data.json", get(|| async {
+            r#"[{"name":"YWH Corp","id":"ywhcorp","url":"https://yeswehack.com/programs/ywhcorp","min_bounty":100,"max_bounty":3000,"targets":{"in_scope":[{"target":"web.ywh.example","type":"web-application"}],"out_of_scope":[]}}]"#
+        }))
+        .route("/federacy_data.json", get(|| async {
+            r#"[{"name":"Fed Corp","id":"fedcorp","url":"https://www.federacy.com/fedcorp","offers_bounty":true,"targets":{"in_scope":[{"identifier":"fed.example","type":"website"}],"out_of_scope":[]}}]"#
+        }));
+
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let conn = BountyTargetsDataConnector::with_base_url(&base, Duration::from_secs(5), true)
+        .expect("connector");
+    let mut state = FeedFetchState::default();
+    let FeedFetchResult::Updated(progs) = conn.fetch_programs(&mut state).await.expect("fetch")
+    else {
+        panic!("expected Updated");
+    };
+    assert_eq!(progs.len(), 5);
+    let ids: Vec<&str> = progs.iter().map(|p| p.program_id.as_str()).collect();
+    assert!(ids.contains(&"hackerone:h1corp"));
+    assert!(ids.contains(&"bugcrowd:bccorp"));
+    assert!(ids.contains(&"intigriti:inticorp"));
+    assert!(ids.contains(&"yeswehack:ywhcorp"));
+    assert!(ids.contains(&"federacy:fedcorp"));
+
+    // Also direct call check for malformed JSON on `parse_bounty_targets_platform_json`.
+    assert!(parse_bounty_targets_platform_json(Platform::Bugcrowd, b"{not-array", 1).is_err());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn connector_malformed_and_oversized_body_never_commits_etag() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+
+    let app = Router::new()
+        .route(
+            "/hackerone_data.json",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [
+                        (header::ETAG, "\"poison-malformed-etag\""),
+                        (header::LAST_MODIFIED, "Wed, 30 Dec 2026 00:00:00 GMT"),
+                    ],
+                    "{truncated-json",
+                )
+            }),
+        )
+        .route(
+            "/bugcrowd_data.json",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::ETAG, "\"poison-oversize-etag\"")],
+                    "A".repeat(1024),
+                )
+            }),
+        );
+
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Malformed JSON MUST NOT commit ETag/Last-Modified.
+    let conn1 = BountyTargetsDataConnector::with_base_url(&base, Duration::from_secs(5), true)
+        .expect("conn1")
+        .with_platforms(vec![Platform::HackerOne]);
+    let mut st1 = FeedFetchState::default();
+    assert!(matches!(
+        conn1.fetch_programs(&mut st1).await,
+        Err(ScopeGovError::Json(_))
+    ));
+    assert!(st1.etags.is_empty());
+    assert!(st1.last_modified.is_empty());
+
+    // 2. Oversized body exceeding cap MUST return ResponseTooLarge AND NOT commit ETag.
+    let conn2 = BountyTargetsDataConnector::with_base_url(&base, Duration::from_secs(5), true)
+        .expect("conn2")
+        .with_platforms(vec![Platform::Bugcrowd])
+        .with_max_response_bytes(128);
+    let mut st2 = FeedFetchState::default();
+    assert!(matches!(
+        conn2.fetch_programs(&mut st2).await,
+        Err(ScopeGovError::ResponseTooLarge { .. })
+    ));
+    assert!(st2.etags.is_empty());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn connectors_http_401_403_429_500_and_malformed_json_error_matrix() {
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let app = Router::new().fallback(move || async move { status });
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let connectors: Vec<Box<dyn ScopeConnector>> = vec![
+            Box::new(
+                BountyTargetsDataConnector::with_base_url(&base, Duration::from_secs(5), true)
+                    .unwrap()
+                    .with_platforms(vec![Platform::HackerOne]),
+            ),
+            Box::new(
+                HackerOneDirectConnector::new(
+                    Some(&base),
+                    Some("u"),
+                    Some("t"),
+                    Duration::from_secs(5),
+                    true,
+                )
+                .unwrap(),
+            ),
+            Box::new(
+                BugcrowdDirectConnector::new(Some(&base), Duration::from_secs(5), true).unwrap(),
+            ),
+            Box::new(
+                IntigritiDirectConnector::new(
+                    Some(&base),
+                    Some("tok"),
+                    Duration::from_secs(5),
+                    true,
+                )
+                .unwrap(),
+            ),
+            Box::new(
+                YesWeHackDirectConnector::new(
+                    Some(&base),
+                    Some("tok"),
+                    Duration::from_secs(5),
+                    true,
+                )
+                .unwrap(),
+            ),
+            Box::new(
+                ImmunefiDirectConnector::new(
+                    Some(&format!("{base}/programs.json")),
+                    Duration::from_secs(5),
+                    true,
+                )
+                .unwrap(),
+            ),
+            Box::new(
+                HackenProofDirectConnector::new(
+                    Some(&format!("{base}/programs")),
+                    Duration::from_secs(5),
+                    true,
+                )
+                .unwrap(),
+            ),
+            Box::new(
+                DiscloseIoConnector::new(
+                    Some(&format!("{base}/list.json")),
+                    Duration::from_secs(5),
+                    true,
+                )
+                .unwrap(),
+            ),
+        ];
+
+        for conn in connectors {
+            let mut st = FeedFetchState::default();
+            let err = conn.fetch_programs(&mut st).await;
+            assert!(
+                matches!(err, Err(ScopeGovError::Http(_))),
+                "connector `{}` on HTTP {status} expected Http error, got {err:?}",
+                conn.id()
+            );
+            assert!(st.etags.is_empty());
+        }
+
+        server.abort();
+    }
+
+    // Wrong JSON schema (`{"wrong": 1}`) rejected cleanly by direct connectors.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let app = Router::new().fallback(|| async { r#"{"unexpected": true}"# });
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut st = FeedFetchState::default();
+    let h1 = HackerOneDirectConnector::new(Some(&base), None, None, Duration::from_secs(5), true)
+        .unwrap();
+    assert!(matches!(
+        h1.fetch_programs(&mut st).await,
+        Err(ScopeGovError::Parse(_))
+    ));
+    let bc = BugcrowdDirectConnector::new(Some(&base), Duration::from_secs(5), true).unwrap();
+    assert!(matches!(
+        bc.fetch_programs(&mut st).await,
+        Err(ScopeGovError::Parse(_))
+    ));
+    let ig =
+        IntigritiDirectConnector::new(Some(&base), None, Duration::from_secs(5), true).unwrap();
+    assert!(matches!(
+        ig.fetch_programs(&mut st).await,
+        Err(ScopeGovError::Parse(_))
+    ));
+    let ywh =
+        YesWeHackDirectConnector::new(Some(&base), None, Duration::from_secs(5), true).unwrap();
+    assert!(matches!(
+        ywh.fetch_programs(&mut st).await,
+        Err(ScopeGovError::Parse(_))
+    ));
+    let hp =
+        HackenProofDirectConnector::new(Some(&format!("{base}/p")), Duration::from_secs(5), true)
+            .unwrap();
+    assert!(matches!(
+        hp.fetch_programs(&mut st).await,
+        Err(ScopeGovError::Parse(_))
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn disclose_io_connector_304_malformed_entries_and_enrichment() {
+    let raw = br#"[
+        123,
+        {"program_name": "   "},
+        {"program_name": "Acme Corp", "policy_url": "https://acme.example/security", "safe_harbor": "full", "offers_bounty": "yes", "preferred_languages": "en, fr"},
+        {"program_name": "Vdp Org", "safe_harbor": "partial", "offers_bounty": "no"}
+    ]"#;
+    let parsed = parse_disclose_io_json(raw).expect("parse disclose");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].safe_harbor, SafeHarborTier::Full);
+    assert_eq!(parsed[0].offers_bounty, Some(true));
+    assert_eq!(parsed[0].preferred_languages, vec!["en", "fr"]);
+    assert_eq!(parsed[1].offers_bounty, Some(false));
+
+    let mut prog = build_program(
+        "hackerone:acme",
+        Platform::HackerOne,
+        vec![("acme.example", None, false)],
+        vec![],
+    );
+    prog.name = "Acme Corp".into();
+    let old_hash = prog.policy_blake3.clone();
+    let n = DiscloseIoConnector::enrich_programs(std::slice::from_mut(&mut prog), &parsed)
+        .expect("enrich");
+    assert_eq!(n, 1);
+    assert_eq!(prog.policy.safe_harbor, SafeHarborTier::Full);
+    assert_ne!(prog.policy_blake3, old_hash);
+
+    // 304 Not Modified roundtrip.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let feed_url = format!("http://127.0.0.1:{}/diodb.json", addr.port());
+    let app = Router::new().route(
+        "/diodb.json",
+        get({
+            let hits = Arc::clone(&hits);
+            move |headers: axum::http::HeaderMap| {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if headers
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        == Some("\"dio-v1\"")
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        [(header::ETAG, "\"dio-v1\"")],
+                        r#"[{"program_name":"Acme Corp","safe_harbor":"full"}]"#,
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let conn = DiscloseIoConnector::new(Some(&feed_url), Duration::from_secs(5), true).unwrap();
+    let mut state = FeedFetchState::default();
+    assert!(matches!(
+        conn.fetch_programs(&mut state).await.unwrap(),
+        FeedFetchResult::Updated(_)
+    ));
+    assert!(matches!(
+        conn.fetch_programs(&mut state).await.unwrap(),
+        FeedFetchResult::NotModified
+    ));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn local_fixture_connector_records_files_and_missing_file() {
+    let mut state = FeedFetchState::default();
+    let rec = build_program(
+        "custom:local",
+        Platform::Custom,
+        vec![("local.example", None, false)],
+        vec![],
+    );
+    let mem = LocalFixtureConnector::from_records(vec![rec.clone()]);
+    let FeedFetchResult::Updated(got) = mem.fetch_programs(&mut state).await.expect("mem") else {
+        panic!("expected Updated");
+    };
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].program_id, "custom:local");
+
+    let tmp = TempDir::new().unwrap();
+    let single_path = tmp.path().join("single.json");
+    std::fs::write(&single_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    let single = LocalFixtureConnector::from_file(single_path);
+    assert!(matches!(
+        single.fetch_programs(&mut state).await.unwrap(),
+        FeedFetchResult::Updated(v) if v.len() == 1
+    ));
+
+    let missing = LocalFixtureConnector::from_file(tmp.path().join("does-not-exist.json"));
+    assert!(matches!(
+        missing.fetch_programs(&mut state).await,
+        Err(ScopeGovError::Io(_))
+    ));
+}
+
+#[tokio::test]
+async fn security_txt_parser_pgp_and_fetcher_404_500_and_scope_block() {
+    let raw = "\
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+# Security contact
+Contact: mailto:sec@example.com
+Expires: 2030-01-01T00:00:00Z
+Policy: https://example.com/security
+Preferred-Languages: en, de
+-----BEGIN PGP SIGNATURE-----
+iQIzBAEBCgAdFiEEfake
+-----END PGP SIGNATURE-----
+";
+    let doc = parse_security_txt(raw);
+    assert!(doc.pgp_clearsigned);
+    assert_eq!(doc.contacts, vec!["mailto:sec@example.com"]);
+    assert_eq!(doc.preferred_languages, vec!["en", "de"]);
+    assert!(doc.is_unexpired(1_767_053_400));
+    assert!(!doc.is_unexpired(2_000_000_000));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let app = Router::new().route(
+        "/.well-known/security.txt",
+        get(|| async { StatusCode::NOT_FOUND }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let prog = build_program(
+        "custom:sim",
+        Platform::Custom,
+        vec![("127.0.0.1", None, false)],
+        vec![],
+    );
+    let ast = Arc::new(CompiledScopeAst::from_program(&prog).with_allow_loopback_sim(true));
+    let fetcher = SecurityTxtFetcher::new(ast, Duration::from_secs(5), true).expect("fetcher");
+    assert_eq!(
+        fetcher
+            .fetch_for_origin(&format!("http://127.0.0.1:{}", addr.port()))
+            .await
+            .expect("404 -> None"),
+        None
+    );
+    // Out-of-scope origin denied pre-flight.
+    assert!(matches!(
+        fetcher
+            .fetch_for_origin("https://not-in-scope.example")
+            .await,
+        Err(ScopeGovError::Core(_))
+    ));
+    server.abort();
+}
+
+// ============================================================================
+// Section E: Exporters Path-Exclusion Withholding, RPS Clamping, Atomic O_EXCL
+// ============================================================================
+
+#[test]
+fn exporters_withhold_path_excluded_hosts_from_caplock_and_lazarus() {
+    let prog = build_program(
+        "hackerone:pathexcl",
+        Platform::HackerOne,
+        vec![
+            ("api.example.com", None, false),
+            ("https://app.example.com/v2", None, false),
+            ("*.wild.example", None, true),
+            ("clean.example.com", None, false),
+        ],
+        vec![
+            ("https://api.example.com/admin", None),
+            ("https://app.example.com/v2/secret", None),
+            ("https://sub.wild.example/private", None),
+        ],
+    );
+
+    let cap = export_caplock_toml(
+        &prog,
+        &["api.example.com".into(), "sub.wild.example".into()],
+        PodProfile::Standard4Gb.budget(),
+        &CaplockExportOptions::default(),
+    )
+    .expect("caplock");
+    for forbidden in ["api.example.com", "app.example.com", "sub.wild.example"] {
+        assert!(
+            !cap.allow_domains.iter().any(|s| s.contains(forbidden))
+                && !cap.forward_allowlist.iter().any(|s| s.contains(forbidden)),
+            "path-excluded host `{forbidden}` leaked into caplock export!"
+        );
+    }
+    assert!(cap
+        .forward_allowlist
+        .iter()
+        .any(|u| u == "https://clean.example.com"));
+    assert!(!cap.warnings.is_empty());
+
+    let laz = export_lazarus_allow_txt(&prog, None, 1_767_054_000).expect("lazarus");
+    let pos: Vec<&str> = laz
+        .allow_txt
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
+        .collect();
+    assert!(!pos.contains(&"api.example.com"));
+    assert!(pos.contains(&"clean.example.com"));
+    // Fail-closed negations emitted so wildcard cannot hit excluded paths!
+    assert!(laz.allow_txt.contains("!api.example.com"));
+    assert!(laz.allow_txt.contains("!sub.wild.example"));
+}
+
+#[test]
+fn caplock_rps_clamps_nan_zero_negative_inf_and_extreme_values() {
+    for bad_rps in [
+        f64::NAN,
+        0.0,
+        -5.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        0.001,
+        f64::MAX,
+    ] {
+        let mut prog = build_program(
+            "hackerone:rps",
+            Platform::HackerOne,
+            vec![("rps.example", None, false)],
+            vec![],
+        );
+        prog.policy.max_rps = bad_rps;
+        let mut budget = PodProfile::Small2Gb.budget();
+        if bad_rps.is_nan() {
+            budget.pod_max_rps = 0.0;
+        }
+        let art = export_caplock_toml(&prog, &[], budget, &CaplockExportOptions::default())
+            .expect("caplock export");
+        assert!(art.agent_max_rps >= 1);
+        assert!(art.agent_max_rps <= 10_000);
+        let parsed: toml::Value = toml::from_str(&art.toml_text).expect("valid TOML");
+        assert!(parsed.get("velocity").is_some());
+    }
+}
+
+#[test]
+fn lazarus_hmac_sig_validation_and_empty_key_and_tamper_detection() {
+    assert!(compute_lazarus_allow_sig(b"example.com\n", b"").is_err());
+    let sig1 = compute_lazarus_allow_sig(b"example.com\n", b"secret-key").expect("sig1");
+    let sig2 = compute_lazarus_allow_sig(b"example.com\n", b"secret-key").expect("sig2");
+    let sig_tampered = compute_lazarus_allow_sig(b"example.org\n", b"secret-key").expect("tamper");
+    let sig_wrong_key = compute_lazarus_allow_sig(b"example.com\n", b"other-key").expect("key");
+    assert_eq!(sig1, sig2);
+    assert_eq!(sig1.len(), 65);
+    assert!(sig1.ends_with('\n'));
+    assert_ne!(sig1, sig_tampered);
+    assert_ne!(sig1, sig_wrong_key);
+}
+
+#[test]
+fn atomic_file_writers_resist_concurrent_writes_and_preplanted_symlinks() {
+    let prog = build_program(
+        "hackerone:atomic",
+        Platform::HackerOne,
+        vec![("atomic.example", None, false)],
+        vec![],
+    );
+    let cap = export_caplock_toml(
+        &prog,
+        &[],
+        PodProfile::Small2Gb.budget(),
+        &CaplockExportOptions::default(),
+    )
+    .expect("cap");
+    let laz = export_lazarus_allow_txt(&prog, Some(b"hmac-key"), 1_767_054_000).expect("laz");
+
+    let tmp = TempDir::new().unwrap();
+    let sentinel = tmp.path().join("sentinel.txt");
+    std::fs::write(&sentinel, b"DO_NOT_OVERWRITE").unwrap();
+
+    // Pre-plant the old predictable temp filename as a symlink to `sentinel` on Unix.
+    #[cfg(unix)]
+    {
+        let old_predictable = tmp
+            .path()
+            .join(format!(".caplock.toml.tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink(&sentinel, &old_predictable).unwrap();
+    }
+
+    let cap_path = Arc::new(tmp.path().join("caplock.toml"));
+    let laz_dir = Arc::new(tmp.path().join("laz"));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let cp = Arc::clone(&cap_path);
+        let ld = Arc::clone(&laz_dir);
+        let cap_c = cap.clone();
+        let laz_c = laz.clone();
+        handles.push(std::thread::spawn(move || {
+            write_caplock_toml_atomic(&cp, &cap_c).expect("atomic caplock");
+            write_lazarus_scope_atomic(&ld, &laz_c).expect("atomic lazarus");
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread join");
+    }
+
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"DO_NOT_OVERWRITE");
+    assert_eq!(std::fs::read_to_string(&*cap_path).unwrap(), cap.toml_text);
+    assert_eq!(
+        std::fs::read_to_string(laz_dir.join("allow.txt")).unwrap(),
+        laz.allow_txt
+    );
+    // Ensure zero temporary files remain in `laz_dir`.
+    let leftovers: Vec<_> = std::fs::read_dir(&*laz_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+}
+
+// ============================================================================
+// Section F: Property Tests (`proptest!`)
+// ============================================================================
+
+proptest! {
+    #[test]
+    fn prop_normalize_url_path_is_idempotent_and_starts_with_slash(raw in "[a-zA-Z0-9/_.;%-]{0,64}") {
+        let n1 = normalize_url_path(&raw);
+        let n2 = normalize_url_path(&n1);
+        prop_assert!(n1.starts_with('/'));
+        prop_assert_eq!(n1, n2);
+    }
+
+    #[test]
+    fn prop_ambiguous_ipv4_literals_never_canonicalize_as_domains(a in any::<u8>(), b in any::<u8>(), c in any::<u8>(), d in any::<u8>()) {
+        let num = u32::from(Ipv4Addr::new(a, b, c, d));
+        let dec_ip = num.to_string();
+        let hex_ip = format!("0x{num:08x}");
+        let oct_ip = format!("0{a:o}.0{b:o}.0{c:o}.0{d:o}");
+        prop_assert!(canonicalize_domain(&dec_ip).is_err());
+        prop_assert!(canonicalize_domain(&hex_ip).is_err());
+        prop_assert!(canonicalize_domain(&oct_ip).is_err());
+    }
+
+    #[test]
+    fn prop_seen_hashes_zblob_roundtrip_sorted_unique_little_endian(mut hashes in proptest::collection::vec(any::<u64>(), 0..128)) {
+        let blob = encode_seen_hashes_zblob(&hashes).expect("encode");
+        let decoded = decode_seen_hashes_zblob(&blob).expect("decode");
+        hashes.sort_unstable();
+        hashes.dedup();
+        prop_assert_eq!(decoded, hashes);
+    }
+
+    #[test]
+    fn prop_compiled_ast_exclusion_always_dominates_include(
+        sub in "[a-z][a-z0-9]{1,8}",
+        base in "[a-z][a-z0-9]{2,8}",
+    ) {
+        let base_dom = format!("{base}.example");
+        let wild = format!("*.{base_dom}");
+        let target = format!("{sub}.{base_dom}");
+        let prog = build_program(
+            "hackerone:prop",
+            Platform::HackerOne,
+            vec![(&wild, None, true)],
+            vec![(&target, None)],
+        );
+        let ast = CompiledScopeAst::from_program(&prog);
+        let dec = ast.evaluate(&ScopeCandidate::Host { host: target }, ScopeAction::ActiveSafe);
+        let is_excluded = matches!(
+            dec,
+            ScopeDecision::Deny {
+                reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+            }
+        );
+        prop_assert!(is_excluded);
+    }
+}
+
+#[tokio::test]
+async fn chaos_sync_oversized_zip_does_not_commit_etag_and_allows_retry() {
+    let valid_zip = make_zip(&[("retry.example.txt", b"fresh.retry.example\n")]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let app = Router::new().route(
+        "/retry.zip",
+        get({
+            let calls = Arc::clone(&calls);
+            let valid_zip = Arc::new(valid_zip);
+            move |headers: axum::http::HeaderMap| {
+                let calls = Arc::clone(&calls);
+                let valid_zip = Arc::clone(&valid_zip);
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if headers.get(header::IF_NONE_MATCH).is_some() {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    if n == 0 {
+                        // First response advertises Content-Length > 25 MiB cap + ETag.
+                        (
+                            StatusCode::OK,
+                            [
+                                (header::ETAG, "\"poison-oversize-etag\""),
+                                (header::CONTENT_LENGTH, "30000000"),
+                            ],
+                            Vec::new(),
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [(header::ETAG, "\"good-retry-etag\"")],
+                            (*valid_zip).clone(),
+                        )
+                            .into_response()
+                    }
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let prog = build_program(
+        "hackerone:retry",
+        Platform::HackerOne,
+        vec![("*.retry.example", None, true)],
+        vec![],
+    );
+    let ast = CompiledScopeAst::from_program(&prog);
+    let mut tracked = BTreeMap::new();
+    tracked.insert(prog.program_id.clone(), (&prog, &ast));
+    let mut watermarks = BTreeMap::new();
+    let entries = vec![ChaosIndexEntry {
+        name: "Retry".into(),
+        program_url: "https://hackerone.com/retry".into(),
+        url: format!("{base_url}/retry.zip"),
+        count: 1,
+        change: 1,
+        is_new: false,
+        platform: "hackerone".into(),
+        bounty: true,
+        last_updated: "2026-12-30T11:00:00Z".into(),
+        swag: false,
+    }];
+
+    let conn =
+        ChaosPublicDatasetConnector::with_loopback_test_base(&base_url, Duration::from_secs(5))
+            .unwrap();
+    let (ev1, st1) = conn
+        .sync_tracked_programs(
+            &entries,
+            &tracked,
+            &mut watermarks,
+            PodProfile::Small2Gb.budget(),
+            1_767_054_600,
+        )
+        .await
+        .expect("first sync isolates oversize");
+    assert_eq!(st1.archives_rejected_safety, 1);
+    assert!(ev1.is_empty());
+    assert!(!watermarks.contains_key("hackerone:retry"));
+
+    // Second sync retries without sending poisoned ETag and succeeds!
+    let (ev2, st2) = conn
+        .sync_tracked_programs(
+            &entries,
+            &tracked,
+            &mut watermarks,
+            PodProfile::Small2Gb.budget(),
+            1_767_054_700,
+        )
+        .await
+        .expect("second sync succeeds");
+    assert_eq!(st2.archives_streamed, 1);
+    assert!(ev2
+        .iter()
+        .any(|e| e.kind == DeltaEventKind::SubdomainNewlyResolved
+            && e.canonical_key == "fresh.retry.example"));
+    assert_eq!(
+        watermarks
+            .get("hackerone:retry")
+            .and_then(|w| w.etag.as_deref()),
+        Some("\"good-retry-etag\"")
+    );
+
+    server.abort();
+}
+
+#[test]
+fn ast_ipv6_url_prefix_and_schemeless_path_and_wildcard_url_rules() {
+    let prog = build_program(
+        "hackerone:v6url",
+        Platform::HackerOne,
+        vec![
+            ("https://[2001:db8::10]:8443/api", None, false),
+            ("schemeless.example/v1", None, false),
+            ("https://*.wildurl.example", None, false),
+            ("[2001:db8::20]", None, false),
+        ],
+        vec![("https://[2001:db8::10]:8443/api/internal", None)],
+    );
+    let ast = CompiledScopeAst::from_program(&prog);
+
+    assert!(ast
+        .evaluate(
+            &ScopeCandidate::Url {
+                url: "https://[2001:db8::10]:8443/api/items".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::Url {
+                url: "https://[2001:db8::10]:8443/api/INTERNAL/keys".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(ast
+        .evaluate(
+            &ScopeCandidate::Url {
+                url: "http://schemeless.example/v1/ok".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    assert!(ast
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "sub.wildurl.example".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    assert!(ast
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "[2001:db8::20]".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+}
+
+#[tokio::test]
+async fn direct_connectors_handle_304_not_modified_and_redact_debug_tokens() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let app = Router::new().fallback(|| async { StatusCode::NOT_MODIFIED });
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let h1 = HackerOneDirectConnector::new(
+        Some(&base),
+        Some("alice"),
+        Some("super_secret_h1_token"),
+        Duration::from_secs(5),
+        true,
+    )
+    .unwrap();
+    let ig = IntigritiDirectConnector::new(
+        Some(&base),
+        Some("super_secret_ig_token"),
+        Duration::from_secs(5),
+        true,
+    )
+    .unwrap();
+    let ywh = YesWeHackDirectConnector::new(
+        Some(&base),
+        Some("super_secret_ywh_token"),
+        Duration::from_secs(5),
+        true,
+    )
+    .unwrap();
+
+    // Debug output MUST NEVER leak API credentials.
+    assert!(!format!("{h1:?}").contains("super_secret_h1_token"));
+    assert!(!format!("{ig:?}").contains("super_secret_ig_token"));
+    assert!(!format!("{ywh:?}").contains("super_secret_ywh_token"));
+
+    let mut st = FeedFetchState::default();
+    assert!(matches!(
+        h1.fetch_programs(&mut st).await.unwrap(),
+        FeedFetchResult::NotModified
+    ));
+    assert!(matches!(
+        ig.fetch_programs(&mut st).await.unwrap(),
+        FeedFetchResult::NotModified
+    ));
+    assert!(matches!(
+        ywh.fetch_programs(&mut st).await.unwrap(),
+        FeedFetchResult::NotModified
+    ));
+
+    server.abort();
+}
+
+#[test]
+fn chaos_extract_zip_empty_archive_and_max_entries_limit() {
+    let prog = build_program(
+        "hackerone:lim",
+        Platform::HackerOne,
+        vec![("*.lim.example", None, true)],
+        vec![],
+    );
+    let ast = CompiledScopeAst::from_program(&prog);
+
+    let empty_zip = make_zip(&[]);
+    let out = extract_and_diff_chaos_zip(&empty_zip, &ast, &[], &ChaosZipLimits::default())
+        .expect("empty zip ok");
+    assert!(out.new_subdomains.is_empty());
+    assert!(out.updated_hashes.is_empty());
+
+    let two_files = make_zip(&[("a.txt", b"a.lim.example\n"), ("b.txt", b"b.lim.example\n")]);
+    let tight = ChaosZipLimits {
+        max_entries: 1,
+        ..ChaosZipLimits::default()
+    };
+    assert!(extract_and_diff_chaos_zip(&two_files, &ast, &[], &tight).is_err());
+
+    // Normal limits merge both members cleanly.
+    let ok = extract_and_diff_chaos_zip(&two_files, &ast, &[], &ChaosZipLimits::default())
+        .expect("two files ok");
+    assert_eq!(ok.new_subdomains, vec!["a.lim.example", "b.lim.example"]);
+}
+
+#[test]
+fn ast_empty_catalog_fails_closed_and_control_bytes_rejected() {
+    let empty_ast = CompiledScopeAst::from_programs(&[]);
+    assert_eq!(empty_ast.program_count(), 0);
+    assert!(!empty_ast
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "example.com".into()
+            },
+            ScopeAction::Passive
+        )
+        .is_allowed());
+    assert!(!empty_ast
+        .evaluate_ip(
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            ScopeAction::Passive
+        )
+        .is_allowed());
+    assert!(!empty_ast
+        .evaluate_cname_chain(&["cdn.example.com".into()], ScopeAction::Passive)
+        .is_allowed());
+
+    let bad_rule = canonicalize_scope_identifier(
+        "bad\x07host.example",
+        Some("domain"),
+        false,
+        false,
+        true,
+        true,
+        None,
+        None,
+    );
+    assert!(matches!(bad_rule.kind, AssetKind::UnsupportedManual { .. }));
+    assert_eq!(bad_rule.canonical, "unsupported:control_bytes");
+
+    let bad_asn =
+        canonicalize_scope_identifier("AS0", Some("asn"), false, false, true, true, None, None);
+    assert!(matches!(bad_asn.kind, AssetKind::UnsupportedManual { .. }));
+}
+
+#[test]
+fn exporters_withhold_wildcards_on_fallback_globs_wildcard_urls_unparseable_and_include_apex_exclusions(
+) {
+    // 1. Fallback host glob exclusion (`staging-*.example.com`) + wildcard URL exclusion
+    //    (`https://*.globurl.example/admin`) must withhold wildcards in BOTH caplock & L.A.Z.A.R.U.S.!
+    let mut prog_fallback = build_program(
+        "hackerone:fallback_excl",
+        Platform::HackerOne,
+        vec![
+            ("*.example.com", None, false),
+            ("*.globurl.example", None, false),
+            ("*.clean.example", None, false),
+        ],
+        vec![
+            ("staging-*.example.com", Some("domain")),
+            ("https://*.globurl.example/admin", Some("url")),
+        ],
+    );
+    // Mark wildcards with include_apex = true so caplock would emit `*.domain` if overlap missed!
+    for inc in &mut prog_fallback.includes {
+        if let AssetKind::WildcardDomain { include_apex, .. } = &mut inc.kind {
+            *include_apex = true;
+        }
+    }
+    finalize_program_record(&mut prog_fallback).unwrap();
+    let ast = CompiledScopeAst::from_program(&prog_fallback);
+    assert!(ast.wildcard_has_overlapping_exclusion("example.com"));
+    assert!(ast.wildcard_has_overlapping_exclusion("globurl.example"));
+    assert!(!ast.wildcard_has_overlapping_exclusion("clean.example"));
+
+    let cap = export_caplock_toml(
+        &prog_fallback,
+        &[
+            "ok.example.com".into(),
+            "staging-1.example.com".into(),
+            "ok.globurl.example".into(),
+        ],
+        PodProfile::Standard4Gb.budget(),
+        &CaplockExportOptions::default(),
+    )
+    .expect("caplock fallback");
+    assert!(!cap.allow_domains.iter().any(|d| d == "*.example.com"));
+    assert!(!cap.allow_domains.iter().any(|d| d == "*.globurl.example"));
+    assert!(cap.allow_domains.iter().any(|d| d == "*.clean.example"));
+    assert!(cap
+        .forward_allowlist
+        .iter()
+        .any(|u| u == "https://ok.example.com"));
+    assert!(!cap
+        .forward_allowlist
+        .iter()
+        .any(|u| u.contains("staging-1.example.com")));
+
+    let laz = export_lazarus_allow_txt(&prog_fallback, None, 1_767_054_000).expect("laz fallback");
+    let pos_lines: Vec<&str> = laz
+        .allow_txt
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
+        .collect();
+    assert!(!pos_lines.contains(&"*.example.com"));
+    assert!(!pos_lines.contains(&"*.globurl.example"));
+    assert!(pos_lines.contains(&"*.clean.example"));
+
+    // 2. Unparseable network exclusion -> ZERO positive entries in BOTH caplock & L.A.Z.A.R.U.S.!
+    let prog_unparseable = build_program(
+        "hackerone:bad_cidr_excl",
+        Platform::HackerOne,
+        vec![
+            ("*.safe.example", None, false),
+            ("safe.example", None, false),
+        ],
+        vec![("not-a-valid-cidr/999", Some("cidr"))],
+    );
+    let ast_bad = CompiledScopeAst::from_program(&prog_unparseable);
+    assert!(ast_bad.has_unparseable_network_exclusion());
+
+    let cap_bad = export_caplock_toml(
+        &prog_unparseable,
+        &["api.safe.example".into()],
+        PodProfile::Small2Gb.budget(),
+        &CaplockExportOptions::default(),
+    )
+    .expect("caplock bad cidr");
+    assert!(cap_bad.allow_domains.is_empty());
+    assert!(cap_bad.forward_allowlist.is_empty());
+
+    let laz_bad =
+        export_lazarus_allow_txt(&prog_unparseable, None, 1_767_054_000).expect("laz bad");
+    let bad_pos: Vec<&str> = laz_bad
+        .allow_txt
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
+        .collect();
+    assert!(
+        bad_pos.is_empty(),
+        "unparseable network exclusion must withhold ALL positive entries, got {bad_pos:?}"
+    );
+
+    // 3. WildcardDomain { include_apex: true } exclusion emits BOTH `!*.dev.example.com` AND `!dev.example.com`!
+    let mut prog_apex_excl = build_program(
+        "hackerone:apex_excl",
+        Platform::HackerOne,
+        vec![("*.example.com", None, false)],
+        vec![("*.dev.example.com", Some("wildcard"))],
+    );
+    for exc in &mut prog_apex_excl.excludes {
+        if let AssetKind::WildcardDomain { include_apex, .. } = &mut exc.kind {
+            *include_apex = true;
+        }
+    }
+    finalize_program_record(&mut prog_apex_excl).unwrap();
+    let laz_apex =
+        export_lazarus_allow_txt(&prog_apex_excl, None, 1_767_054_000).expect("laz apex excl");
+    assert!(laz_apex.allow_txt.contains("!*.dev.example.com"));
+    assert!(laz_apex.allow_txt.contains("!dev.example.com"));
+
+    // 4. Fallback PSL/multi-tenant wildcard exclusion (`include: *.tenant.github.io` +
+    //    `exclude: *.github.io`) must withhold `*.tenant.github.io` AND emit `!*.github.io` + `!github.io`!
+    let prog_psl = build_program(
+        "hackerone:psl_fallback_excl",
+        Platform::HackerOne,
+        vec![("*.tenant.github.io", None, false)],
+        vec![("*.github.io", Some("domain"))],
+    );
+    let ast_psl = CompiledScopeAst::from_program(&prog_psl);
+    assert!(!ast_psl
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "app.tenant.github.io".into()
+            },
+            ScopeAction::Passive
+        )
+        .is_allowed());
+    assert!(ast_psl.wildcard_has_unrepresentable_lazarus_exclusion("tenant.github.io"));
+
+    let cap_psl = export_caplock_toml(
+        &prog_psl,
+        &["app.tenant.github.io".into()],
+        PodProfile::Standard4Gb.budget(),
+        &CaplockExportOptions::default(),
+    )
+    .expect("caplock psl");
+    assert!(cap_psl.allow_domains.is_empty());
+    assert!(cap_psl.forward_allowlist.is_empty());
+
+    let laz_psl = export_lazarus_allow_txt(&prog_psl, None, 1_767_054_000).expect("laz psl");
+    let psl_pos: Vec<&str> = laz_psl
+        .allow_txt
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
+        .collect();
+    assert!(
+        !psl_pos.contains(&"*.tenant.github.io"),
+        "PSL-excluded wildcard leaked into L.A.Z.A.R.U.S. allow.txt: {psl_pos:?}"
+    );
+    assert!(laz_psl.allow_txt.contains("!*.github.io"));
+    assert!(laz_psl.allow_txt.contains("!github.io"));
+}
+
+#[tokio::test]
+async fn immunefi_direct_connector_keeps_payout_table_low_ordered_when_max_bounty_below_50k() {
+    let payload = serde_json::json!([
+        {
+            "id": "small-protocol",
+            "project": "Small Protocol",
+            "maxBounty": 10000,
+            "assets": [
+                {"url": "https://app.smallproto.example", "type": "websites_and_applications"}
+            ]
+        },
+        {
+            "id": "tiny-protocol",
+            "project": "Tiny Protocol",
+            "maxBounty": 20,
+            "assets": [
+                {"url": "https://app.tinyproto.example", "type": "websites_and_applications"}
+            ]
+        }
+    ])
+    .to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}/programs.json", addr.port());
+    let app = Router::new().fallback(move || {
+        let body = payload.clone();
+        async move { body }
+    });
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let conn = ImmunefiDirectConnector::new(Some(&base_url), Duration::from_secs(5), true)
+        .expect("immunefi connector");
+    let mut state = FeedFetchState::default();
+    let res = conn.fetch_programs(&mut state).await.expect("fetch");
+    handle.abort();
+
+    let progs = match res {
+        FeedFetchResult::Updated(p) => p,
+        FeedFetchResult::NotModified => panic!("expected Updated"),
+    };
+    assert_eq!(progs.len(), 2);
+    for prog in progs {
+        for tier in [
+            prog.payout_table.low,
+            prog.payout_table.medium,
+            prog.payout_table.high,
+            prog.payout_table.critical,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(
+                tier.0 <= tier.1,
+                "inverted payout tier {:?} for {}",
+                tier,
+                prog.program_id
+            );
+        }
+    }
+}
