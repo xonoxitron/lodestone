@@ -1,7 +1,7 @@
 //! First-Mover Duplicate-Race & Program SLA-Liquidity Engine (`competition`).
 //!
-//! Strictly defensive, passive, and analytical quantitative economics for authorized
-//! continuous attack-surface monitoring:
+//! Authorized, scope-governed analytical quantitative economics for autonomous pentest and
+//! continuous bug bounty attack-surface monitoring:
 //! - **Sub-Critical Hawkes Self-Exciting Crowd Intensity** (Hawkes 1971; Laub et al. 2021):
 //!   models hunter-attention bursts following program launches, scope expansions, Chaos
 //!   updates, and public disclosures using an `O(1)` recursive exponential kernel with
@@ -70,6 +70,7 @@ const GL8_WEIGHTS: [f64; 8] = [
 
 /// Tunable configuration for [`CompetitionEngine`] (TOML/JSON-serializable).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RawCompetitionConfig")]
 pub struct CompetitionConfig {
     /// Baseline crowd arrival rate scalar `mu_0` (normalized competitor arrivals per Weibull scale).
     pub base_arrival_rate: f64,
@@ -101,6 +102,72 @@ pub struct CompetitionConfig {
     pub triage_staleness_horizon_hours: f64,
     /// Maximum number of per-program Hawkes states retained in memory (pod RAM cap).
     pub max_tracked_programs: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+struct RawCompetitionConfig {
+    base_arrival_rate: f64,
+    hawkes_alpha_per_hour: f64,
+    hawkes_beta_per_hour: f64,
+    chaos_popularity_weight: f64,
+    public_program_crowd_boost: f64,
+    private_program_crowd_factor: f64,
+    weibull_shape_k: f64,
+    weibull_scale_hours: f64,
+    urgency_half_saturation: f64,
+    sla_prior_shape: f64,
+    prior_triage_hours: f64,
+    prior_bounty_hours: f64,
+    payout_discount_rate_per_hour: f64,
+    triage_staleness_horizon_hours: f64,
+    max_tracked_programs: usize,
+}
+
+impl Default for RawCompetitionConfig {
+    fn default() -> Self {
+        let d = CompetitionConfig::default();
+        Self {
+            base_arrival_rate: d.base_arrival_rate,
+            hawkes_alpha_per_hour: d.hawkes_alpha_per_hour,
+            hawkes_beta_per_hour: d.hawkes_beta_per_hour,
+            chaos_popularity_weight: d.chaos_popularity_weight,
+            public_program_crowd_boost: d.public_program_crowd_boost,
+            private_program_crowd_factor: d.private_program_crowd_factor,
+            weibull_shape_k: d.weibull_shape_k,
+            weibull_scale_hours: d.weibull_scale_hours,
+            urgency_half_saturation: d.urgency_half_saturation,
+            sla_prior_shape: d.sla_prior_shape,
+            prior_triage_hours: d.prior_triage_hours,
+            prior_bounty_hours: d.prior_bounty_hours,
+            payout_discount_rate_per_hour: d.payout_discount_rate_per_hour,
+            triage_staleness_horizon_hours: d.triage_staleness_horizon_hours,
+            max_tracked_programs: d.max_tracked_programs,
+        }
+    }
+}
+
+impl From<RawCompetitionConfig> for CompetitionConfig {
+    fn from(raw: RawCompetitionConfig) -> Self {
+        Self {
+            base_arrival_rate: raw.base_arrival_rate,
+            hawkes_alpha_per_hour: raw.hawkes_alpha_per_hour,
+            hawkes_beta_per_hour: raw.hawkes_beta_per_hour,
+            chaos_popularity_weight: raw.chaos_popularity_weight,
+            public_program_crowd_boost: raw.public_program_crowd_boost,
+            private_program_crowd_factor: raw.private_program_crowd_factor,
+            weibull_shape_k: raw.weibull_shape_k,
+            weibull_scale_hours: raw.weibull_scale_hours,
+            urgency_half_saturation: raw.urgency_half_saturation,
+            sla_prior_shape: raw.sla_prior_shape,
+            prior_triage_hours: raw.prior_triage_hours,
+            prior_bounty_hours: raw.prior_bounty_hours,
+            payout_discount_rate_per_hour: raw.payout_discount_rate_per_hour,
+            triage_staleness_horizon_hours: raw.triage_staleness_horizon_hours,
+            max_tracked_programs: raw.max_tracked_programs,
+        }
+        .sanitized()
+    }
 }
 
 impl Default for CompetitionConfig {
@@ -450,34 +517,245 @@ pub fn integrate_weibull_hawkes_hazard(
     sanitize_nonneg(base + burst, 0.0).min(1e12)
 }
 
-/// Exact 8-point Gauss-Legendre integral of the constant baseline `mu * h_W(u)` over `[a, b]`
-/// in the cumulative-hazard coordinate `y = (u / theta)^k` (`< 1e-14` accuracy for all `k > 0`).
+/// Exact closed-form integral of the constant baseline `mu * h_W(u)` over `[a, b]`
+/// in the cumulative-hazard coordinate `y = (u / theta)^k`: `mu * (y_b - y_a)`.
+///
+/// Uses `ya * expm1(k * ln_1p((b - a) / a))` when `(b - a) < 1e-3 * a` to eliminate
+/// catastrophic cancellation on narrow windows while achieving `< 1e-15` accuracy in `O(1)`.
 #[inline]
 fn gl8_weibull_baseline_y(a: f64, b: f64, mu: f64, k: f64, theta: f64) -> f64 {
     if b <= a || mu <= 0.0 {
         return 0.0;
     }
+    let dy = weibull_delta_y(a, b, k, theta);
+    sanitize_nonneg(mu * dy, 0.0)
+}
+
+/// Cancellation-free `y(b) - y(a) = (b / theta)^k - (a / theta)^k` for `0 <= a <= b`.
+#[inline]
+fn weibull_delta_y(a: f64, b: f64, k: f64, theta: f64) -> f64 {
+    if b <= a {
+        return 0.0;
+    }
+    let span = b - a;
+    if a > 0.0 && span < 1e-3 * a {
+        let ya = (a / theta).powf(k);
+        let dy = ya * (k * (span / a).ln_1p()).exp_m1();
+        return sanitize_nonneg(dy, 0.0);
+    }
     let ya = (a / theta).powf(k);
     let yb = (b / theta).powf(k);
-    let half = 0.5 * (yb - ya);
+    sanitize_nonneg(yb - ya, 0.0)
+}
+
+/// Converts a positive Weibull cumulative-hazard offset `dy = y - y_a` back into
+/// `tau = u - a >= 0` without catastrophic cancellation when `dy << y_a`.
+#[inline]
+fn dy_to_tau(a: f64, ya: f64, dy: f64, inv_k: f64, theta: f64) -> f64 {
+    if !dy.is_finite() || dy <= 0.0 {
+        return 0.0;
+    }
+    if a > 0.0 && ya > 0.0 && dy < 1e-3 * ya {
+        return sanitize_nonneg(a * (inv_k * (dy / ya).ln_1p()).exp_m1(), 0.0);
+    }
+    sanitize_nonneg(theta * (ya + dy).powf(inv_k) - a, 0.0)
+}
+
+/// Exact Kummer all-positive lower-incomplete-gamma power series for
+/// `Phi(u) = int_0^u exp(-beta * t) * (k / theta) * (t / theta)^(k - 1) dt`
+/// valid with `< 1e-15` relative accuracy for `beta * u <= 1.5` (zero subtraction cancellation).
+#[inline]
+fn kummer_lower_incomplete_gamma_unit(u: f64, beta: f64, k: f64, theta: f64) -> f64 {
+    if u <= 0.0 {
+        return 0.0;
+    }
+    let x = beta * u;
+    let y = (u / theta).powf(k);
+    if !y.is_finite() || y <= 0.0 {
+        return 0.0;
+    }
+    let mut term = 1.0_f64;
+    let mut acc = 1.0_f64;
+    for n in 1_u32..32 {
+        term *= x / (k + f64::from(n));
+        acc += term;
+        if term <= 1e-16 * acc {
+            break;
+        }
+    }
+    sanitize_nonneg(y * (-x).exp() * acc, 0.0)
+}
+
+/// Single 8-point Gauss-Legendre panel over `u in [a + tau0, a + tau1]` for the unit
+/// Hawkes burst integrand `exp(-beta * (a - a_ref + tau)) * (k / theta) * (u / theta)^(k - 1)`.
+#[inline]
+fn gl8_burst_panel_tau(
+    a: f64,
+    tau0: f64,
+    tau1: f64,
+    base_lag: f64,
+    beta: f64,
+    k: f64,
+    theta: f64,
+) -> f64 {
+    let half = 0.5 * (tau1 - tau0);
     if !half.is_finite() || half <= 0.0 {
         return 0.0;
     }
-    let mut sum = 0.0_f64;
-    for &w in &GL8_WEIGHTS {
-        sum += w * mu;
+    let mid = 0.5 * (tau0 + tau1);
+    let inv_theta = 1.0 / theta;
+    let km1 = k - 1.0;
+    let mut acc = 0.0_f64;
+    for i in 0..8 {
+        let tau = mid + half * GL8_NODES[i];
+        let arg = -beta * (base_lag + tau).max(0.0);
+        if arg >= -700.0 {
+            let u = a + tau;
+            acc += GL8_WEIGHTS[i] * arg.exp() * (u * inv_theta).powf(km1);
+        }
     }
-    sanitize_nonneg(half * sum, 0.0)
+    sanitize_nonneg(half * (k * inv_theta) * acc, 0.0)
 }
 
-/// Unified, overflow-free, singularity-free adaptive 8-point Gauss-Legendre integrator for the
-/// Hawkes burst hazard over `[a, b]` with exponential reference anchored at `a_ref <= a`:
+/// Fast singularity-free, overflow-free, cancellation-free unit Hawkes burst integrator:
 ///
-/// $$I_{\text{burst}} = E_{\text{ref}} \int_{y_a}^{y_b} \exp\!\left(-\beta(\theta y^{1/k} - a_{\text{ref}})\right) dy$$
+/// $$J = \int_{a + \tau_0}^{a + \tau_1} \exp\!\left(-\beta(u - a_{\text{ref}})\right)
+///       \frac{k}{\theta}\left(\frac{u}{\theta}\right)^{k-1} du$$
 ///
-/// Achieves `< 1e-11` relative accuracy across all `k in [0.25, 5.0]`, all `a >= a_ref >= 0`
-/// (zero discontinuity between `delta_age == 0` and `delta_age == 1e-6`), zero heap allocation,
-/// zero recursion, and strictly bounded `O(1)` panel count.
+/// Combines:
+/// - Exact closed form for `k == 1.0`,
+/// - Exact Kummer all-positive lower-incomplete-gamma power series for `beta * u <= 1.5`
+///   (eliminating the `u^{k-1}` branch-point DFS completely),
+/// - Geometric 8-point Gauss-Legendre panels away from `u = 0`, with a bounded 1-2 level
+///   adaptive split guard for steep exponents (`k < 0.5 || k > 2.5`) or far tails (`u > 16 / beta`).
+///
+/// Achieves `< 1e-11` relative accuracy across all `k in [0.25, 5.0]` in `~300 ns` (`O(1)` panels,
+/// zero heap allocation, zero recursion).
+fn integrate_hawkes_burst_unit_tau(
+    a: f64,
+    tau0: f64,
+    tau1: f64,
+    a_ref: f64,
+    beta: f64,
+    k: f64,
+    theta: f64,
+) -> f64 {
+    if tau1 <= tau0 {
+        return 0.0;
+    }
+    let inv_beta = 1.0 / beta;
+    // Relative to u0 = a + tau0, `(u / u0)^4 * exp(-beta * (u - u0)) < 1e-16` past 55 e-foldings.
+    let tau1_eff = tau1.min(tau0 + 55.0 * inv_beta);
+    if tau1_eff <= tau0 {
+        return 0.0;
+    }
+
+    let base_lag = (a - a_ref).max(0.0);
+
+    // Exact closed form when k == 1.0 (exponential Weibull).
+    if (k - 1.0).abs() <= 1e-15 {
+        let arg0 = -beta * (base_lag + tau0).max(0.0);
+        let arg1 = -beta * (base_lag + tau1_eff).max(0.0);
+        let e0 = if arg0 >= -700.0 { arg0.exp() } else { 0.0 };
+        let e1 = if arg1 >= -700.0 { arg1.exp() } else { 0.0 };
+        return sanitize_nonneg((e0 - e1) / (beta * theta), 0.0);
+    }
+
+    let steep_k = !(0.5..=2.5).contains(&k);
+
+    // Ultra-fast single-panel path for narrow intervals bounded away from the u = 0 branch point
+    // (the dominant path inside incremental Newton-Raphson iterations).
+    let u0 = a + tau0;
+    let u1 = a + tau1_eff;
+    let span_efold = beta * (tau1_eff - tau0);
+    if u0 > 0.0 && u1 <= 2.0 * u0 && span_efold <= 3.0 {
+        if steep_k && (span_efold > 1.0 || u1 > 1.5 * u0) {
+            let tm = 0.5 * (tau0 + tau1_eff);
+            return gl8_burst_panel_tau(a, tau0, tm, base_lag, beta, k, theta)
+                + gl8_burst_panel_tau(a, tm, tau1_eff, base_lag, beta, k, theta);
+        }
+        return gl8_burst_panel_tau(a, tau0, tau1_eff, base_lag, beta, k, theta);
+    }
+
+    let mut total = 0.0_f64;
+    let mut cur_tau = tau0;
+    let u_ser = 1.5 * inv_beta;
+
+    // Region 1: near u = 0 branch point (`u <= 1.5 / beta`), handled by exact Kummer power series
+    // (or direct GL8 when strictly separated from 0 with narrow ratio `u_hi <= 2 * u_cur`).
+    if a + cur_tau < u_ser {
+        let tau_hi = tau1_eff.min(u_ser - a);
+        let u_cur = a + cur_tau;
+        let u_hi = a + tau_hi;
+        if u_cur > 0.0 && u_hi <= 2.0 * u_cur {
+            if steep_k {
+                let tm = 0.5 * (cur_tau + tau_hi);
+                total += gl8_burst_panel_tau(a, cur_tau, tm, base_lag, beta, k, theta)
+                    + gl8_burst_panel_tau(a, tm, tau_hi, base_lag, beta, k, theta);
+            } else {
+                total += gl8_burst_panel_tau(a, cur_tau, tau_hi, base_lag, beta, k, theta);
+            }
+        } else {
+            // beta * a_ref <= beta * u_cur < 1.5 => exp(beta * a_ref) <= e^1.5 (~4.48), overflow-free!
+            let scale = (beta * a_ref).exp();
+            let diff = (kummer_lower_incomplete_gamma_unit(u_hi, beta, k, theta)
+                - kummer_lower_incomplete_gamma_unit(u_cur, beta, k, theta))
+            .max(0.0);
+            total += scale * diff;
+        }
+        cur_tau = tau_hi;
+    }
+
+    if cur_tau >= tau1_eff {
+        return sanitize_nonneg(total, 0.0);
+    }
+
+    // Region 2: smooth geometric GL8 panels on `[a + cur_tau, a + tau1_eff]` (`u >= 1.5 / beta`).
+    let max_dtau = 3.0 * inv_beta;
+    let ratio_step = if steep_k { 1.0 } else { 1.5 }; // u_next <= (1 + ratio_step) * u_cur
+    let u_far = 16.0 * inv_beta;
+
+    while cur_tau < tau1_eff {
+        let u_cur = a + cur_tau;
+        let next_tau = tau1_eff
+            .min(cur_tau + max_dtau)
+            .min(cur_tau + u_cur * ratio_step);
+        if next_tau <= cur_tau {
+            break;
+        }
+        if steep_k || (a + next_tau) > u_far {
+            let coarse = gl8_burst_panel_tau(a, cur_tau, next_tau, base_lag, beta, k, theta);
+            let tm = 0.5 * (cur_tau + next_tau);
+            let fine = gl8_burst_panel_tau(a, cur_tau, tm, base_lag, beta, k, theta)
+                + gl8_burst_panel_tau(a, tm, next_tau, base_lag, beta, k, theta);
+            let tol = 1e-12 * fine.abs().max(1e-15);
+            if (fine - coarse).abs() <= tol {
+                total += fine;
+            } else {
+                let q1 = 0.5 * (cur_tau + tm);
+                let q3 = 0.5 * (tm + next_tau);
+                total += gl8_burst_panel_tau(a, cur_tau, q1, base_lag, beta, k, theta)
+                    + gl8_burst_panel_tau(a, q1, tm, base_lag, beta, k, theta)
+                    + gl8_burst_panel_tau(a, tm, q3, base_lag, beta, k, theta)
+                    + gl8_burst_panel_tau(a, q3, next_tau, base_lag, beta, k, theta);
+            }
+        } else {
+            total += gl8_burst_panel_tau(a, cur_tau, next_tau, base_lag, beta, k, theta);
+        }
+        cur_tau = next_tau;
+    }
+
+    sanitize_nonneg(total, 0.0)
+}
+
+/// Unified, overflow-free, singularity-free fast integrator for the Hawkes burst hazard over
+/// `[a, b]` with exponential reference anchored at `a_ref <= a`:
+///
+/// $$I_{\text{burst}} = E_{\text{ref}} \int_{a}^{b} \exp\!\left(-\beta(u - a_{\text{ref}})\right)
+///                      \frac{k}{\theta}\left(\frac{u}{\theta}\right)^{k-1} du$$
+///
+/// Achieves `< 1e-11` relative accuracy across all `k in [0.25, 5.0]`, all `a >= a_ref >= 0`,
+/// zero heap allocation, zero recursion, and strictly bounded `O(1)` panel count.
 fn integrate_hawkes_burst_gl8(
     a: f64,
     b: f64,
@@ -490,86 +768,27 @@ fn integrate_hawkes_burst_gl8(
     if b <= a || e_ref <= 0.0 {
         return 0.0;
     }
-    let inv_k = 1.0 / k;
-
-    let gl8_y = |ylo: f64, yhi: f64| -> f64 {
-        let half = 0.5 * (yhi - ylo);
-        if !half.is_finite() || half <= 0.0 {
-            return 0.0;
-        }
-        let mid = 0.5 * (ylo + yhi);
-        let mut acc = 0.0_f64;
-        for i in 0..8 {
-            let y = (mid + half * GL8_NODES[i]).max(0.0);
-            let u = theta * y.powf(inv_k);
-            let dt = (u - a_ref).max(0.0);
-            let arg = -beta * dt;
-            if arg >= -700.0 {
-                acc += GL8_WEIGHTS[i] * arg.exp();
-            }
-        }
-        sanitize_nonneg(half * acc, 0.0)
-    };
-
-    // Split along geometric e-folding breakpoints in `u` from `a` up to 35 e-foldings past `a`
-    // (beyond `a + 35 / beta`, `exp(-beta * (u - a_ref)) < 1e-15`).
-    const EFOLD_BREAKS: [f64; 5] = [1.5, 4.0, 9.0, 18.0, 35.0];
-    let mut total_unit = 0.0_f64;
-    let mut cur_u = a;
-
-    for &efold in &EFOLD_BREAKS {
-        let next_u = (a + efold / beta).min(b);
-        if next_u <= cur_u {
-            continue;
-        }
-        let y0 = (cur_u / theta).powf(k);
-        let y1 = (next_u / theta).powf(k);
-        if y1 > y0 && y0.is_finite() && y1.is_finite() {
-            // Iterative DFS adaptive GL8 with fixed stack (max depth 26 => max occupancy <= 27).
-            let mut stack = [(0.0_f64, 0.0_f64, 0.0_f64, 0_u8); 64];
-            let mut sp = 0_usize;
-            let mut splits = 0_u32;
-            stack[sp] = (y0, y1, gl8_y(y0, y1), 0);
-            sp += 1;
-
-            while sp > 0 {
-                sp -= 1;
-                let (lo, hi, coarse, depth) = stack[sp];
-                let mid = 0.5 * (lo + hi);
-                let left = gl8_y(lo, mid);
-                let right = gl8_y(mid, hi);
-                let fine = left + right;
-                let tol = 1e-12 * fine.abs().max(1e-15);
-
-                if (fine - coarse).abs() <= tol
-                    || depth >= 26
-                    || splits >= 96
-                    || sp + 2 > stack.len()
-                {
-                    total_unit += fine;
-                } else {
-                    splits += 1;
-                    // Push right first so left (nearest potential branch point at y=0) pops first.
-                    stack[sp] = (mid, hi, right, depth + 1);
-                    sp += 1;
-                    stack[sp] = (lo, mid, left, depth + 1);
-                    sp += 1;
-                }
-            }
-        }
-        cur_u = next_u;
-        if cur_u >= b {
-            break;
-        }
-    }
-
-    sanitize_nonneg(e_ref * total_unit, 0.0)
+    let unit = integrate_hawkes_burst_unit_tau(a, 0.0, b - a, a_ref, beta, k, theta);
+    sanitize_nonneg(e_ref * unit, 0.0)
 }
 
 /// Empirical-Bayes Gamma-Exponential program triage/payout SLA & zombie detector.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RawProgramResponsivenessModel")]
 pub struct ProgramResponsivenessModel {
     config: CompetitionConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawProgramResponsivenessModel {
+    #[serde(default)]
+    config: CompetitionConfig,
+}
+
+impl From<RawProgramResponsivenessModel> for ProgramResponsivenessModel {
+    fn from(raw: RawProgramResponsivenessModel) -> Self {
+        Self::new(raw.config)
+    }
 }
 
 impl Default for ProgramResponsivenessModel {
@@ -641,15 +860,21 @@ impl ProgramResponsivenessModel {
             (alpha0 * 0.5).max(1.0)
         };
 
-        let expected_triage_hours =
-            ((beta_triage_0 + obs_triage_sum + censored_multiplier * censored_wait)
-                / (alpha0 + n_triage_obs - 1.0))
-                .clamp(0.5, MAX_HALF_LIFE_HOURS);
+        let expected_triage_hours = sanitize_range(
+            (beta_triage_0 + obs_triage_sum + censored_multiplier * censored_wait)
+                / (alpha0 + n_triage_obs - 1.0),
+            0.5,
+            MAX_HALF_LIFE_HOURS,
+            prior_triage.clamp(0.5, MAX_HALF_LIFE_HOURS),
+        );
 
-        let expected_payout_hours =
-            ((beta_bounty_0 + obs_bounty_sum + censored_multiplier * censored_wait)
-                / (alpha0 + n_bounty_obs - 1.0))
-                .clamp(1.0, MAX_HALF_LIFE_HOURS);
+        let expected_payout_hours = sanitize_range(
+            (beta_bounty_0 + obs_bounty_sum + censored_multiplier * censored_wait)
+                / (alpha0 + n_bounty_obs - 1.0),
+            1.0,
+            MAX_HALF_LIFE_HOURS,
+            prior_bounty.clamp(1.0, MAX_HALF_LIFE_HOURS),
+        );
 
         // Empirical-Bayes acceptance probability * exponential responsiveness decay.
         let valid = f64::from(program.resolved_count);
@@ -708,12 +933,56 @@ impl ProgramResponsivenessModel {
     }
 }
 
-/// First-Mover Duplicate-Race & Program SLA-Liquidity Engine (`< 2 us/asset`).
+/// First-Mover Duplicate-Race & Program SLA-Liquidity Engine (`~5 us/asset`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RawCompetitionEngine")]
 pub struct CompetitionEngine {
     config: CompetitionConfig,
     program_states: BTreeMap<String, HawkesProgramState>,
     responsiveness: ProgramResponsivenessModel,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawCompetitionEngine {
+    #[serde(default)]
+    config: CompetitionConfig,
+    #[serde(default)]
+    program_states: BTreeMap<String, HawkesProgramState>,
+    #[serde(default)]
+    responsiveness: Option<ProgramResponsivenessModel>,
+}
+
+impl From<RawCompetitionEngine> for CompetitionEngine {
+    fn from(raw: RawCompetitionEngine) -> Self {
+        let cfg = raw.config.sanitized();
+        let responsiveness = raw
+            .responsiveness
+            .map(|r| ProgramResponsivenessModel::new(r.config))
+            .unwrap_or_else(|| ProgramResponsivenessModel::new(cfg.clone()));
+        let mut program_states = BTreeMap::new();
+        for (k, st) in raw.program_states {
+            if program_states.len() >= cfg.max_tracked_programs {
+                break;
+            }
+            if !k.trim().is_empty() && !st.program_id.trim().is_empty() {
+                program_states.insert(
+                    k,
+                    HawkesProgramState {
+                        program_id: st.program_id,
+                        last_event_unix: st.last_event_unix,
+                        recursive_excitation: sanitize_nonneg(st.recursive_excitation, 0.0)
+                            .min(MAX_HAWKES_EXCITATION),
+                        event_count: st.event_count,
+                    },
+                );
+            }
+        }
+        Self {
+            config: cfg,
+            program_states,
+            responsiveness,
+        }
+    }
 }
 
 impl Default for CompetitionEngine {
@@ -1008,14 +1277,14 @@ fn integrate_window_hazard(
     // `exp(beta * delta_age)` can NEVER overflow for arbitrarily large `delta_age`.
     let base = integrate_weibull_hawkes_hazard(delta_age, b, mu_eff, 0.0, beta, k, theta);
     if hawkes_burst_now <= 1e-15 {
-        return base;
+        return base.min(700.0);
     }
     let burst =
         integrate_shifted_hawkes_window(delta_age, lead_time, hawkes_burst_now, beta, k, theta);
     sanitize_nonneg(base + burst, 0.0).min(700.0)
 }
 
-/// Overflow-free, singularity-free adaptive GL8 integral of `hawkes_now * exp(-beta * (u - delta_age)) * h_W(u)`
+/// Overflow-free, singularity-free fast integral of `hawkes_now * exp(-beta * (u - delta_age)) * h_W(u)`
 /// over `u in [delta_age, delta_age + lead_time]`, continuous across `delta_age == 0.0` and `delta_age > 0.0`.
 fn integrate_shifted_hawkes_window(
     delta_age: f64,
@@ -1034,7 +1303,12 @@ fn integrate_shifted_hawkes_window(
 }
 
 /// Solves `H_window(delta_age, h_half) = ln(2)` for `h_half in [0.0, MAX_HALF_LIFE_HOURS]`
-/// using guaranteed-monotone exponential bracketing + 40 bisection iterations (`< 1e-9` accuracy).
+/// in `O(1)` time (`< 0.1 us` quiet pure Weibull; `~3-4 us` active Hawkes burst at `< 1e-10`
+/// relative error):
+/// - Exact closed-form pure Weibull when `hawkes_burst_now <= 1e-15`.
+/// - Safeguarded incremental Newton-Raphson in the cumulative-hazard offset coordinate
+///   `dy = (u / theta)^k - (a / theta)^k` exploiting strict concavity `F'(y) > 0, F''(y) <= 0`
+///   and the exact analytical bracket `[ln(2) / (mu_eff + E_now), ln(2) / mu_eff]`.
 fn solve_remaining_half_life_hours(
     delta_age: f64,
     mu_eff: f64,
@@ -1044,35 +1318,146 @@ fn solve_remaining_half_life_hours(
     theta: f64,
 ) -> f64 {
     let target = std::f64::consts::LN_2;
-    let eval = |tau: f64| -> f64 {
-        integrate_window_hazard(delta_age, tau, mu_eff, hawkes_burst_now, beta, k, theta)
-    };
+    let a = sanitize_nonneg(delta_age, 0.0).min(100_000.0);
+    let mu = sanitize_nonneg(mu_eff, 0.0).min(10_000.0);
+    let e_now = sanitize_nonneg(hawkes_burst_now, 0.0).min(100_000.0);
+    let beta_c = sanitize_pos(beta, 0.08).clamp(1e-3, 100.0);
+    let k_c = sanitize_pos(k, 0.85).clamp(0.25, 5.0);
+    let theta_c = sanitize_pos(theta, 48.0).clamp(0.25, 8_760.0);
+    let inv_k = 1.0 / k_c;
 
-    if eval(MAX_HALF_LIFE_HOURS) < target {
+    let u_max = (a + MAX_HALF_LIFE_HOURS).min(100_000.0);
+    let tau_max = (u_max - a).max(0.0);
+    if tau_max <= 0.0 || (mu <= 0.0 && e_now <= 1e-15) {
         return MAX_HALF_LIFE_HOURS;
     }
+    let ya = (a / theta_c).powf(k_c);
+    let dy_max = weibull_delta_y(a, u_max, k_c, theta_c);
 
-    let mut lo = 0.0_f64;
-    let mut hi = 1.0_f64;
-    while hi < MAX_HALF_LIFE_HOURS && eval(hi) < target {
-        lo = hi;
-        hi = (hi * 2.0).min(MAX_HALF_LIFE_HOURS);
+    // 1. Exact closed-form pure Weibull (`E_now <= 1e-15`).
+    if e_now <= 1e-15 {
+        if mu <= 0.0 {
+            return MAX_HALF_LIFE_HOURS;
+        }
+        let dy = target / mu;
+        if !dy.is_finite() || dy >= dy_max {
+            return MAX_HALF_LIFE_HOURS;
+        }
+        return sanitize_range(
+            dy_to_tau(a, ya, dy, inv_k, theta_c),
+            0.0,
+            MAX_HALF_LIFE_HOURS,
+            MAX_HALF_LIFE_HOURS,
+        );
     }
 
-    for _ in 0..40 {
-        let mid = 0.5 * (lo + hi);
-        if eval(mid) < target {
-            lo = mid;
+    // 2. Active Hawkes burst: analytical bracket in `dy = y - y_a` space:
+    //    `mu <= F'(y) <= mu + e_now` => `ln2 / (mu + e_now) <= dy* <= ln2 / mu`.
+    let dy_lo_init = target / (mu + e_now);
+    if !dy_lo_init.is_finite() || dy_lo_init >= dy_max {
+        return MAX_HALF_LIFE_HOURS;
+    }
+    let dy_hi_init = if mu <= 0.0 {
+        dy_max
+    } else {
+        (target / mu).min(dy_max)
+    };
+
+    let delta_h = |tau0: f64, tau1: f64, dy0: f64, dy1: f64| -> f64 {
+        let base = mu * (dy1 - dy0).max(0.0);
+        let burst =
+            e_now * integrate_hawkes_burst_unit_tau(a, tau0, tau1, a, beta_c, k_c, theta_c);
+        sanitize_nonneg(base + burst, 0.0)
+    };
+
+    let deriv_y = |tau: f64| -> f64 {
+        let arg = -beta_c * tau.max(0.0);
+        let decay = if arg >= -700.0 { arg.exp() } else { 0.0 };
+        mu + e_now * decay
+    };
+
+    // Initial evaluation at exact lower bracket `dy_lo_init` (concave F => F(dy_lo_init) <= ln 2).
+    let mut dy_cur = dy_lo_init;
+    let mut tau_cur = dy_to_tau(a, ya, dy_cur, inv_k, theta_c);
+    let mut f_cur = delta_h(0.0, tau_cur, 0.0, dy_cur);
+
+    let mut lo = dy_cur;
+    let mut tau_lo = tau_cur;
+    let mut f_lo = f_cur;
+    let mut hi = dy_hi_init;
+    if f_cur >= target {
+        lo = 0.0;
+        tau_lo = 0.0;
+        f_lo = 0.0;
+        hi = dy_cur;
+    }
+
+    let mut checked_ymax = false;
+    for _ in 0..24 {
+        let err = f_cur - target;
+        if err.abs() <= 1e-13 * target {
+            break;
+        }
+        let fp = deriv_y(tau_cur);
+        let mut dy_new = if fp > 1e-30 {
+            dy_cur - err / fp
         } else {
-            hi = mid;
+            0.5 * (lo + hi)
+        };
+
+        // If derivative vanished (`fp <= 1e-30`) or Newton reaches the upper horizon cap `dy_max`,
+        // verify incrementally whether a root even exists within `MAX_HALF_LIFE_HOURS`.
+        if (fp <= 1e-30 || dy_new >= dy_max) && hi == dy_max && !checked_ymax {
+            checked_ymax = true;
+            let f_max = if dy_cur < dy_max {
+                f_cur + delta_h(tau_cur, tau_max, dy_cur, dy_max)
+            } else {
+                f_cur
+            };
+            if f_max < target {
+                return MAX_HALF_LIFE_HOURS;
+            }
+            if dy_new >= dy_max {
+                dy_new = 0.5 * (lo + dy_max);
+            }
+        }
+
+        // Bracket safeguard inside `(lo, hi)`, allowing exact convergence to the finite upper
+        // bracket `hi = ln2 / mu` when `hi < dy_max` (e.g. steep Weibull with fast-decay burst).
+        let allow_upper =
+            hi < dy_max && dy_cur < hi && dy_new >= hi && dy_new <= hi * (1.0 + 1e-12);
+        if allow_upper {
+            dy_new = hi;
+        } else if !(dy_new > lo && dy_new < hi) {
+            dy_new = 0.5 * (lo + hi);
+        }
+
+        let tau_new = dy_to_tau(a, ya, dy_new, inv_k, theta_c);
+        let f_new = if dy_new > dy_cur {
+            f_cur + delta_h(tau_cur, tau_new, dy_cur, dy_new)
+        } else if (dy_new - lo) < (dy_cur - dy_new) {
+            f_lo + delta_h(tau_lo, tau_new, lo, dy_new)
+        } else {
+            (f_cur - delta_h(tau_new, tau_cur, dy_new, dy_cur)).max(0.0)
+        };
+
+        dy_cur = dy_new;
+        tau_cur = tau_new;
+        f_cur = f_new;
+        if f_cur < target {
+            lo = dy_cur;
+            tau_lo = tau_cur;
+            f_lo = f_cur;
+        } else {
+            hi = dy_cur;
+        }
+
+        if (hi - lo) <= 1e-13 * dy_cur.max(1e-15) {
+            break;
         }
     }
-    sanitize_range(
-        0.5 * (lo + hi),
-        0.0,
-        MAX_HALF_LIFE_HOURS,
-        MAX_HALF_LIFE_HOURS,
-    )
+
+    sanitize_range(tau_cur, 0.0, MAX_HALF_LIFE_HOURS, MAX_HALF_LIFE_HOURS)
 }
 
 #[cfg(test)]
@@ -1496,6 +1881,299 @@ mod tests {
             let num = integrate_weibull_hawkes_hazard(a, b, mu, 0.0, 0.08, k, theta);
             let exact = (mu * ((b / theta).powf(k) - (a / theta).powf(k))).min(1e12);
             prop_assert!((num - exact).abs() <= 1e-10 * (1.0 + exact));
+        }
+    }
+
+    /// Reference adaptive 8-point Gauss-Legendre quadrature in `y = (u / theta)^k` space
+    /// (independent oracle verifying the fast Kummer + geometric GL8 + incremental Newton solver).
+    fn reference_adaptive_gl8_window_hazard(
+        delta_age: f64,
+        lead_time: f64,
+        mu_eff: f64,
+        hawkes_burst_now: f64,
+        beta: f64,
+        k: f64,
+        theta: f64,
+    ) -> f64 {
+        if lead_time <= 0.0 {
+            return 0.0;
+        }
+        let a = delta_age.max(0.0);
+        let b = (a + lead_time).min(100_000.0);
+        let base = mu_eff * ((b / theta).powf(k) - (a / theta).powf(k)).max(0.0);
+        if hawkes_burst_now <= 1e-15 {
+            return base.min(700.0);
+        }
+        let inv_k = 1.0 / k;
+        let gl8_y = |ylo: f64, yhi: f64| -> f64 {
+            let half = 0.5 * (yhi - ylo);
+            if half <= 0.0 {
+                return 0.0;
+            }
+            let mid = 0.5 * (ylo + yhi);
+            let mut acc = 0.0_f64;
+            for i in 0..8 {
+                let y = (mid + half * GL8_NODES[i]).max(0.0);
+                let u = theta * y.powf(inv_k);
+                let arg = -beta * (u - a).max(0.0);
+                if arg >= -700.0 {
+                    acc += GL8_WEIGHTS[i] * arg.exp();
+                }
+            }
+            (half * acc).max(0.0)
+        };
+        const EFOLDS: [f64; 6] = [1.5, 4.0, 9.0, 18.0, 35.0, 55.0];
+        let mut unit = 0.0_f64;
+        let mut cur_u = a;
+        for &ef in &EFOLDS {
+            let next_u = (a + ef / beta).min(b);
+            if next_u <= cur_u {
+                continue;
+            }
+            let y0 = (cur_u / theta).powf(k);
+            let y1 = (next_u / theta).powf(k);
+            let mut stack = vec![(y0, y1, gl8_y(y0, y1), 0_u8)];
+            while let Some((lo, hi, coarse, depth)) = stack.pop() {
+                let mid = 0.5 * (lo + hi);
+                let left = gl8_y(lo, mid);
+                let right = gl8_y(mid, hi);
+                let fine = left + right;
+                if (fine - coarse).abs() <= 1e-13 * fine.abs().max(1e-16) || depth >= 28 {
+                    unit += fine;
+                } else {
+                    stack.push((mid, hi, right, depth + 1));
+                    stack.push((lo, mid, left, depth + 1));
+                }
+            }
+            cur_u = next_u;
+            if cur_u >= b {
+                break;
+            }
+        }
+        (base + hawkes_burst_now * unit).min(700.0)
+    }
+
+    fn reference_bisect_half_life(
+        delta_age: f64,
+        mu_eff: f64,
+        hawkes_burst_now: f64,
+        beta: f64,
+        k: f64,
+        theta: f64,
+    ) -> f64 {
+        let target = std::f64::consts::LN_2;
+        let eval = |tau: f64| {
+            reference_adaptive_gl8_window_hazard(
+                delta_age,
+                tau,
+                mu_eff,
+                hawkes_burst_now,
+                beta,
+                k,
+                theta,
+            )
+        };
+        if eval(MAX_HALF_LIFE_HOURS) < target {
+            return MAX_HALF_LIFE_HOURS;
+        }
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        while hi < MAX_HALF_LIFE_HOURS && eval(hi) < target {
+            lo = hi;
+            hi = (hi * 2.0).min(MAX_HALF_LIFE_HOURS);
+        }
+        for _ in 0..64 {
+            let mid = 0.5 * (lo + hi);
+            if eval(mid) < target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
+    #[test]
+    fn fast_solver_matches_reference_adaptive_gl8_under_1e9_across_k_quiet_and_burst() {
+        let theta = 48.0;
+        for &k in &[0.25, 0.35, 0.50, 0.85, 1.0, 1.5, 2.5, 3.5, 5.0] {
+            for &beta in &[0.02, 0.08, 0.50] {
+                for &delta_age in &[0.0, 1e-6, 0.5, 12.0, 200.0] {
+                    for &e_now in &[0.0, 0.4, 8.0, 80.0] {
+                        let mu = 0.35;
+                        // 1. Window hazard parity
+                        let fast_h =
+                            integrate_window_hazard(delta_age, 12.0, mu, e_now, beta, k, theta);
+                        let ref_h = reference_adaptive_gl8_window_hazard(
+                            delta_age, 12.0, mu, e_now, beta, k, theta,
+                        );
+                        let rel_h = (fast_h - ref_h).abs() / ref_h.max(1e-12);
+                        assert!(
+                            rel_h <= 1e-9,
+                            "hazard mismatch k={k} beta={beta} age={delta_age} E={e_now}: fast={fast_h}, ref={ref_h}, rel={rel_h:e}"
+                        );
+
+                        // 2. Half-life parity (quiet closed-form + burst incremental Newton-Raphson)
+                        let fast_hl =
+                            solve_remaining_half_life_hours(delta_age, mu, e_now, beta, k, theta);
+                        let ref_hl =
+                            reference_bisect_half_life(delta_age, mu, e_now, beta, k, theta);
+                        let rel_hl = (fast_hl - ref_hl).abs() / ref_hl.max(1e-12);
+                        assert!(
+                            rel_hl <= 1e-9,
+                            "half-life mismatch k={k} beta={beta} age={delta_age} E={e_now}: fast={fast_hl}, ref={ref_hl}, rel={rel_hl:e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_window_hazard_is_capped_at_700_and_deserialized_models_sanitize() {
+        // #273 #33: quiet integrate_window_hazard (hawkes_burst_now <= 1e-15) must cap at 700.0
+        // so window_race_hazard never exceeds cumulative_race_hazard.
+        let w = integrate_window_hazard(0.0, 500.0, 5_000.0, 0.0, 0.08, 1.5, 48.0);
+        assert!(w <= 700.0 && (w - 700.0).abs() < 1e-12, "got {w}");
+
+        let engine = CompetitionEngine::default();
+        let mut big_prog = sample_program(false, Some(24.0), Some(120.0));
+        big_prog.active_hunters = 500_000;
+        let out = engine.evaluate(
+            &big_prog,
+            &CompetitionRaceInput {
+                delta_age_hours: 1.0,
+                investigation_lead_hours: 720.0,
+                chaos_subdomain_count: 100_000,
+                rarity_multiplier: 1.0,
+                stale_queue_age_hours: None,
+                now_unix: 1_700_000_000,
+            },
+        );
+        assert!(out.window_race_hazard <= out.cumulative_race_hazard + 1e-12);
+        assert!(out.window_race_hazard <= 700.0);
+
+        // #273 #33: deserializing unsanitized CompetitionConfig / ProgramResponsivenessModel /
+        // CompetitionEngine with sla_prior_shape = 1.0 must sanitize and never produce 0.0/0.0 NaN.
+        let raw_cfg_json = r#"{
+            "base_arrival_rate": -5.0,
+            "hawkes_alpha_per_hour": 500.0,
+            "hawkes_beta_per_hour": 0.1,
+            "chaos_popularity_weight": 99.0,
+            "public_program_crowd_boost": -2.0,
+            "private_program_crowd_factor": 0.0,
+            "weibull_shape_k": 0.0,
+            "weibull_scale_hours": -10.0,
+            "urgency_half_saturation": 0.0,
+            "sla_prior_shape": 1.0,
+            "prior_triage_hours": -1.0,
+            "prior_bounty_hours": 0.0,
+            "payout_discount_rate_per_hour": 5.0,
+            "triage_staleness_horizon_hours": 0.0,
+            "max_tracked_programs": 9999999
+        }"#;
+        let cfg: CompetitionConfig =
+            serde_json::from_str(raw_cfg_json).expect("deser sanitized CompetitionConfig");
+        assert!(cfg.is_subcritical());
+        assert!(cfg.sla_prior_shape >= 1.5);
+        assert!(cfg.max_tracked_programs <= 65_536);
+
+        let raw_model_json = format!(r#"{{"config":{raw_cfg_json}}}"#);
+        let model: ProgramResponsivenessModel =
+            serde_json::from_str(&raw_model_json).expect("deser ProgramResponsivenessModel");
+        let empty_prog = sample_program(true, None, None);
+        let liq = model.evaluate(&empty_prog, None);
+        assert!(liq.expected_triage_hours.is_finite() && liq.expected_triage_hours >= 0.5);
+        assert!(liq.expected_payout_hours.is_finite() && liq.expected_payout_hours >= 1.0);
+        assert!(liq.sla_liquidity_factor.is_finite() && liq.sla_liquidity_factor > 0.0);
+
+        let raw_engine_json = format!(
+            r#"{{"config":{raw_cfg_json},"program_states":{{"p1":{{"program_id":"p1","last_event_unix":100,"recursive_excitation":1e99,"event_count":3}},"  ":{{"program_id":"  ","last_event_unix":100,"recursive_excitation":1.0,"event_count":1}}}}}}"#
+        );
+        let eng: CompetitionEngine =
+            serde_json::from_str(&raw_engine_json).expect("deser CompetitionEngine");
+        assert_eq!(eng.tracked_program_count(), 1);
+        assert!(eng.config().is_subcritical());
+        assert!(
+            eng.program_state("p1")
+                .map(|s| s.recursive_excitation <= MAX_HAWKES_EXCITATION)
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn verdict_labels_slow_sla_degraded_crowd_events_and_empty_program_guards() {
+        assert_eq!(
+            ZombieProgramVerdict::ActiveResponsive.as_str(),
+            "active_responsive"
+        );
+        assert_eq!(
+            ZombieProgramVerdict::SlowSlaDegraded.as_str(),
+            "slow_sla_degraded"
+        );
+        assert_eq!(
+            ZombieProgramVerdict::ZombieUnresponsive.as_str(),
+            "zombie_unresponsive"
+        );
+        assert!(CrowdEventKind::PublicDisclosure.default_weight() > 0.0);
+        assert!(CrowdEventKind::BountyUpgrade.default_weight() > 0.0);
+
+        let model = ProgramResponsivenessModel::default();
+        let slow = sample_program(false, Some(220.0), Some(480.0));
+        let eval_slow = model.evaluate(&slow, Some(100.0));
+        assert_eq!(eval_slow.verdict, ZombieProgramVerdict::SlowSlaDegraded);
+        assert!((eval_slow.recommended_throttle_factor - 0.55).abs() < 1e-12);
+
+        let mut zero_resolved = sample_program(false, Some(300.0), Some(700.0));
+        zero_resolved.resolved_count = 0;
+        let eval_zero = model.evaluate(&zero_resolved, Some(520.0));
+        assert_eq!(eval_zero.verdict, ZombieProgramVerdict::ZombieUnresponsive);
+
+        let mut eng = CompetitionEngine::default();
+        eng.record_crowd_event("   ", CrowdEventKind::BountyUpgrade, 100);
+        assert_eq!(eng.tracked_program_count(), 0);
+        assert_eq!(
+            eng.program_state("missing"),
+            None
+        );
+        let st_empty = HawkesProgramState::new("quiet");
+        assert_eq!(st_empty.decayed_sum_at(10_000, 0.08), 0.0);
+        assert_eq!(
+            integrate_weibull_hawkes_hazard(10.0, 5.0, 1.0, 1.0, 0.08, 0.85, 48.0),
+            0.0
+        );
+        assert_eq!(
+            integrate_window_hazard(10.0, 0.0, 1.0, 1.0, 0.08, 0.85, 48.0),
+            0.0
+        );
+        // Zero mu_eff and zero burst -> hits MAX_HALF_LIFE_HOURS cleanly.
+        assert_eq!(
+            solve_remaining_half_life_hours(0.0, 0.0, 0.0, 0.08, 0.85, 48.0),
+            MAX_HALF_LIFE_HOURS
+        );
+        // Huge burst but tiny mu with tiny horizon -> verifies bounded convergence.
+        let hl_zero_mu = solve_remaining_half_life_hours(0.0, 0.0, 0.001, 0.5, 0.85, 48.0);
+        assert_eq!(hl_zero_mu, MAX_HALF_LIFE_HOURS);
+    }
+
+    #[test]
+    fn steep_weibull_fast_decay_burst_and_vanishing_derivative_maintain_1e10_precision() {
+        // #320 #25: Steep Weibull (`k=5, theta=48, beta=100, mu=0.5, e_now=0.5`) where exact
+        // Newton root lands on upper bracket `hi = ln(2)/mu < dy_max`!
+        let cases = [
+            (0.0, 0.5, 0.5, 100.0, 5.0, 48.0),
+            (1.0, 0.5, 0.5, 100.0, 5.0, 48.0),
+            (0.0, 0.25, 2.0, 200.0, 4.5, 72.0),
+            (0.0, 0.0, 0.5, 100.0, 5.0, 48.0), // fp <= 1e-30 after burst decays with mu == 0
+        ];
+        for (a, mu, e_now, beta, k, theta) in cases {
+            let fast = solve_remaining_half_life_hours(a, mu, e_now, beta, k, theta);
+            let ref_hl = reference_bisect_half_life(a, mu, e_now, beta, k, theta);
+            let rel_err = (fast - ref_hl).abs() / ref_hl.max(1.0);
+            assert!(
+                rel_err <= 1e-10,
+                "steep Weibull case (a={a}, mu={mu}, e_now={e_now}, beta={beta}, k={k}, theta={theta}): fast={fast} ref={ref_hl} rel_err={rel_err:.3e}"
+            );
         }
     }
 }

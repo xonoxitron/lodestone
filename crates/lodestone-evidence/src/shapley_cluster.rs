@@ -5,8 +5,8 @@
 //! 1. **Exact Game-Theoretic Attribution (`ShapleyChainAttributor`)**: Leave-one-out risk drops
 //!    under-attribute redundant parallel attack paths (`~0` each) and double-count serial chains
 //!    (`> 200%`). Evaluating the cooperative game $v(S) = R_0 - R(G \setminus S)$ via
-//!    [`BayesianRiskPropagator`] (exact Gray-code enumeration for $|N| \le 12$, deterministic
-//!    BLAKE3-seeded `SplitMix64` stratified antithetic permutation Monte Carlo for
+//!    [`crate::chains::BayesianRiskPropagator`] (exact Gray-code enumeration for $|N| \le 12$,
+//!    deterministic BLAKE3-seeded `SplitMix64` stratified antithetic permutation Monte Carlo for
 //!    $13 \le |N| \le 128$) uniquely satisfies Efficiency, Symmetry, Dummy, and Additivity, while
 //!    the dual Grabisch-Roubens Shapley Interaction Index $I_{ij}^{\text{chain}}$ mathematically
 //!    certifies super-additive serial compound chains ($I_{ij}^{\text{chain}} > 0$).
@@ -27,8 +27,8 @@ use lodestone_core::{blake3_hex, hamming_distance, Finding, FindingSeverity, Fin
 use serde::{Deserialize, Serialize};
 
 use crate::chains::{
-    BayesianRiskConfig, BayesianRiskPropagator, ChainGraph, ChokePointMinCutAnalyzer, MinCutConfig,
-    OamGraphExport, RemediationCutPlan,
+    BayesianRiskConfig, ChainGraph, ChokePointMinCutAnalyzer, CompactNoisyOrGraph, MinCutConfig,
+    RemediationCutPlan,
 };
 use crate::collision::normalize_endpoint_template;
 use crate::dedup::canonical_host_key;
@@ -231,215 +231,6 @@ impl SplitMix64 {
     }
 }
 
-/// Fast flat-array Noisy-OR evaluator isomorphic to `BayesianRiskPropagator` on clean OAM graphs
-/// without synthetic org hubs.
-struct CompactNoisyOrEvaluator {
-    node_count: usize,
-    preds: Vec<Vec<(usize, f64)>>,
-    base_prior: Vec<f64>,
-    sink_indices: Vec<usize>,
-    topo_order: Option<Vec<usize>>,
-    player_to_local: Vec<usize>,
-    max_iterations: usize,
-    convergence_eps: f64,
-}
-
-impl CompactNoisyOrEvaluator {
-    fn try_from_oam(
-        graph: &ChainGraph,
-        oam: &OamGraphExport,
-        player_ids: &[String],
-        config: &BayesianRiskConfig,
-    ) -> Option<Self> {
-        // Only activate when `oam` is 100% isomorphic to `graph` (zero synthetic hubs,
-        // zero multi-program extra nodes, zero unvalidated non-OAM edges).
-        if !oam.schema_compliant
-            || oam.entities.len() != graph.node_count()
-            || oam.relations.len() != graph.edge_count()
-        {
-            return None;
-        }
-
-        let n = oam.entities.len();
-        let mut id_to_local: HashMap<&str, usize> = HashMap::with_capacity(n);
-        let mut base_prior = vec![0.0_f64; n];
-        let mut sink_indices = Vec::new();
-
-        let leak = if config.leak_prob.is_finite() {
-            config.leak_prob.clamp(0.0, 0.5)
-        } else {
-            0.0
-        };
-        let entry_prior = if config.entry_prior.is_finite() {
-            config.entry_prior.clamp(1e-6, 1.0)
-        } else {
-            1.0
-        };
-
-        for (i, ent) in oam.entities.iter().enumerate() {
-            id_to_local.insert(ent.node_id.as_str(), i);
-            let is_entry = ent
-                .capabilities
-                .iter()
-                .any(|c| is_entry_capability_label(c));
-            let is_sink = ent
-                .capabilities
-                .iter()
-                .any(|c| is_high_impact_sink_label(c));
-            base_prior[i] = if is_entry { entry_prior } else { leak };
-            if is_sink {
-                sink_indices.push(i);
-            }
-        }
-
-        let mut player_to_local = Vec::with_capacity(player_ids.len());
-        for pid in player_ids {
-            let &loc = id_to_local.get(pid.as_str())?;
-            player_to_local.push(loc);
-        }
-
-        let mut preds: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut indeg = vec![0_usize; n];
-        for rel in &oam.relations {
-            let &u = id_to_local.get(rel.src_node_id.as_str())?;
-            let &v = id_to_local.get(rel.dst_node_id.as_str())?;
-            let p_uv = if rel.success_prob.is_finite() {
-                rel.success_prob.clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
-            preds[v].push((u, p_uv));
-            succs[u].push(v);
-            indeg[v] += 1;
-        }
-
-        let mut q = VecDeque::new();
-        for (i, &d) in indeg.iter().enumerate() {
-            if d == 0 {
-                q.push_back(i);
-            }
-        }
-        let mut topo = Vec::with_capacity(n);
-        let mut rem = indeg;
-        while let Some(u) = q.pop_front() {
-            topo.push(u);
-            for &v in &succs[u] {
-                rem[v] = rem[v].saturating_sub(1);
-                if rem[v] == 0 {
-                    q.push_back(v);
-                }
-            }
-        }
-        let topo_order = if topo.len() == n { Some(topo) } else { None };
-        let max_iterations = config.max_iterations.clamp(1, 256);
-        let convergence_eps = if config.convergence_eps.is_finite() && config.convergence_eps > 0.0
-        {
-            config.convergence_eps
-        } else {
-            1e-9
-        };
-
-        Some(Self {
-            node_count: n,
-            preds,
-            base_prior,
-            sink_indices,
-            topo_order,
-            player_to_local,
-            max_iterations,
-            convergence_eps,
-        })
-    }
-
-    fn aggregate_sink_risk(&self, excluded_players: &[bool]) -> f64 {
-        let mut excluded_local = vec![false; self.node_count];
-        for (p_idx, &is_ex) in excluded_players.iter().enumerate() {
-            if is_ex {
-                if let Some(&loc) = self.player_to_local.get(p_idx) {
-                    excluded_local[loc] = true;
-                }
-            }
-        }
-        let mut probs = vec![0.0_f64; self.node_count];
-        if let Some(ref topo) = self.topo_order {
-            for &v in topo {
-                if excluded_local[v] {
-                    continue;
-                }
-                let mut prod = 1.0 - self.base_prior[v];
-                for &(u, p_uv) in &self.preds[v] {
-                    if !excluded_local[u] {
-                        prod *= 1.0 - p_uv * probs[u];
-                    }
-                }
-                probs[v] = (1.0 - prod).clamp(0.0, 1.0);
-            }
-        } else {
-            // Exact Gauss-Seidel initialization parity with BayesianRiskPropagator.
-            for i in 0..self.node_count {
-                probs[i] = if excluded_local[i] {
-                    0.0
-                } else {
-                    self.base_prior[i]
-                };
-            }
-            for _ in 0..self.max_iterations {
-                let mut max_delta = 0.0_f64;
-                for v in 0..self.node_count {
-                    if excluded_local[v] {
-                        probs[v] = 0.0;
-                        continue;
-                    }
-                    let mut prod = (1.0 - self.base_prior[v]).clamp(0.0, 1.0);
-                    for &(u, p_uv) in &self.preds[v] {
-                        if !excluded_local[u] {
-                            prod *= (1.0 - p_uv * probs[u]).clamp(0.0, 1.0);
-                        }
-                    }
-                    let next = (1.0 - prod).clamp(0.0, 1.0);
-                    let delta = (next - probs[v]).abs();
-                    if delta > max_delta {
-                        max_delta = delta;
-                    }
-                    probs[v] = next;
-                }
-                if max_delta <= self.convergence_eps {
-                    break;
-                }
-            }
-        }
-        self.sink_indices.iter().map(|&s| probs[s]).sum()
-    }
-}
-
-fn is_entry_capability_label(label: &str) -> bool {
-    matches!(
-        label,
-        "ExposedSourcemap"
-            | "UndocumentedRoute"
-            | "NonCdnOriginIp"
-            | "DanglingCnameTakeover"
-            | "InfoLeakIdentifier"
-            | "OpenRedirect"
-            | "CorsOriginReflection"
-            | "ExposedCloudBucket"
-            | "WeakJwtOAuthConfig"
-    )
-}
-
-fn is_high_impact_sink_label(label: &str) -> bool {
-    matches!(
-        label,
-        "AuthzDriftSink"
-            | "SastCodeExecSink"
-            | "KevHighEpssCve"
-            | "ShearwallPrivilegePivot"
-            | "BolaIdorRead"
-            | "OAuthRedirectBypass"
-    )
-}
-
 /// Game-theoretic Shapley-Value & Grabisch-Roubens interaction attributor over [`ChainGraph`].
 #[derive(Debug, Clone)]
 pub struct ShapleyChainAttributor {
@@ -495,25 +286,19 @@ impl ShapleyChainAttributor {
             max_counterfactual_candidates: self.config.max_players,
             ..MinCutConfig::default()
         });
-        let cut_plan = min_cut.analyze(graph, program_id);
-        let mut player_ids: Vec<String> = cut_plan
-            .choke_point_rankings
-            .iter()
-            .map(|r| r.node_id.clone())
-            .collect();
-        let mut canonical_keys: BTreeMap<String, String> = cut_plan
-            .choke_point_rankings
-            .iter()
-            .map(|r| (r.node_id.clone(), r.canonical_key.clone()))
-            .collect();
+        let selected = min_cut.select_remediable_players(graph, program_id);
+        let mut player_ids: Vec<String> = Vec::with_capacity(selected.len());
+        let mut canonical_keys: BTreeMap<String, String> = BTreeMap::new();
+        for (nid, ckey) in selected {
+            player_ids.push(nid.clone());
+            canonical_keys.insert(nid, ckey);
+        }
 
-        // Fallback to non-synthetic marginals if min-cut returned empty (e.g. leak-only graph).
+        // Fallback to non-synthetic program nodes if min-cut returned empty (e.g. leak-only graph).
         if player_ids.is_empty() {
-            let prop = BayesianRiskPropagator::with_config(self.config.bayesian.clone());
-            let base = prop.propagate(graph, program_id);
-            for (nid, _) in base.node_marginals {
+            for (nid, ckey) in graph.non_synthetic_program_node_keys(program_id) {
                 player_ids.push(nid.clone());
-                canonical_keys.entry(nid.clone()).or_insert(nid);
+                canonical_keys.entry(nid).or_insert(ckey);
             }
         }
         player_ids.sort();
@@ -532,20 +317,16 @@ impl ShapleyChainAttributor {
         program_id: &str,
         player_node_ids: &[String],
     ) -> ShapleyAttributionReport {
-        let oam = graph.export_oam(program_id);
-        let mut canonical_keys: BTreeMap<String, String> = oam
-            .entities
-            .into_iter()
-            .map(|e| (e.node_id, e.canonical_key))
-            .collect();
         let mut sorted: Vec<String> = player_node_ids.to_vec();
         sorted.sort();
         sorted.dedup();
         sorted.truncate(self.config.max_players);
+        let mut canonical_keys: BTreeMap<String, String> = BTreeMap::new();
         for id in &sorted {
-            canonical_keys
-                .entry(id.clone())
-                .or_insert_with(|| id.clone());
+            let ck = graph
+                .canonical_key_for_node(id)
+                .map_or_else(|| id.clone(), str::to_owned);
+            canonical_keys.insert(id.clone(), ck);
         }
         self.attribute_graph_players_with_keys(graph, program_id, &sorted, &canonical_keys)
     }
@@ -557,66 +338,29 @@ impl ShapleyChainAttributor {
         player_ids: &[String],
         canonical_keys: &BTreeMap<String, String>,
     ) -> ShapleyAttributionReport {
-        let propagator = BayesianRiskPropagator::with_config(self.config.bayesian.clone());
-        let baseline = propagator.propagate(graph, program_id);
-        let baseline_risk = sanitize_nonneg_f64(baseline.aggregate_sink_risk, 0.0);
+        let compact =
+            CompactNoisyOrGraph::from_chain_graph(graph, program_id, &self.config.bayesian);
+        let Some(fast) = compact else {
+            return self.trivial_zero_report(program_id, player_ids, canonical_keys, 0.0);
+        };
+
+        let mut scratch = fast.new_scratch();
+        let baseline_risk = sanitize_nonneg_f64(fast.aggregate_sink_risk(&mut scratch), 0.0);
 
         if player_ids.is_empty() || baseline_risk <= 1e-12 {
-            let attributions = player_ids
-                .iter()
-                .map(|nid| NodeShapleyAttribution {
-                    node_id: nid.clone(),
-                    canonical_key: canonical_keys
-                        .get(nid)
-                        .cloned()
-                        .unwrap_or_else(|| nid.clone()),
-                    shapley_value: 0.0,
-                    normalized_share: 0.0,
-                    ci95_half_width: 0.0,
-                    leave_one_out_drop: 0.0,
-                })
-                .collect();
-            return ShapleyAttributionReport {
-                program_id: program_id.to_owned(),
-                method: ShapleyMethod::TrivialZero,
-                player_count: player_ids.len(),
-                coalition_evals: 1,
-                baseline_sink_risk: baseline_risk,
-                grand_coalition_value: 0.0,
-                shapley_sum: 0.0,
-                efficiency_error: 0.0,
-                attributions,
-                pair_interactions: Vec::new(),
-            };
+            return self.trivial_zero_report(program_id, player_ids, canonical_keys, baseline_risk);
         }
 
-        let oam = graph.export_oam(program_id);
-        let compact =
-            CompactNoisyOrEvaluator::try_from_oam(graph, &oam, player_ids, &self.config.bayesian)
-                .filter(|c| {
-                    let all_false = vec![false; player_ids.len()];
-                    (c.aggregate_sink_risk(&all_false) - baseline_risk).abs() < 1e-12
-                });
+        let player_to_local: Vec<Option<usize>> = player_ids
+            .iter()
+            .map(|pid| fast.local_index(pid))
+            .collect();
 
-        let mut report = if let Some(fast) = compact {
-            self.attribute_value_function(program_id, player_ids, |coalition| {
-                let rem_risk = fast.aggregate_sink_risk(coalition);
-                (baseline_risk - rem_risk).max(0.0)
-            })
-        } else {
-            self.attribute_value_function(program_id, player_ids, |coalition| {
-                let mut excluded = BTreeSet::new();
-                for (idx, &in_s) in coalition.iter().enumerate() {
-                    if in_s {
-                        if let Some(id) = player_ids.get(idx) {
-                            excluded.insert(id.clone());
-                        }
-                    }
-                }
-                let cf = propagator.propagate_excluding_nodes(graph, program_id, &excluded);
-                (baseline_risk - sanitize_nonneg_f64(cf.aggregate_sink_risk, 0.0)).max(0.0)
-            })
-        };
+        let mut report = self.attribute_value_function_mut(program_id, player_ids, |coalition| {
+            let rem_risk =
+                fast.aggregate_sink_risk_for_players(coalition, &player_to_local, &mut scratch);
+            (baseline_risk - sanitize_nonneg_f64(rem_risk, 0.0)).max(0.0)
+        });
 
         report.baseline_sink_risk = baseline_risk;
         for attr in &mut report.attributions {
@@ -625,6 +369,41 @@ impl ShapleyChainAttributor {
             }
         }
         report
+    }
+
+    fn trivial_zero_report(
+        &self,
+        program_id: &str,
+        player_ids: &[String],
+        canonical_keys: &BTreeMap<String, String>,
+        baseline_risk: f64,
+    ) -> ShapleyAttributionReport {
+        let attributions = player_ids
+            .iter()
+            .map(|nid| NodeShapleyAttribution {
+                node_id: nid.clone(),
+                canonical_key: canonical_keys
+                    .get(nid)
+                    .cloned()
+                    .unwrap_or_else(|| nid.clone()),
+                shapley_value: 0.0,
+                normalized_share: 0.0,
+                ci95_half_width: 0.0,
+                leave_one_out_drop: 0.0,
+            })
+            .collect();
+        ShapleyAttributionReport {
+            program_id: program_id.to_owned(),
+            method: ShapleyMethod::TrivialZero,
+            player_count: player_ids.len(),
+            coalition_evals: 1,
+            baseline_sink_risk: baseline_risk,
+            grand_coalition_value: 0.0,
+            shapley_sum: 0.0,
+            efficiency_error: 0.0,
+            attributions,
+            pair_interactions: Vec::new(),
+        }
     }
 
     /// Evaluates exact Gray-code (for `|N| <= exact_max_players`) or deterministic stratified
@@ -642,6 +421,18 @@ impl ShapleyChainAttributor {
     ) -> ShapleyAttributionReport
     where
         F: Fn(&[bool]) -> f64,
+    {
+        self.attribute_value_function_mut(game_id, player_ids, value_fn)
+    }
+
+    fn attribute_value_function_mut<F>(
+        &self,
+        game_id: &str,
+        player_ids: &[String],
+        value_fn: F,
+    ) -> ShapleyAttributionReport
+    where
+        F: FnMut(&[bool]) -> f64,
     {
         let n = player_ids.len().min(self.config.max_players);
         if n == 0 {
@@ -671,10 +462,10 @@ impl ShapleyChainAttributor {
         &self,
         game_id: &str,
         players: &[String],
-        value_fn: F,
+        mut value_fn: F,
     ) -> ShapleyAttributionReport
     where
-        F: Fn(&[bool]) -> f64,
+        F: FnMut(&[bool]) -> f64,
     {
         let n = players.len();
         let total_masks = 1_usize << n;
@@ -818,10 +609,10 @@ impl ShapleyChainAttributor {
         &self,
         game_id: &str,
         players: &[String],
-        value_fn: F,
+        mut value_fn: F,
     ) -> ShapleyAttributionReport
     where
-        F: Fn(&[bool]) -> f64,
+        F: FnMut(&[bool]) -> f64,
     {
         let n = players.len();
         let pairs = self.config.mc_antithetic_pairs;
@@ -833,7 +624,7 @@ impl ShapleyChainAttributor {
         );
 
         let mut coalition_evals = 0_usize;
-        let eval_safe = |mask: &[bool], evals: &mut usize| -> f64 {
+        let mut eval_safe = |mask: &[bool], evals: &mut usize| -> f64 {
             *evals += 1;
             let v = value_fn(mask);
             if v.is_finite() {
@@ -1345,7 +1136,31 @@ impl RootCauseClusterer {
             return Vec::new();
         }
 
-        // Precompute per-finding normalized features.
+        // Pre-index Shapley attributions and pairwise Grabisch-Roubens interactions for O(1) lookup.
+        let mut shapley_map: HashMap<&str, f64> = HashMap::new();
+        let mut synergy_map: HashMap<(&str, &str), f64> = HashMap::new();
+        if let Some(sh) = shapley {
+            shapley_map.reserve(sh.attributions.len());
+            for a in &sh.attributions {
+                shapley_map
+                    .entry(a.node_id.as_str())
+                    .or_insert(a.shapley_value);
+            }
+            synergy_map.reserve(sh.pair_interactions.len());
+            for p in &sh.pair_interactions {
+                let (lo, hi) = if p.node_a <= p.node_b {
+                    (p.node_a.as_str(), p.node_b.as_str())
+                } else {
+                    (p.node_b.as_str(), p.node_a.as_str())
+                };
+                synergy_map
+                    .entry((lo, hi))
+                    .or_insert(p.chain_synergy_index);
+            }
+        }
+
+        // Precompute per-finding normalized features once in O(N) to avoid redundant trimming,
+        // case-folding, and string scans inside the pairwise loop.
         let hosts: Vec<String> = items
             .iter()
             .map(|f| canonical_host_key(&f.target_url))
@@ -1354,74 +1169,104 @@ impl RootCauseClusterer {
             .iter()
             .map(|f| normalize_endpoint_template(&f.target_url))
             .collect();
+        let root_segs: Vec<&str> = templates
+            .iter()
+            .map(|t| t.trim_start_matches('/').split('/').next().unwrap_or(""))
+            .collect();
         let cwes: Vec<Option<String>> = items
             .iter()
-            .map(|f| {
-                f.cwe_id
-                    .as_deref()
-                    .map(|c| c.trim().to_ascii_uppercase())
-                    .filter(|c| !c.is_empty())
+            .map(|f| normalize_opt_upper(f.cwe_id.as_deref()))
+            .collect();
+        let gateways: Vec<Option<String>> = items
+            .iter()
+            .map(|f| normalize_opt_lower(f.gateway_or_middleware.as_deref()))
+            .collect();
+        let min_cut_ancestors: Vec<Option<String>> = items
+            .iter()
+            .map(|f| normalize_opt_lower(f.min_cut_ancestor_id.as_deref()))
+            .collect();
+        let ironforge_sinks: Vec<Option<String>> = items
+            .iter()
+            .map(|f| normalize_opt_lower(f.ironforge_sink_id.as_deref()))
+            .collect();
+        let cves: Vec<Option<String>> = items
+            .iter()
+            .map(|f| normalize_opt_lower(f.cve_id.as_deref()))
+            .collect();
+        let resolvers: Vec<Option<String>> = items
+            .iter()
+            .map(|f| normalize_opt_lower(f.route_or_resolver_key.as_deref()))
+            .collect();
+        let issuers: Vec<Option<String>> = items
+            .iter()
+            .map(|f| normalize_opt_lower(f.oauth_issuer.as_deref()))
+            .collect();
+        let graph_nids: Vec<&str> = items
+            .iter()
+            .map(|f| f.graph_node_id.as_deref().unwrap_or(&f.finding_key))
+            .collect();
+        let item_shapley: Vec<f64> = graph_nids
+            .iter()
+            .map(|&nid| {
+                shapley_map
+                    .get(nid)
+                    .copied()
+                    .map_or(0.0, |v| sanitize_nonneg_f64(v, 0.0))
             })
             .collect();
+        let item_in_min_cut: Vec<bool> = graph_nids
+            .iter()
+            .map(|&nid| min_cut_nodes.contains(nid))
+            .collect();
 
-        // Build weighted 5-signal causal equivalence graph.
+        // Build weighted 5-signal causal equivalence graph using compact bitmasks (zero Vec allocs/edge).
         let mut edges: Vec<CausalPairEdge> = Vec::new();
         let mut adj: Vec<Vec<CausalAdjEdge>> = vec![Vec::new(); n];
+        let has_synergies = !synergy_map.is_empty();
 
         for i in 0..n {
             for j in (i + 1)..n {
                 let mut weight = 0.0_f64;
-                let mut signals = Vec::new();
+                let mut sig_mask = 0_u8;
                 let mut pair_synergy = 0.0_f64;
 
                 // Signal 1: Shared gateway/middleware or same host + shared non-root API prefix.
-                let shared_gw = opt_eq_ci(
-                    items[i].gateway_or_middleware.as_deref(),
-                    items[j].gateway_or_middleware.as_deref(),
-                );
-                let shared_origin_prefix = !hosts[i].is_empty()
-                    && hosts[i] == hosts[j]
-                    && share_root_segment(&templates[i], &templates[j]);
+                let shared_gw = opt_norm_eq(gateways[i].as_deref(), gateways[j].as_deref());
+                let same_nonempty_host = !hosts[i].is_empty() && hosts[i] == hosts[j];
+                let shared_origin_prefix =
+                    same_nonempty_host && !root_segs[i].is_empty() && root_segs[i] == root_segs[j];
                 if shared_gw || shared_origin_prefix {
                     weight += if shared_gw { 0.35 } else { 0.20 };
-                    signals.push(CausalSignalKind::SharedGatewayOrOrigin);
+                    sig_mask |= SIG_BIT_SHARED_GATEWAY;
                 }
 
                 // Signal 2: Shared Dinic min-cut ancestor / Ironforge sink / CVE prior.
-                let shared_cut = opt_eq_ci(
-                    items[i].min_cut_ancestor_id.as_deref(),
-                    items[j].min_cut_ancestor_id.as_deref(),
+                let shared_cut = opt_norm_eq(
+                    min_cut_ancestors[i].as_deref(),
+                    min_cut_ancestors[j].as_deref(),
                 );
-                let shared_sink = opt_eq_ci(
-                    items[i].ironforge_sink_id.as_deref(),
-                    items[j].ironforge_sink_id.as_deref(),
-                );
-                let shared_cve = opt_eq_ci(items[i].cve_id.as_deref(), items[j].cve_id.as_deref());
+                let shared_sink =
+                    opt_norm_eq(ironforge_sinks[i].as_deref(), ironforge_sinks[j].as_deref());
+                let shared_cve = opt_norm_eq(cves[i].as_deref(), cves[j].as_deref());
                 if shared_cut || shared_sink || shared_cve {
                     weight += 0.45;
-                    signals.push(CausalSignalKind::SharedChokePointOrSink);
+                    sig_mask |= SIG_BIT_SHARED_CHOKE;
                 }
 
                 // Signal 3: Shared parameterized route template (strictly same host, relative-only
                 // pair, or shared gateway/middleware), GraphQL resolver, or OAuth issuer.
-                let same_host_or_gateway = shared_gw
-                    || (!hosts[i].is_empty() && hosts[i] == hosts[j])
-                    || (hosts[i].is_empty() && hosts[j].is_empty());
+                let same_host_or_gateway =
+                    shared_gw || same_nonempty_host || (hosts[i].is_empty() && hosts[j].is_empty());
                 let shared_template = same_host_or_gateway
                     && !templates[i].is_empty()
                     && templates[i] != "/"
                     && templates[i] == templates[j];
-                let shared_resolver = opt_eq_ci(
-                    items[i].route_or_resolver_key.as_deref(),
-                    items[j].route_or_resolver_key.as_deref(),
-                );
-                let shared_issuer = opt_eq_ci(
-                    items[i].oauth_issuer.as_deref(),
-                    items[j].oauth_issuer.as_deref(),
-                );
+                let shared_resolver =
+                    opt_norm_eq(resolvers[i].as_deref(), resolvers[j].as_deref());
+                let shared_issuer = opt_norm_eq(issuers[i].as_deref(), issuers[j].as_deref());
                 if shared_template || shared_resolver || shared_issuer {
                     weight += 0.40;
-                    signals.push(CausalSignalKind::SharedRouteResolverOrIssuer);
+                    sig_mask |= SIG_BIT_SHARED_ROUTE;
                 }
 
                 // Signal 4: Same CWE family + body SimHash Hamming <= 6.
@@ -1433,40 +1278,39 @@ impl RootCauseClusterer {
                 ) {
                     if c_i == c_j && hamming_distance(s_i, s_j) <= self.config.max_simhash_hamming {
                         weight += 0.35;
-                        signals.push(CausalSignalKind::SameCweAndSimilarBody);
+                        sig_mask |= SIG_BIT_SAME_CWE_BODY;
                     }
                 }
 
-                // Signal 5: Positive Grabisch-Roubens Shapley chain synergy I_ij^chain > tau.
-                if let Some(sh) = shapley {
-                    let nid_i = items[i]
-                        .graph_node_id
-                        .as_deref()
-                        .unwrap_or(&items[i].finding_key);
-                    let nid_j = items[j]
-                        .graph_node_id
-                        .as_deref()
-                        .unwrap_or(&items[j].finding_key);
-                    let syn = sh.chain_synergy_between(nid_i, nid_j);
+                // Signal 5: Positive Grabisch-Roubens Shapley chain synergy I_ij^chain > tau (`O(1)` lookup).
+                if has_synergies {
+                    let nid_i = graph_nids[i];
+                    let nid_j = graph_nids[j];
+                    let key = if nid_i <= nid_j {
+                        (nid_i, nid_j)
+                    } else {
+                        (nid_j, nid_i)
+                    };
+                    let syn = synergy_map.get(&key).copied().unwrap_or(0.0);
                     if syn > self.config.min_shapley_synergy {
                         pair_synergy = syn;
                         weight += 0.45;
-                        signals.push(CausalSignalKind::PositiveShapleySynergy);
+                        sig_mask |= SIG_BIT_POSITIVE_SYNERGY;
                     }
                 }
 
-                if weight >= self.config.min_edge_weight && !signals.is_empty() {
+                if weight >= self.config.min_edge_weight && sig_mask != 0 {
                     edges.push(CausalPairEdge { weight, u: i, v: j });
                     adj[i].push(CausalAdjEdge {
                         dst: j,
                         weight,
-                        signals: signals.clone(),
+                        sig_mask,
                         synergy: pair_synergy,
                     });
                     adj[j].push(CausalAdjEdge {
                         dst: i,
                         weight,
-                        signals,
+                        sig_mask,
                         synergy: pair_synergy,
                     });
                 }
@@ -1486,58 +1330,70 @@ impl RootCauseClusterer {
             dsu.try_union(e.u, e.v, self.config.max_cluster_size);
         }
 
+        let mut comp_root = vec![0_usize; n];
         let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for idx in 0..n {
+        for (idx, root_slot) in comp_root.iter_mut().enumerate() {
             let root = dsu.find(idx);
+            *root_slot = root;
             components.entry(root).or_default().push(idx);
         }
 
-        // Greedy weighted set-cover inside each causal component to select minimal primary
-        // root-cause reports covering all causally coupled symptoms.
+        // Single-pass BFS per connected component + direct O(C + E_c) argmax utility selection.
+        // Because `adj` is undirected and unweighted for reachability within each DSU component,
+        // every vertex in a connected sub-component covers the exact same member set `sub_comp`
+        // and its `direct_weight` is the sum of incident edge weights inside `sub_comp`.
+        let mut visited = vec![false; n];
+        let mut sub_comp_stamp = vec![0_usize; n];
+        let mut cur_stamp = 0_usize;
+        let mut queue = VecDeque::new();
+        let mut sub_comp = Vec::new();
         let mut bundles = Vec::with_capacity(components.len());
-        for (_, members) in components {
-            let mut uncovered: BTreeSet<usize> = members.iter().copied().collect();
-            let member_set: BTreeSet<usize> = members.iter().copied().collect();
 
-            while !uncovered.is_empty() {
-                // Score every remaining candidate in `uncovered` by weighted coverage utility:
-                // covers itself + all directly causally linked uncovered members (or the entire
-                // tight causal component if reachable via strong edges).
-                let mut best_primary = *uncovered.iter().next().unwrap_or(&0);
-                let mut best_score = f64::NEG_INFINITY;
-                let mut best_covered: Vec<usize> = Vec::new();
+        for (root, members) in components {
+            for &seed in &members {
+                if visited[seed] {
+                    continue;
+                }
+                cur_stamp += 1;
+                sub_comp.clear();
+                queue.clear();
+                visited[seed] = true;
+                sub_comp_stamp[seed] = cur_stamp;
+                sub_comp.push(seed);
+                queue.push_back(seed);
 
-                for &cand in &uncovered {
-                    let mut covered = vec![cand];
-                    let mut direct_weight = 0.0_f64;
-                    // Breadth-first traversal within the causal component so a single primary
-                    // root cause cleanly subsumes all transitively linked symptoms in the cluster.
-                    let mut visited = BTreeSet::new();
-                    let mut queue = VecDeque::new();
-                    visited.insert(cand);
-                    queue.push_back(cand);
-                    while let Some(u) = queue.pop_front() {
-                        for edge in &adj[u] {
-                            let v = edge.dst;
-                            if member_set.contains(&v)
-                                && uncovered.contains(&v)
-                                && visited.insert(v)
-                            {
-                                covered.push(v);
-                                if u == cand {
-                                    direct_weight += edge.weight;
-                                }
-                                queue.push_back(v);
-                            }
+                while let Some(u) = queue.pop_front() {
+                    for edge in &adj[u] {
+                        let v = edge.dst;
+                        if comp_root[v] == root && !visited[v] {
+                            visited[v] = true;
+                            sub_comp_stamp[v] = cur_stamp;
+                            sub_comp.push(v);
+                            queue.push_back(v);
                         }
                     }
+                }
 
-                    let utility = primary_root_cause_utility(
+                // Sort ascending to guarantee exact deterministic tie-breaking order across runs.
+                sub_comp.sort_unstable();
+
+                let mut best_primary = sub_comp[0];
+                let mut best_score = f64::NEG_INFINITY;
+                let covered_len = sub_comp.len();
+
+                for &cand in &sub_comp {
+                    let mut direct_weight = 0.0_f64;
+                    for edge in &adj[cand] {
+                        if sub_comp_stamp[edge.dst] == cur_stamp {
+                            direct_weight += edge.weight;
+                        }
+                    }
+                    let utility = primary_root_cause_utility_fast(
                         items[cand],
-                        shapley,
-                        min_cut_nodes,
+                        item_shapley[cand],
+                        item_in_min_cut[cand],
                         direct_weight,
-                        covered.len(),
+                        covered_len,
                     );
                     let better = utility > best_score + 1e-12
                         || ((utility - best_score).abs() <= 1e-12
@@ -1545,23 +1401,15 @@ impl RootCauseClusterer {
                     if better {
                         best_score = utility;
                         best_primary = cand;
-                        best_covered = covered;
                     }
                 }
 
-                for &c in &best_covered {
-                    uncovered.remove(&c);
-                }
-
-                let covered_set: BTreeSet<usize> = best_covered.iter().copied().collect();
-                let mut causal_signals_set = BTreeSet::new();
+                let mut bundle_sig_mask = 0_u8;
                 let mut max_pair_synergy = 0.0_f64;
-                for &u in &best_covered {
+                for &u in &sub_comp {
                     for edge in &adj[u] {
-                        if covered_set.contains(&edge.dst) {
-                            for &s in &edge.signals {
-                                causal_signals_set.insert(s);
-                            }
+                        if sub_comp_stamp[edge.dst] == cur_stamp {
+                            bundle_sig_mask |= edge.sig_mask;
                             if edge.synergy > max_pair_synergy {
                                 max_pair_synergy = edge.synergy;
                             }
@@ -1571,21 +1419,15 @@ impl RootCauseClusterer {
 
                 let mut shapley_attributions = BTreeMap::new();
                 let mut cluster_total_shapley = 0.0_f64;
-                for &u in &best_covered {
+                for &u in &sub_comp {
                     let f = items[u];
-                    let val = shapley
-                        .and_then(|sh| {
-                            let nid = f.graph_node_id.as_deref().unwrap_or(&f.finding_key);
-                            sh.shapley_for(nid)
-                        })
-                        .unwrap_or(0.0);
-                    let clean_val = sanitize_nonneg_f64(val, 0.0);
+                    let clean_val = item_shapley[u];
                     shapley_attributions.insert(f.finding_key.clone(), clean_val);
                     cluster_total_shapley += clean_val;
                 }
 
                 let primary_key = items[best_primary].finding_key.clone();
-                let mut subsumed: Vec<String> = best_covered
+                let mut subsumed: Vec<String> = sub_comp
                     .iter()
                     .copied()
                     .filter(|&idx| idx != best_primary)
@@ -1605,8 +1447,7 @@ impl RootCauseClusterer {
                 let cluster_id = format!("rc_{}", &blake3_hex(id_material.as_bytes())[..20]);
 
                 let prevented = subsumed.len();
-                let causal_signals: Vec<CausalSignalKind> =
-                    causal_signals_set.into_iter().collect();
+                let causal_signals = decode_causal_signal_mask(bundle_sig_mask);
                 let rationale = if prevented == 0 {
                     format!(
                         "Standalone root-cause disclosure candidate `{primary_key}` (no self-duplicate symptoms detected)."
@@ -1638,17 +1479,43 @@ impl RootCauseClusterer {
     }
 }
 
+const SIG_BIT_SHARED_GATEWAY: u8 = 1 << 0;
+const SIG_BIT_SHARED_CHOKE: u8 = 1 << 1;
+const SIG_BIT_SHARED_ROUTE: u8 = 1 << 2;
+const SIG_BIT_SAME_CWE_BODY: u8 = 1 << 3;
+const SIG_BIT_POSITIVE_SYNERGY: u8 = 1 << 4;
+
+fn decode_causal_signal_mask(mask: u8) -> Vec<CausalSignalKind> {
+    let mut out = Vec::with_capacity(5);
+    if (mask & SIG_BIT_SHARED_GATEWAY) != 0 {
+        out.push(CausalSignalKind::SharedGatewayOrOrigin);
+    }
+    if (mask & SIG_BIT_SHARED_CHOKE) != 0 {
+        out.push(CausalSignalKind::SharedChokePointOrSink);
+    }
+    if (mask & SIG_BIT_SHARED_ROUTE) != 0 {
+        out.push(CausalSignalKind::SharedRouteResolverOrIssuer);
+    }
+    if (mask & SIG_BIT_SAME_CWE_BODY) != 0 {
+        out.push(CausalSignalKind::SameCweAndSimilarBody);
+    }
+    if (mask & SIG_BIT_POSITIVE_SYNERGY) != 0 {
+        out.push(CausalSignalKind::PositiveShapleySynergy);
+    }
+    out
+}
+
 struct CausalPairEdge {
     weight: f64,
     u: usize,
     v: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct CausalAdjEdge {
     dst: usize,
     weight: f64,
-    signals: Vec<CausalSignalKind>,
+    sig_mask: u8,
     synergy: f64,
 }
 
@@ -1690,25 +1557,14 @@ impl ConstrainedDsu {
     }
 }
 
-fn primary_root_cause_utility(
+fn primary_root_cause_utility_fast(
     finding: &ClusterableFinding,
-    shapley: Option<&ShapleyAttributionReport>,
-    min_cut_nodes: &BTreeSet<&str>,
+    phi: f64,
+    in_min_cut: bool,
     direct_causal_weight: f64,
     covered_count: usize,
 ) -> f64 {
-    let nid = finding
-        .graph_node_id
-        .as_deref()
-        .unwrap_or(&finding.finding_key);
-    let phi = shapley
-        .and_then(|sh| sh.shapley_for(nid))
-        .map_or(0.0, |v| sanitize_nonneg_f64(v, 0.0));
-    let min_cut_bonus = if min_cut_nodes.contains(nid) {
-        0.5
-    } else {
-        0.0
-    };
+    let min_cut_bonus = if in_min_cut { 0.5 } else { 0.0 };
     let cvss_norm = finding
         .cvss_score
         .filter(|c| c.is_finite())
@@ -1740,21 +1596,18 @@ const fn severity_base_score(sev: FindingSeverity) -> f64 {
     }
 }
 
-fn opt_eq_ci(a: Option<&str>, b: Option<&str>) -> bool {
-    match (a, b) {
-        (Some(x), Some(y)) => {
-            let xt = x.trim();
-            let yt = y.trim();
-            !xt.is_empty() && xt.eq_ignore_ascii_case(yt)
-        }
-        _ => false,
-    }
+fn normalize_opt_lower(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
 }
 
-fn share_root_segment(a: &str, b: &str) -> bool {
-    let seg_a = a.trim_start_matches('/').split('/').next().unwrap_or("");
-    let seg_b = b.trim_start_matches('/').split('/').next().unwrap_or("");
-    !seg_a.is_empty() && seg_a == seg_b
+fn normalize_opt_upper(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn opt_norm_eq(a: Option<&str>, b: Option<&str>) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if x == y)
 }
 
 fn sanitize_nonneg_f64(v: f64, fallback: f64) -> f64 {
@@ -2021,9 +1874,14 @@ mod tests {
         // Sink dominates all 15 parallel entries because removing the sink eliminates 100% risk.
         assert_eq!(rep1.attributions[0].node_id, sink);
         assert!(rep1.attributions[0].shapley_value > rep1.attributions[1].shapley_value);
+        let budget_ms: u128 = if cfg!(not(debug_assertions)) {
+            200
+        } else {
+            2_500
+        };
         assert!(
-            elapsed.as_millis() < 200,
-            "16-node antithetic MC should be fast, took {elapsed:?}"
+            elapsed.as_millis() < budget_ms,
+            "16-node antithetic MC should be fast (< {budget_ms} ms), took {elapsed:?}"
         );
     }
 
@@ -2383,6 +2241,301 @@ mod tests {
             .bundles
             .iter()
             .all(|b| b.subsumed_symptom_keys.len() < 2));
+    }
+
+    #[test]
+    fn direct_compact_shapley_matches_bayesian_propagator_on_real_ingest_finding_graphs() {
+        use crate::chains::BayesianRiskPropagator;
+
+        let prog = "h1:real-ingest";
+        let mut g = ChainGraph::new();
+        // Build a realistic ingest_finding() graph (with org_boundary synthetic hubs and
+        // host -> url -> finding -> host cycles where export_oam() is non-compliant!).
+        let specs = [
+            (
+                "fk_leak_1",
+                "https://app1.acme.test/api/users",
+                "info_leak_rule",
+                "Info leak exposing internal UUIDs",
+                Some("CWE-200"),
+            ),
+            (
+                "fk_bola_1",
+                "https://api.acme.test/api/orders/123",
+                "bola_rule",
+                "BOLA cross-tenant order read",
+                Some("CWE-639"),
+            ),
+            (
+                "fk_redir_1",
+                "https://auth.acme.test/login",
+                "open_redirect_rule",
+                "Open redirect on auth domain",
+                Some("CWE-601"),
+            ),
+            (
+                "fk_oauth_1",
+                "https://sso.acme.test/oauth/callback",
+                "oauth_redirect_rule",
+                "OAuth redirect_uri bypass",
+                Some("CWE-601"),
+            ),
+        ];
+        for (idx, (key, url, rule, title, cwe)) in specs.iter().enumerate() {
+            let f = Finding {
+                finding_key: (*key).into(),
+                program_id: prog.into(),
+                platform: Platform::HackerOne,
+                target_url: (*url).into(),
+                rule_id: (*rule).into(),
+                matcher_name: "m1".into(),
+                title: (*title).into(),
+                severity: FindingSeverity::High,
+                status: FindingStatus::Corroborated,
+                cwe_id: cwe.map(str::to_owned),
+                cve_id: None,
+                cvss_vector: None,
+                cvss_score: Some(7.5),
+                redacted_evidence: (*title).into(),
+                oracle_receipt: None,
+                duplicate_risk: None,
+                first_seen_unix: 1_700_000_000 + idx as i64,
+                last_seen_unix: 1_700_000_000 + idx as i64,
+            };
+            g.ingest_finding(&f);
+        }
+
+        // Verify this real ingest_finding() graph would have failed the legacy OAM-isomorphism
+        // check (`try_from_oam`) due to synthetic org hubs / excluded hub relations.
+        let oam = g.export_oam(prog);
+        assert!(
+            !oam.schema_compliant
+                || oam.entities.len() != g.node_count()
+                || oam.relations.len() != g.edge_count(),
+            "expected ingest_finding() graph to diverge from OAM export"
+        );
+
+        let attr = ShapleyChainAttributor::new();
+        let fast_report = attr.attribute_graph(&g, prog);
+        assert_eq!(fast_report.method, ShapleyMethod::ExactGrayCode);
+        assert!(fast_report.baseline_sink_risk > 0.0);
+        assert!(fast_report.efficiency_error < 1e-12);
+
+        // Compare against reference BayesianRiskPropagator::propagate_excluding_nodes on the
+        // exact same players!
+        let prop = BayesianRiskPropagator::new();
+        let base_ref = prop.propagate(&g, prog);
+        assert!(
+            (fast_report.baseline_sink_risk - base_ref.aggregate_sink_risk).abs() < 1e-12,
+            "baseline parity mismatch: {} vs {}",
+            fast_report.baseline_sink_risk,
+            base_ref.aggregate_sink_risk
+        );
+
+        let mut players: Vec<String> = fast_report
+            .attributions
+            .iter()
+            .map(|a| a.node_id.clone())
+            .collect();
+        players.sort();
+        let ref_report = attr.attribute_value_function(prog, &players, |coalition| {
+            let mut excl = BTreeSet::new();
+            for (idx, &in_s) in coalition.iter().enumerate() {
+                if in_s {
+                    excl.insert(players[idx].clone());
+                }
+            }
+            let cf = prop.propagate_excluding_nodes(&g, prog, &excl);
+            (base_ref.aggregate_sink_risk - cf.aggregate_sink_risk).max(0.0)
+        });
+
+        for pid in &players {
+            let fast_phi = fast_report.shapley_for(pid).expect("fast phi");
+            let ref_phi = ref_report.shapley_for(pid).expect("ref phi");
+            assert!(
+                (fast_phi - ref_phi).abs() < 1e-8,
+                "player {pid} Shapley mismatch: fast={fast_phi}, ref={ref_phi}"
+            );
+        }
+    }
+
+    #[test]
+    fn shapley_exact_parity_on_cyclic_n13_ingest_finding_graph_with_org_hubs() {
+        use crate::chains::BayesianRiskPropagator;
+
+        let prog = "h1:cyclic-n13-hubs";
+        let mut g = ChainGraph::new();
+
+        // Ingest 13 realistic findings on the same org boundary (`acme.test`) — deliberately
+        // mixing sink-before-entry order, multiple complementary capability pairs
+        // (`InfoLeakIdentifier -> BolaIdorRead`, `OpenRedirect -> OAuthRedirectBypass`), and
+        // shared hosts so `SAME_ORG_BOUNDARY` hubs AND `host -> url -> finding -> host` 3-cycles
+        // coexist across all 13 remediable players!
+        let templates = [
+            ("bola_rule", "BOLA cross-tenant read", "CWE-639"),
+            ("info_leak_rule", "UUID info leak", "CWE-200"),
+            ("oauth_redirect_rule", "OAuth redirect_uri bypass", "CWE-601"),
+            ("open_redirect_rule", "Open redirect", "CWE-601"),
+        ];
+        for i in 0..13 {
+            let (rule, title, cwe) = templates[i % templates.len()];
+            let f = Finding {
+                finding_key: format!("fk_n13_{i:02}"),
+                program_id: prog.into(),
+                platform: Platform::HackerOne,
+                target_url: format!("https://svc-{}.acme.test/api/v1/r{i}", i % 9),
+                rule_id: format!("{rule}_{i}"),
+                matcher_name: "m1".into(),
+                title: format!("{title} #{i}"),
+                severity: if i % 3 == 0 {
+                    FindingSeverity::Critical
+                } else {
+                    FindingSeverity::High
+                },
+                status: FindingStatus::Corroborated,
+                cwe_id: Some(cwe.into()),
+                cve_id: None,
+                cvss_vector: None,
+                cvss_score: Some(8.1),
+                redacted_evidence: title.into(),
+                oracle_receipt: None,
+                duplicate_risk: None,
+                first_seen_unix: 1_700_000_000 + i as i64,
+                last_seen_unix: 1_700_000_000 + i as i64,
+            };
+            g.ingest_finding(&f);
+        }
+
+        let attr = ShapleyChainAttributor::new();
+        let t0 = Instant::now();
+        let rep = attr.attribute_graph(&g, prog);
+        let elapsed = t0.elapsed();
+        let rep2 = attr.attribute_graph(&g, prog);
+
+        assert_eq!(rep, rep2, "cyclic Shapley attribution must be deterministic");
+        assert_eq!(rep.player_count, 13);
+        assert_eq!(rep.method, ShapleyMethod::AntitheticMonteCarlo);
+        assert!(rep.baseline_sink_risk > 0.0);
+        assert!(
+            rep.efficiency_error < 1e-9,
+            "efficiency error too high: {}",
+            rep.efficiency_error
+        );
+
+        let prop = BayesianRiskPropagator::new();
+        let ref_base = prop.propagate(&g, prog);
+        assert!(!ref_base.is_acyclic, "graph must be genuinely cyclic");
+        assert!(
+            (rep.baseline_sink_risk - ref_base.aggregate_sink_risk).abs() < 1e-12,
+            "baseline mismatch: fast={}, ref={}",
+            rep.baseline_sink_risk,
+            ref_base.aggregate_sink_risk
+        );
+
+        for a in &rep.attributions {
+            let mut excl = BTreeSet::new();
+            excl.insert(a.node_id.clone());
+            let cf = prop.propagate_excluding_nodes(&g, prog, &excl);
+            let expected_loo = (ref_base.aggregate_sink_risk - cf.aggregate_sink_risk).max(0.0);
+            assert!(
+                (a.leave_one_out_drop - expected_loo).abs() < 1e-10,
+                "LOO mismatch for {}: fast={}, ref={expected_loo}",
+                a.node_id,
+                a.leave_one_out_drop
+            );
+        }
+
+        let budget_ms: u128 = if cfg!(not(debug_assertions)) {
+            25
+        } else {
+            2_500
+        };
+        assert!(
+            elapsed.as_millis() < budget_ms,
+            "N=13 cyclic ingest_finding Shapley took {elapsed:?} (budget < {budget_ms} ms)"
+        );
+    }
+
+    #[test]
+    fn root_cause_clusterer_scales_cleanly_at_large_component_sizes_with_indexed_shapley() {
+        let prog = "h1:scale-cluster";
+        let mut findings = Vec::with_capacity(200);
+        let mut attrs = Vec::with_capacity(200);
+        let mut pairs = Vec::with_capacity(199);
+
+        for i in 0..200 {
+            let key = format!("fk_{i:04}");
+            let nid = format!("node_{i:04}");
+            findings.push(ClusterableFinding {
+                finding_key: key,
+                program_id: prog.into(),
+                target_url: format!("https://api.acme.test/v1/grp{}/items/{i}", i / 20),
+                severity: FindingSeverity::High,
+                status: FindingStatus::Corroborated,
+                cwe_id: Some("CWE-639".into()),
+                cve_id: None,
+                cvss_score: Some(7.5),
+                graph_node_id: Some(nid.clone()),
+                gateway_or_middleware: Some(format!("gw_{}", i / 20)),
+                min_cut_ancestor_id: None,
+                ironforge_sink_id: None,
+                route_or_resolver_key: None,
+                oauth_issuer: None,
+                body_simhash64: Some(0xABCD_0000_0000_0001_u64),
+            });
+            attrs.push(NodeShapleyAttribution {
+                node_id: nid.clone(),
+                canonical_key: nid.clone(),
+                shapley_value: if i % 20 == 0 { 0.4 } else { 0.05 },
+                normalized_share: 0.01,
+                ci95_half_width: 0.0,
+                leave_one_out_drop: 0.05,
+            });
+            if i > 0 && i / 20 == (i - 1) / 20 {
+                pairs.push(ShapleyPairInteraction {
+                    node_a: format!("node_{:04}", i - 1),
+                    node_b: nid,
+                    chain_synergy_index: 0.12,
+                    remediation_interaction_index: -0.12,
+                    certifies_super_additive_chain: true,
+                });
+            }
+        }
+
+        let shapley = ShapleyAttributionReport {
+            program_id: prog.into(),
+            method: ShapleyMethod::AntitheticMonteCarlo,
+            player_count: 200,
+            coalition_evals: 1000,
+            baseline_sink_risk: 10.0,
+            grand_coalition_value: 10.0,
+            shapley_sum: 10.0,
+            efficiency_error: 0.0,
+            attributions: attrs,
+            pair_interactions: pairs,
+        };
+
+        let start = Instant::now();
+        let report = RootCauseClusterer::new().cluster(&findings, Some(&shapley), None);
+        let elapsed = start.elapsed();
+
+        assert_eq!(report.input_finding_count, 200);
+        assert_eq!(report.consolidated_bundle_count, 10);
+        assert_eq!(report.total_self_duplicate_reports_prevented, 190);
+        for b in &report.bundles {
+            assert!(b
+                .causal_signals
+                .contains(&CausalSignalKind::PositiveShapleySynergy));
+            assert!(b.primary_root_cause_finding_key.ends_with("00")
+                || b.primary_root_cause_finding_key.ends_with("20")
+                || b.primary_root_cause_finding_key.ends_with("40")
+                || b.primary_root_cause_finding_key.ends_with("60")
+                || b.primary_root_cause_finding_key.ends_with("80"));
+        }
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "RootCauseClusterer took too long: {elapsed:?}"
+        );
     }
 
     proptest! {

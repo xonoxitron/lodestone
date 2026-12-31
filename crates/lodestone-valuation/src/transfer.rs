@@ -12,7 +12,8 @@
 //!   prior-art density, and cross-program prototype similarity to surface an explicit banner
 //!   in `bounty-report-studio` dossiers without ever silently discarding a corroborated finding.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -199,7 +200,8 @@ impl LatentPrototypeIndex {
 
     /// Finds the `k` nearest **cross-program** (`program_hash != current_program_hash`) prototypes
     /// using exact squared Euclidean distance in SIGReg `R^64` space, with a deterministic total
-    /// tie-breaker `(dist, Reverse(recorded_at_unix), program_hash, ring_idx)`.
+    /// tie-breaker `(dist, Reverse(recorded_at_unix), program_hash, ring_idx)` maintained in a
+    /// bounded `O(k)` max-heap (`O(N log k)` worst-case, zero full-ring sorting).
     #[must_use]
     pub fn query_cross_program_knn(
         &self,
@@ -211,26 +213,66 @@ impl LatentPrototypeIndex {
             return Vec::new();
         }
         let exclude_hash = blake3_prefix_u64(current_program_id.as_bytes());
-        let mut scored: Vec<(f64, usize, &LatentPrototype)> = self
-            .ring
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| {
-                p.program_hash != exclude_hash
-                    && p.z.len() == LATENT_DIM
-                    && p.z.iter().all(|v| v.is_finite())
-            })
-            .map(|(ring_idx, p)| (sq_l2_distance_64(query_z, &p.z), ring_idx, p))
-            .collect();
+        let cap = k.min(self.ring.len());
+        let mut heap: BinaryHeap<KnnCandidate<'_>> = BinaryHeap::with_capacity(cap);
 
-        scored.sort_unstable_by(|a, b| {
-            a.0.total_cmp(&b.0)
-                .then_with(|| b.2.recorded_at_unix.cmp(&a.2.recorded_at_unix))
-                .then_with(|| a.2.program_hash.cmp(&b.2.program_hash))
-                .then_with(|| a.1.cmp(&b.1))
-        });
-        scored.truncate(k);
-        scored.into_iter().map(|(d, _, p)| (d, p)).collect()
+        for (ring_idx, proto) in self.ring.iter().enumerate() {
+            if proto.program_hash == exclude_hash
+                || proto.z.len() != LATENT_DIM
+                || !proto.z.iter().all(|v| v.is_finite())
+            {
+                continue;
+            }
+            let cand = KnnCandidate {
+                dist: sq_l2_distance_64(query_z, &proto.z),
+                ring_idx,
+                proto,
+            };
+            if heap.len() < k {
+                heap.push(cand);
+            } else if let Some(mut worst) = heap.peek_mut() {
+                if cand < *worst {
+                    *worst = cand;
+                }
+            }
+        }
+
+        // `into_sorted_vec()` sorts ascending by `Ord`: best (`Less`) first, worst (`Greater`) last.
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|c| (c.dist, c.proto))
+            .collect()
+    }
+}
+
+struct KnnCandidate<'a> {
+    dist: f64,
+    ring_idx: usize,
+    proto: &'a LatentPrototype,
+}
+
+impl PartialEq for KnnCandidate<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for KnnCandidate<'_> {}
+
+impl PartialOrd for KnnCandidate<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KnnCandidate<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dist
+            .total_cmp(&other.dist)
+            .then_with(|| other.proto.recorded_at_unix.cmp(&self.proto.recorded_at_unix))
+            .then_with(|| self.proto.program_hash.cmp(&other.proto.program_hash))
+            .then_with(|| self.ring_idx.cmp(&other.ring_idx))
     }
 }
 
@@ -354,36 +396,22 @@ impl TransferPriorEngine {
                     .query_cross_program_knn(current_program_id, qz, k_neighbors.max(1));
             for (sq_dist, proto) in neighbors {
                 let rbf = (-sq_dist / two_sigma_sq).exp();
-                let stack_overlap = jaccard_strings(&norm_techs, &proto.stack_tags);
+                let stack_overlap = jaccard_sorted_unique(&norm_techs, &proto.stack_tags);
                 let validity_boost = if proto.outcome_valid { 2.0 } else { 0.25 };
                 let weight = (rbf * (1.0 + stack_overlap) * validity_boost).max(1e-4);
                 let clamped_log_payout =
                     sanitize_range(f64::from(proto.log_payout), 0.0, MAX_LOG_PAYOUT, 0.0);
                 let payout = clamped_log_payout.exp().saturating_sub_f64(1.0);
-
-                let unique_cwes: BTreeSet<String> = proto
-                    .cwe_ids
-                    .iter()
-                    .map(|c| c.trim().to_ascii_uppercase())
-                    .filter(|c| !c.is_empty())
-                    .collect();
-                for cwe in unique_cwes {
-                    let slot = accum.entry(cwe).or_default();
-                    let p_sig = if proto.outcome_valid { 0.85 } else { 0.10 };
-                    slot.prob_num += p_sig * weight;
-                    slot.payout_num += payout.max(250.0) * weight;
-                    slot.weight_den += weight;
-                    slot.knn_support += weight;
-                    slot.from_knn = true;
-                }
+                let p_sig = if proto.outcome_valid { 0.85 } else { 0.10 };
+                accumulate_proto_cwes(&mut accum, &proto.cwe_ids, p_sig, payout, weight);
             }
-        } else {
+        } else if !norm_techs.is_empty() {
             // Stack-only cross-program prototype transfer when Tier-1 embedding is unavailable.
             for proto in self.prototypes.ring.iter() {
                 if proto.program_hash == exclude_hash {
                     continue;
                 }
-                let stack_overlap = jaccard_strings(&norm_techs, &proto.stack_tags);
+                let stack_overlap = jaccard_sorted_unique(&norm_techs, &proto.stack_tags);
                 if stack_overlap <= 0.0 {
                     continue;
                 }
@@ -392,21 +420,8 @@ impl TransferPriorEngine {
                 let clamped_log_payout =
                     sanitize_range(f64::from(proto.log_payout), 0.0, MAX_LOG_PAYOUT, 0.0);
                 let payout = clamped_log_payout.exp().saturating_sub_f64(1.0);
-                let unique_cwes: BTreeSet<String> = proto
-                    .cwe_ids
-                    .iter()
-                    .map(|c| c.trim().to_ascii_uppercase())
-                    .filter(|c| !c.is_empty())
-                    .collect();
-                for cwe in unique_cwes {
-                    let slot = accum.entry(cwe).or_default();
-                    let p_sig = if proto.outcome_valid { 0.82 } else { 0.10 };
-                    slot.prob_num += p_sig * weight;
-                    slot.payout_num += payout.max(250.0) * weight;
-                    slot.weight_den += weight;
-                    slot.knn_support += weight;
-                    slot.from_knn = true;
-                }
+                let p_sig = if proto.outcome_valid { 0.82 } else { 0.10 };
+                accumulate_proto_cwes(&mut accum, &proto.cwe_ids, p_sig, payout, weight);
             }
         }
 
@@ -618,14 +633,63 @@ fn sq_l2_distance_64(a: &[f32; LATENT_DIM], b: &[f32]) -> f64 {
     }
 }
 
-fn jaccard_strings(a: &[String], b: &[String]) -> f64 {
+fn accumulate_proto_cwes(
+    accum: &mut BTreeMap<String, CweAccumulator>,
+    cwe_ids: &[String],
+    p_sig: f64,
+    payout: f64,
+    weight: f64,
+) {
+    let payout_w = payout.max(250.0) * weight;
+    let prob_w = p_sig * weight;
+    if cwe_ids.len() == 1 {
+        let cwe = cwe_ids[0].trim().to_ascii_uppercase();
+        if !cwe.is_empty() {
+            let slot = accum.entry(cwe).or_default();
+            slot.prob_num += prob_w;
+            slot.payout_num += payout_w;
+            slot.weight_den += weight;
+            slot.knn_support += weight;
+            slot.from_knn = true;
+        }
+        return;
+    }
+    let unique_cwes: BTreeSet<String> = cwe_ids
+        .iter()
+        .map(|c| c.trim().to_ascii_uppercase())
+        .filter(|c| !c.is_empty())
+        .collect();
+    for cwe in unique_cwes {
+        let slot = accum.entry(cwe).or_default();
+        slot.prob_num += prob_w;
+        slot.payout_num += payout_w;
+        slot.weight_den += weight;
+        slot.knn_support += weight;
+        slot.from_knn = true;
+    }
+}
+
+/// Zero-allocation two-pointer Jaccard similarity over two already-sorted, deduplicated slices.
+#[inline]
+fn jaccard_sorted_unique(a: &[String], b: &[String]) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    let set_a: BTreeSet<&str> = a.iter().map(String::as_str).collect();
-    let set_b: BTreeSet<&str> = b.iter().map(String::as_str).collect();
-    let inter = set_a.intersection(&set_b).count();
-    let union = set_a.len() + set_b.len() - inter;
+    let mut i = 0_usize;
+    let mut j = 0_usize;
+    let mut inter = 0_usize;
+    while i < a.len() && j < b.len() {
+        match a[i].as_str().cmp(b[j].as_str()) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let union = a.len() + b.len() - inter;
     if union == 0 {
         0.0
     } else {
@@ -949,5 +1013,84 @@ mod tests {
                 prop_assert!(!dup.banner.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn bounded_k_heap_and_two_pointer_jaccard_match_reference_bruteforce() {
+        let mut engine = TransferPriorEngine::default();
+        for i in 0..300_i64 {
+            let mut z = [0.0_f32; LATENT_DIM];
+            for (d, slot) in z.iter_mut().enumerate() {
+                *slot = ((i % 17) as f32) * 0.1 + (d as f32) * 0.01;
+            }
+            let tags = match i % 4 {
+                0 => vec!["graphql".into(), "nextjs".into()],
+                1 => vec!["spring".into(), "kafka".into(), "graphql".into()],
+                2 => vec!["rust".into()],
+                _ => vec!["nextjs".into(), "envoy".into()],
+            };
+            let cwes = if i % 3 == 0 {
+                vec!["CWE-639".into(), "CWE-862".into()]
+            } else {
+                vec!["CWE-918".into()]
+            };
+            engine.record_prototype(LatentPrototype::new(
+                &format!("h1:prog_{}", i % 10),
+                z,
+                cwes,
+                tags,
+                i % 2 == 0,
+                500.0 + (i as f64) * 10.0,
+                1_700_000_000 + (i % 50),
+            ));
+        }
+
+        let qz = prototype_z(0.5);
+        let k = 8;
+        let heap_res = engine
+            .prototype_index()
+            .query_cross_program_knn("h1:prog_0", &qz, k);
+        assert_eq!(heap_res.len(), k);
+
+        // Reference brute-force sort over snapshot
+        let exclude = blake3_prefix_u64(b"h1:prog_0");
+        let snap = engine.prototype_index().snapshot();
+        let mut brute: Vec<(f64, usize, &LatentPrototype)> = snap
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.program_hash != exclude)
+            .map(|(idx, p)| (sq_l2_distance_64(&qz, &p.z), idx, p))
+            .collect();
+        brute.sort_unstable_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| b.2.recorded_at_unix.cmp(&a.2.recorded_at_unix))
+                .then_with(|| a.2.program_hash.cmp(&b.2.program_hash))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        brute.truncate(k);
+
+        for (got, exp) in heap_res.iter().zip(brute.iter()) {
+            assert!((got.0 - exp.0).abs() < 1e-12);
+            assert_eq!(got.1, exp.2);
+        }
+
+        // Verify two-pointer sorted Jaccard parity with BTreeSet reference across all edge cases.
+        let a: Vec<String> = vec!["alpha".into(), "gamma".into(), "zeta".into()];
+        let b: Vec<String> = vec!["beta".into(), "gamma".into(), "omega".into(), "zeta".into()];
+        assert!((jaccard_sorted_unique(&a, &b) - (2.0 / 5.0)).abs() < 1e-12);
+        assert_eq!(jaccard_sorted_unique(&[], &b), 0.0);
+        assert_eq!(jaccard_sorted_unique(&a, &[]), 0.0);
+
+        // Verify query_z = None with empty technologies skips prototype scan cleanly.
+        assert!(engine
+            .recommend_cwe_priors("h1:prog_0", None, &[], 8)
+            .is_empty());
+        let stack_recs = engine.recommend_cwe_priors(
+            "h1:prog_0",
+            None,
+            &["graphql".into(), "envoy".into()],
+            8,
+        );
+        assert!(!stack_recs.is_empty());
     }
 }

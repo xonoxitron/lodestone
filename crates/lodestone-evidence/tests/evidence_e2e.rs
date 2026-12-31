@@ -399,11 +399,12 @@ fn e2e_merkle_v2_ed25519_one_byte_tamper_fails_verification() {
         "bola-export-read",
         "Cross-Tenant Export Endpoint Exposes Canary Account Records",
     );
+    let synthetic_aws_key = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
     let artifacts = vec![
         RawEvidenceArtifact {
             name: "replay_1.json".into(),
             media_type: "application/json".into(),
-            content: r#"{"status":200,"token":"AKIAIOSFODNN7EXAMPLE"}"#.into(),
+            content: format!(r#"{{"status":200,"token":"{synthetic_aws_key}"}}"#),
         },
         RawEvidenceArtifact {
             name: "replay_2.json".into(),
@@ -418,7 +419,7 @@ fn e2e_merkle_v2_ed25519_one_byte_tamper_fails_verification() {
     ];
 
     let bundle = seal_evidence_bundle(&finding, &artifacts, &sk).expect("seal");
-    assert!(!bundle.artifacts[0].content.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!bundle.artifacts[0].content.contains(&synthetic_aws_key));
     assert!(verify_evidence_bundle(&bundle, Some(&vk)).is_ok());
 
     // Tamper 1 byte in leaf content.

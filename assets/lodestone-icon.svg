@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="LODESTONE Emblem Icon">
+  <defs>
+    <clipPath id="iconClip">
+      <rect x="16" y="16" width="480" height="480" rx="108"/>
+    </clipPath>
+    <radialGradient id="iconBg" cx="50%" cy="42%" r="68%">
+      <stop offset="0%" stop-color="#132035"/>
+      <stop offset="100%" stop-color="#080D14"/>
+    </radialGradient>
+    <radialGradient id="iconGlowCobalt" cx="30%" cy="35%" r="55%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="iconGlowGold" cx="50%" cy="18%" r="42%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="iconGlowCyan" cx="72%" cy="68%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="iconRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.65"/>
+      <stop offset="50%" stop-color="#334E73" stop-opacity="0.90"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.55"/>
+    </linearGradient>
+    
+    <linearGradient id="ic_octRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="ic_facetTL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E3A5F"/>
+      <stop offset="100%" stop-color="#0E1B2E"/>
+    </linearGradient>
+    <linearGradient id="ic_facetTR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#152C4E"/>
+    </linearGradient>
+    <linearGradient id="ic_facetBL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D1929"/>
+      <stop offset="100%" stop-color="#080F1A"/>
+    </linearGradient>
+    <linearGradient id="ic_facetBR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#153E5C"/>
+      <stop offset="100%" stop-color="#0C1F33"/>
+    </linearGradient>
+    <linearGradient id="ic_northNeedle" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="45%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="ic_southNeedle" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="ic_fluxL" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.75"/>
+      <stop offset="50%" stop-color="#3B82F6" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.75"/>
+    </linearGradient>
+    
+  </defs>
+
+  <g clip-path="url(#iconClip)">
+    <rect x="16" y="16" width="480" height="480" fill="url(#iconBg)"/>
+    <rect x="16" y="16" width="480" height="480" fill="url(#iconGlowCobalt)"/>
+    <rect x="16" y="16" width="480" height="480" fill="url(#iconGlowGold)"/>
+    <rect x="16" y="16" width="480" height="480" fill="url(#iconGlowCyan)"/>
+
+    <!-- Corner registration fiducials -->
+    <path d="M 62 70 L 78 70 M 70 62 L 70 78 M 434 70 L 450 70 M 442 62 L 442 78 M 62 442 L 78 442 M 70 434 L 70 450 M 434 442 L 450 442 M 442 434 L 442 450"
+          fill="none" stroke="#334E73" stroke-width="1.6" stroke-opacity="0.80"/>
+
+    <!-- Graduated 48-tick Astrolabe Azimuth Ring -->
+    <circle cx="256" cy="256" r="198" fill="none" stroke="#1F3047" stroke-width="1.4"/>
+    <path d="M452.31 281.84L464.20 283.41 M447.25 307.25L458.84 310.35 M438.93 331.77L450.01 336.36 M424.44 353.25L437.87 361.00 M413.08 376.53L422.60 383.84 M396.01 396.01L404.49 404.49 M376.53 413.08L383.84 422.60 M353.25 424.44L361.00 437.87 M331.77 438.93L336.36 450.01 M307.25 447.25L310.35 458.84 M281.84 452.31L283.41 464.20 M230.16 452.31L228.59 464.20 M204.75 447.25L201.65 458.84 M180.23 438.93L175.64 450.01 M158.75 424.44L151.00 437.87 M135.47 413.08L128.16 422.60 M115.99 396.01L107.51 404.49 M98.92 376.53L89.40 383.84 M87.56 353.25L74.13 361.00 M73.07 331.77L61.99 336.36 M64.75 307.25L53.16 310.35 M59.69 281.84L47.80 283.41 M59.69 230.16L47.80 228.59 M64.75 204.75L53.16 201.65 M73.07 180.23L61.99 175.64 M87.56 158.75L74.13 151.00 M98.92 135.47L89.40 128.16 M115.99 115.99L107.51 107.51 M135.47 98.92L128.16 89.40 M158.75 87.56L151.00 74.13 M180.23 73.07L175.64 61.99 M204.75 64.75L201.65 53.16 M230.16 59.69L228.59 47.80 M281.84 59.69L283.41 47.80 M307.25 64.75L310.35 53.16 M331.77 73.07L336.36 61.99 M353.25 87.56L361.00 74.13 M376.53 98.92L383.84 89.40 M396.01 115.99L404.49 107.51 M413.08 135.47L422.60 128.16 M424.44 158.75L437.87 151.00 M438.93 180.23L450.01 175.64 M447.25 204.75L458.84 201.65 M452.31 230.16L464.20 228.59" fill="none" stroke="#334E73" stroke-width="1.6" stroke-opacity="0.78"/>
+
+  <g transform="translate(256.00, 256.00) scale(1.05000)">
+    
+    <!-- Subtle Dipole Magnetic Flux Field Lines -->
+    <path d="M 0 -138 C -98 -134, -148 -72, -148 0 C -148 72, -98 134, 0 138"
+          fill="none" stroke="url(#ic_fluxL)" stroke-width="2.0" stroke-opacity="0.52"/>
+    <path d="M 0 -138 C 98 -134, 148 -72, 148 0 C 148 72, 98 134, 0 138"
+          fill="none" stroke="url(#ic_fluxL)" stroke-width="2.0" stroke-opacity="0.52"/>
+    <path d="M 0 -122 C -68 -114, -108 -58, -108 0 C -108 58, -68 114, 0 122"
+          fill="none" stroke="#38BDF8" stroke-width="1.3" stroke-opacity="0.32" stroke-dasharray="5 5"/>
+    <path d="M 0 -122 C 68 -114, 108 -58, 108 0 C 108 58, 68 114, 0 122"
+          fill="none" stroke="#3B82F6" stroke-width="1.3" stroke-opacity="0.36" stroke-dasharray="5 5"/>
+
+    <!-- Orbital Astrolabe Scope Ring & Intercardinal Pips -->
+    <circle cx="0" cy="0" r="126" fill="none" stroke="#334E73" stroke-width="1.5" stroke-opacity="0.72"/>
+    <circle cx="0" cy="0" r="106" fill="none" stroke="#38BDF8" stroke-width="1.1" stroke-opacity="0.30" stroke-dasharray="3 7"/>
+    <!-- Intercardinal Azimuth Pips (NE, SE, SW, NW) -->
+    <circle cx="89" cy="-89" r="3.8" fill="#080D14" stroke="#38BDF8" stroke-width="2.0"/>
+    <circle cx="89" cy="89" r="3.8" fill="#080D14" stroke="#3B82F6" stroke-width="2.0"/>
+    <circle cx="-89" cy="89" r="3.8" fill="#080D14" stroke="#3B82F6" stroke-width="2.0"/>
+    <circle cx="-89" cy="-89" r="3.8" fill="#080D14" stroke="#38BDF8" stroke-width="2.0"/>
+
+    <!-- Cardinal Sight Brackets (N, E, S, W) -->
+    <polygon points="0,-156 10,-138 -10,-138" fill="#F59E0B"/>
+    <polygon points="0,154 8,139 -8,139" fill="#38BDF8" fill-opacity="0.88"/>
+    <rect x="-156" y="-3.2" width="22" height="6.4" rx="2.5" fill="#3B82F6"/>
+    <rect x="134" y="-3.2" width="22" height="6.4" rx="2.5" fill="#38BDF8"/>
+
+    <!-- Faceted Magnetite Octahedron Crystal (4 crisp geometric facets) -->
+    <polygon points="0,-116 0,0 -100,0" fill="url(#ic_facetTL)"/>
+    <polygon points="0,-116 100,0 0,0" fill="url(#ic_facetTR)"/>
+    <polygon points="-100,0 0,0 0,116" fill="url(#ic_facetBL)"/>
+    <polygon points="100,0 0,116 0,0" fill="url(#ic_facetBR)"/>
+
+    <!-- Inner Crystal Refraction Facets -->
+    <polygon points="0,-78 66,0 0,78 -66,0" fill="none" stroke="#38BDF8" stroke-opacity="0.34" stroke-width="1.8"/>
+    <line x1="-100" y1="0" x2="100" y2="0" stroke="#7DD3FC" stroke-opacity="0.45" stroke-width="1.6"/>
+    <line x1="0" y1="-116" x2="0" y2="116" stroke="#F1F5F9" stroke-opacity="0.22" stroke-width="1.4"/>
+
+    <!-- Octahedron Outer Structural Bezel -->
+    <polygon points="0,-116 100,0 0,116 -100,0"
+             fill="none" stroke="url(#ic_octRim)" stroke-width="4.4" stroke-linejoin="round"/>
+
+    <!-- Secondary Horizontal Compass Wing Blades (East / West) -->
+    <polygon points="-76,0 -20,-12 -20,12" fill="#F1F5F9" fill-opacity="0.78"/>
+    <polygon points="76,0 20,-12 20,12" fill="#F1F5F9" fill-opacity="0.92"/>
+
+    <!-- True-North Precision Compass Needle (Gold North Spire + Cyan South Spire) -->
+    <polygon points="0,-106 20,0 0,-12" fill="url(#ic_northNeedle)"/>
+    <polygon points="0,-106 -20,0 0,-12" fill="#FDE68A" fill-opacity="0.95"/>
+    <polygon points="0,106 20,0 0,12" fill="#1D4ED8"/>
+    <polygon points="0,106 -20,0 0,12" fill="url(#ic_southNeedle)"/>
+
+    <!-- Central Machined Pivot Housing & Oracle Emerald Core -->
+    <circle cx="0" cy="0" r="21" fill="#080D14" stroke="#F1F5F9" stroke-width="3.6"/>
+    <circle cx="0" cy="0" r="11.5" fill="#10B981"/>
+    <circle cx="0" cy="0" r="4.6" fill="#ECFDF5"/>
+  </g>
+  </g>
+
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="none" stroke="url(#iconRim)" stroke-width="2.5"/>
+  <rect x="19" y="19" width="474" height="474" rx="105" fill="none" stroke="#F1F5F9" stroke-opacity="0.06" stroke-width="1"/>
+</svg>

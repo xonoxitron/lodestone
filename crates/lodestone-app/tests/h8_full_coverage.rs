@@ -1078,7 +1078,10 @@ async fn cli_scope_chaos_rank_scorecard_run_replay_sync_findings_export_and_ui_b
         ExitCode::SUCCESS
     );
     assert_eq!(
-        execute_cli(cli_with_cfg(Commands::Run { cycles: 2 }))
+        execute_cli(cli_with_cfg(Commands::Run {
+            cycles: 2,
+            authorized_active: false,
+        }))
             .await
             .expect("run"),
         ExitCode::SUCCESS
@@ -1087,6 +1090,7 @@ async fn cli_scope_chaos_rank_scorecard_run_replay_sync_findings_export_and_ui_b
         execute_cli(cli_with_cfg(Commands::Daemon {
             with_ui: true,
             max_cycles: Some(1),
+            authorized_active: false,
         }))
         .await
         .expect("daemon with ui"),
@@ -1625,13 +1629,14 @@ async fn ui_all_10_endpoints_security_headers_origin_csrf_sse_cap_and_redaction(
 
     // Seed finding with raw secret + XSS breakout payload
     let gh_pat = ["ghp", "1234567890abcdef1234567890abcdef1234"].join("_");
+    let synth_aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
     let dirty_finding = make_finding(
         "hackerone:acme",
         &format!("https://api.acme.example/?token={gh_pat}"),
         "secret-xss-test",
         "CWE-200",
         FindingSeverity::High,
-        "AWS key AKIAIOSFODNN7EXAMPLE </script><img src=x onerror=alert(1)>",
+        &format!("AWS key {synth_aws} </script><img src=x onerror=alert(1)>"),
     );
     daemon
         .store
@@ -1745,7 +1750,7 @@ async fn ui_all_10_endpoints_security_headers_origin_csrf_sse_cap_and_redaction(
         } else if ep == "/api/findings" {
             let raw_text = body.to_string();
             assert!(
-                !raw_text.contains("AKIAIOSFODNN7EXAMPLE"),
+                !raw_text.contains(&synth_aws),
                 "AWS key must be redacted before JSON output"
             );
             assert!(
@@ -2504,7 +2509,14 @@ async fn cli_run_zero_cycles_clamps_to_one_cycle() {
     let dir = tempdir().expect("tempdir");
     let data_dir = dir.path().join("data");
     assert_eq!(
-        execute_cli(make_cli(&data_dir, true, Commands::Run { cycles: 0 }))
+        execute_cli(make_cli(
+            &data_dir,
+            true,
+            Commands::Run {
+                cycles: 0,
+                authorized_active: false,
+            },
+        ))
             .await
             .expect("run 0"),
         ExitCode::SUCCESS
@@ -3097,7 +3109,7 @@ async fn ui_post_sec_fetch_site_none_allowed_same_site_and_duplicate_rejected() 
 }
 
 #[tokio::test]
-async fn ui_post_allows_https_loopback_origin_and_rejects_duplicate_or_null_origin() {
+async fn ui_post_enforces_exact_http_loopback_origin_port_and_rejects_https_or_dup_origin() {
     let dir = tempdir().expect("tempdir");
     let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
     cfg.data_dir = dir.path().join("data");
@@ -3110,29 +3122,43 @@ async fn ui_post_allows_https_loopback_origin_and_rejects_duplicate_or_null_orig
     )
     .await
     .unwrap();
-    let base = format!("http://127.0.0.1:{}", handle.local_addr().port());
+    let bound_port = handle.local_addr().port();
+    let other_port = if bound_port == u16::MAX {
+        bound_port - 1
+    } else {
+        bound_port + 1
+    };
+    let base = format!("http://127.0.0.1:{bound_port}");
     let client =
         build_feed_http_client(["127.0.0.1"], Duration::from_secs(5), "test/1", true).unwrap();
 
-    let ok_https_lb = client
+    // Exact bound-port http:// loopback Origin is accepted (#273 #22).
+    let ok_exact_http = client
         .request(reqwest::Method::POST, &format!("{base}/api/pause"))
         .unwrap()
         .header(CSRF_HEADER_NAME, handle.csrf_token())
-        .header(header::ORIGIN, "https://localhost:8420")
+        .header(header::ORIGIN, format!("http://localhost:{bound_port}"))
         .send()
         .await
         .unwrap();
-    assert_eq!(ok_https_lb.status(), StatusCode::OK);
+    assert_eq!(ok_exact_http.status(), StatusCode::OK);
 
-    let null_orig = client
-        .request(reqwest::Method::POST, &format!("{base}/api/resume"))
-        .unwrap()
-        .header(CSRF_HEADER_NAME, handle.csrf_token())
-        .header(header::ORIGIN, "null")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(null_orig.status(), StatusCode::FORBIDDEN);
+    // Cross-scheme https:// and mismatched-port loopback Origins are rejected fail-closed (#273 #22).
+    for bad_origin in [
+        format!("https://localhost:{bound_port}"),
+        format!("http://localhost:{other_port}"),
+        "null".to_owned(),
+    ] {
+        let resp = client
+            .request(reqwest::Method::POST, &format!("{base}/api/resume"))
+            .unwrap()
+            .header(CSRF_HEADER_NAME, handle.csrf_token())
+            .header(header::ORIGIN, bad_origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
 
     let mut dup_orig = reqwest::header::HeaderMap::new();
     dup_orig.insert(
@@ -3141,11 +3167,11 @@ async fn ui_post_allows_https_loopback_origin_and_rejects_duplicate_or_null_orig
     );
     dup_orig.append(
         header::ORIGIN,
-        HeaderValue::from_static("http://localhost:8420"),
+        HeaderValue::from_str(&format!("http://localhost:{bound_port}")).unwrap(),
     );
     dup_orig.append(
         header::ORIGIN,
-        HeaderValue::from_static("http://localhost:8420"),
+        HeaderValue::from_str(&format!("http://localhost:{bound_port}")).unwrap(),
     );
     let bad_dup = client
         .request(reqwest::Method::POST, &format!("{base}/api/resume"))

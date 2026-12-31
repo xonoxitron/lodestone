@@ -73,13 +73,13 @@ Zero `unsafe`, zero C BLAS, yet benchmarked at **`51.48 us` forward pass** and *
 
 ## 3. Counterfactual Latent Planning: `JepaMpcPlanner` (`crates/lodestone-ai/src/mpc.rs`)
 
-Adapted from V-JEPA 2-AC (`arXiv:2506.09985`), `JepaMpcPlanner` evaluates all **`12` closed defensive `ProbeAction`s** in latent space *before sending a single network packet*:
+Adapted from V-JEPA 2-AC (`arXiv:2506.09985`), `JepaMpcPlanner` evaluates all **`12` closed authorized `ProbeAction`s** in latent space *before sending a single network packet*:
 
 - Maintains a **3-head bootstrapped predictor ensemble** (`~62.8K` params, `~251 KiB` FP32) trained with bootstrapped masks.
 - Evaluates all 12 actions in a single batched pass (`batched-12 MPC`), measuring:
   - **Pragmatic value** $V_{\text{prag}}(z_t, a_k)$ from predicted latent anomaly/severity heads,
   - **Epistemic information gain** $\text{IG}_{\text{epist}}(z_t, a_k)$ from ensemble prediction variance across the 3 predictor heads.
-- Selects the cost-normalized optimal next defensive probe:
+- Selects the cost-normalized optimal next authorized probe:
   $$Q_{\text{mpc}}(z_t, a_k) = \frac{V_{\text{prag}}(z_t, a_k) + \beta_{\text{epist}} \sqrt{\text{IG}_{\text{epist}}(z_t, a_k)}}{\text{cost}(a_k)}$$
 
 ---

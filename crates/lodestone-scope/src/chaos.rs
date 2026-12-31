@@ -70,6 +70,10 @@ pub const MAX_COMPRESSION_RATIO: u64 = 100;
 /// (`64 MiB` = 8M hashes, unified across `lodestone-scope`, `lodestone-store`, and `lodestone-bridges`).
 pub const MAX_SEEN_HASHES_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Maximum per-program `SubdomainNewlyResolved` [`DeltaEvent`]s emitted during a single Chaos
+/// sync cycle before emitting a single overflow summary event (prevents ~1 GiB OOM on large zips).
+pub const MAX_CHAOS_SUBDOMAIN_EVENTS_PER_PROGRAM: usize = 10_000;
+
 /// Maximum single line length read from a Chaos `.txt` member before dropping as dirty (`4 KiB`).
 const MAX_CHAOS_LINE_BYTES: usize = 4096;
 
@@ -456,6 +460,21 @@ pub fn extract_and_diff_chaos_zip(
     prev_hashes_sorted: &[u64],
     limits: &ChaosZipLimits,
 ) -> Result<ChaosZipDiffOutput, ChaosError> {
+    let (diff, _) =
+        extract_and_diff_chaos_zip_with_cap(zip_bytes, scope, prev_hashes_sorted, limits, None)?;
+    Ok(diff)
+}
+
+/// Memory-bounded streaming diff helper returning `(diff, overflow_subdomains_omitted)` when
+/// `max_new_subdomains` caps the retained `new_subdomains` string list (while STILL updating
+/// 100% of `updated_hashes` and dropping intermediate hash sets early to prevent small-pod OOM).
+fn extract_and_diff_chaos_zip_with_cap(
+    zip_bytes: &[u8],
+    scope: &dyn ScopeEvaluator,
+    prev_hashes_sorted: &[u64],
+    limits: &ChaosZipLimits,
+    max_new_subdomains: Option<usize>,
+) -> Result<(ChaosZipDiffOutput, u64), ChaosError> {
     let compressed_len = zip_bytes.len() as u64;
     if compressed_len > limits.max_compressed_bytes {
         return Err(ChaosError::ArchiveTooLarge {
@@ -570,20 +589,20 @@ pub fn extract_and_diff_chaos_zip(
                 dirty_lines_dropped += 1;
                 continue;
             };
-            if !scope
-                .evaluate(
-                    &ScopeCandidate::Host { host: fqdn.clone() },
-                    ScopeAction::Passive,
-                )
-                .is_allowed()
-            {
+            let candidate = ScopeCandidate::Host { host: fqdn };
+            if !scope.evaluate(&candidate, ScopeAction::Passive).is_allowed() {
                 out_of_scope_dropped += 1;
                 continue;
             }
+            let ScopeCandidate::Host { host: fqdn } = candidate else {
+                continue;
+            };
             total_valid_in_scope += 1;
             let h = hash_fqdn_u64(&fqdn);
             seen_this_zip.push(h);
-            if prev_hashes_sorted.binary_search(&h).is_err() && seen_new_hashes.insert(h) {
+            let under_cap = max_new_subdomains.is_none_or(|cap| new_subdomains.len() < cap);
+            if under_cap && prev_hashes_sorted.binary_search(&h).is_err() && seen_new_hashes.insert(h)
+            {
                 new_subdomains.push(fqdn);
             }
         }
@@ -599,17 +618,31 @@ pub fn extract_and_diff_chaos_zip(
         }
     }
 
+    // Drop dedup hash set and archive handle BEFORE sorting/merging to minimize peak pod RAM.
+    drop(seen_new_hashes);
+    drop(line_buf);
+    drop(archive);
+
     seen_this_zip.sort_unstable();
     seen_this_zip.dedup();
     let updated_hashes = merge_sorted_unique_u64(prev_hashes_sorted, &seen_this_zip);
+    drop(seen_this_zip);
 
-    Ok(ChaosZipDiffOutput {
-        new_subdomains,
-        updated_hashes,
-        dirty_lines_dropped,
-        out_of_scope_dropped,
-        total_valid_in_scope,
-    })
+    let total_new_unique = updated_hashes
+        .len()
+        .saturating_sub(prev_hashes_sorted.len()) as u64;
+    let overflow_count = total_new_unique.saturating_sub(new_subdomains.len() as u64);
+
+    Ok((
+        ChaosZipDiffOutput {
+            new_subdomains,
+            updated_hashes,
+            dirty_lines_dropped,
+            out_of_scope_dropped,
+            total_valid_in_scope,
+        },
+        overflow_count,
+    ))
 }
 
 /// Derives canonical LODESTONE `program_id` (`"{platform}:{slug}"`) from a [`ChaosIndexEntry`].
@@ -970,11 +1003,12 @@ impl ChaosPublicDatasetConnector {
                 None => Vec::new(),
             };
 
-            let diff = match extract_and_diff_chaos_zip(
+            let (diff, overflow_count) = match extract_and_diff_chaos_zip_with_cap(
                 &zip_bytes,
                 *scope_ast,
                 &prev_hashes,
                 &limits,
+                Some(MAX_CHAOS_SUBDOMAIN_EVENTS_PER_PROGRAM),
             ) {
                 Ok(d) => d,
                 Err(err) => {
@@ -983,13 +1017,27 @@ impl ChaosPublicDatasetConnector {
                     continue;
                 }
             };
-            // Explicitly drop compressed archive buffer immediately (zero disk retention).
+            // Explicitly drop compressed archive & prior hash buffers immediately (zero disk retention).
             drop(zip_bytes);
+            drop(prev_hashes);
 
+            // Compress and drop `updated_hashes` BEFORE building DeltaEvents so hash arrays and
+            // event payloads never overlap at peak pod RAM.
+            let new_zblob = encode_seen_hashes_zblob(&diff.updated_hashes)?;
+            let ChaosZipDiffOutput {
+                new_subdomains,
+                updated_hashes,
+                dirty_lines_dropped,
+                out_of_scope_dropped,
+                total_valid_in_scope: _,
+            } = diff;
+            drop(updated_hashes);
+
+            let emitted_count = new_subdomains.len();
             stats.archives_streamed += 1;
-            stats.dirty_lines_dropped += diff.dirty_lines_dropped;
-            stats.out_of_scope_dropped += diff.out_of_scope_dropped;
-            stats.new_subdomains_emitted += diff.new_subdomains.len() as u64;
+            stats.dirty_lines_dropped += dirty_lines_dropped;
+            stats.out_of_scope_dropped += out_of_scope_dropped;
+            stats.new_subdomains_emitted += emitted_count as u64;
 
             if entry.change > 0 {
                 events.push(DeltaEvent {
@@ -1012,27 +1060,53 @@ impl ChaosPublicDatasetConnector {
                 });
             }
 
-            for fqdn in &diff.new_subdomains {
+            let subdomain_detail = serde_json::json!({
+                "source": "chaos_public_dataset",
+                "chaos_name": entry.name,
+            })
+            .to_string();
+            for fqdn in new_subdomains {
                 events.push(DeltaEvent {
                     event_id: deterministic_event_id(
                         &program_id,
                         DeltaEventKind::SubdomainNewlyResolved,
-                        fqdn,
+                        &fqdn,
                         &snap_tag,
                     ),
                     program_id: program_id.clone(),
                     kind: DeltaEventKind::SubdomainNewlyResolved,
-                    canonical_key: fqdn.clone(),
+                    canonical_key: fqdn,
+                    detail_json: subdomain_detail.clone(),
+                    detected_at_unix: now_unix,
+                });
+            }
+
+            if overflow_count > 0 {
+                let overflow_key = format!("{program_id}:overflow");
+                events.push(DeltaEvent {
+                    event_id: deterministic_event_id(
+                        &program_id,
+                        DeltaEventKind::ChaosSubdomainsChanged,
+                        &overflow_key,
+                        &snap_tag,
+                    ),
+                    program_id: program_id.clone(),
+                    kind: DeltaEventKind::ChaosSubdomainsChanged,
+                    canonical_key: overflow_key,
                     detail_json: serde_json::json!({
                         "source": "chaos_public_dataset",
                         "chaos_name": entry.name,
+                        "overflow": true,
+                        "emitted_subdomains": emitted_count,
+                        "omitted_subdomains": overflow_count,
+                        "total_new_subdomains": (emitted_count as u64).saturating_add(overflow_count),
+                        "cap": MAX_CHAOS_SUBDOMAIN_EVENTS_PER_PROGRAM,
                     })
                     .to_string(),
                     detected_at_unix: now_unix,
                 });
             }
 
-            let new_zblob = encode_seen_hashes_zblob(&diff.updated_hashes)?;
             watermarks.insert(
                 program_id.clone(),
                 ChaosProgramWatermark {
@@ -1061,5 +1135,141 @@ fn map_size_err_to_chaos(err: ScopeGovError) -> ChaosError {
         ScopeGovError::Core(c) => ChaosError::Core(c),
         ScopeGovError::Io(io) => ChaosError::Io(io),
         other => ChaosError::Http(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use lodestone_core::{CoreError, ScopeDenyReason};
+
+    #[test]
+    fn canonical_chaos_program_id_covers_all_platforms_and_url_less_slug_fallback() {
+        let cases = [
+            ("hackerone", "https://hackerone.com/acme", "hackerone:acme"),
+            ("bugcrowd", "https://bugcrowd.com/engagements/bc-prog", "bugcrowd:bc-prog"),
+            ("intigriti", "https://app.intigriti.com/programs/inti-one/detail", "intigriti:inti-one"),
+            ("yeswehack", "https://yeswehack.com/programs/ywh-two", "yeswehack:ywh-two"),
+            ("federacy", "https://www.federacy.com/fed-three", "federacy:fed-three"),
+            ("immunefi", "https://immunefi.com/bug-bounty/imm-four/", "immunefi:imm-four"),
+            ("hackenproof", "https://hackenproof.com/org/hp-five", "hackenproof:hp-five"),
+            ("bugbountych", "https://bugbounty.ch/programs/ch-six", "bugbountych:ch-six"),
+            ("other_platform", "", "custom:my-cool-program_1"),
+        ];
+        for (plat, url, expected) in cases {
+            let entry = ChaosIndexEntry {
+                name: "  My Cool!! Program_1-- ".into(),
+                program_url: url.into(),
+                url: "https://chaos-data.projectdiscovery.io/test.zip".into(),
+                count: 10,
+                change: 0,
+                is_new: false,
+                platform: plat.into(),
+                bounty: true,
+                swag: false,
+                last_updated: "2026-01-01T00:00:00Z".into(),
+            };
+            assert_eq!(canonical_chaos_program_id(&entry), expected);
+        }
+
+        // Empty path URL falls back to slugified name.
+        let root_url_entry = ChaosIndexEntry {
+            name: "Fallback Slug".into(),
+            program_url: "https://example.com/".into(),
+            url: "https://chaos-data.projectdiscovery.io/test.zip".into(),
+            count: 1,
+            change: 0,
+            is_new: false,
+            platform: "hackerone".into(),
+            bounty: false,
+            swag: false,
+            last_updated: String::new(),
+        };
+        assert_eq!(
+            canonical_chaos_program_id(&root_url_entry),
+            "hackerone:fallback-slug"
+        );
+    }
+
+    #[test]
+    fn map_size_err_and_connector_new_and_limits_default_and_errors() {
+        assert!(matches!(
+            map_size_err_to_chaos(ScopeGovError::ResponseTooLarge {
+                actual: 10,
+                limit: 5
+            }),
+            ChaosError::ArchiveTooLarge {
+                actual: 10,
+                limit: 5
+            }
+        ));
+        assert!(matches!(
+            map_size_err_to_chaos(ScopeGovError::Http("err".into())),
+            ChaosError::Http(_)
+        ));
+        assert!(matches!(
+            map_size_err_to_chaos(ScopeGovError::Core(CoreError::ScopeDenied(
+                ScopeDenyReason::NotInScope
+            ))),
+            ChaosError::Core(_)
+        ));
+        assert!(matches!(
+            map_size_err_to_chaos(ScopeGovError::Io(std::io::Error::other("io"))),
+            ChaosError::Io(_)
+        ));
+        assert!(matches!(
+            map_size_err_to_chaos(ScopeGovError::Parse("parse".into())),
+            ChaosError::Http(_)
+        ));
+
+        let prod = ChaosPublicDatasetConnector::new(Duration::from_secs(5)).expect("new");
+        assert!(prod
+            .validate_archive_url("https://chaos-data.projectdiscovery.io/acme.zip")
+            .is_ok());
+        assert!(prod
+            .validate_archive_url("https://evil.example/acme.zip")
+            .is_err());
+
+        let def_limits = ChaosZipLimits::default();
+        assert_eq!(def_limits.max_compressed_bytes, MAX_ZIP_COMPRESSED_BYTES_4GB);
+        assert!(is_chaos_timestamp_newer("2026-01-02", ""));
+        assert!(!is_chaos_timestamp_newer("", "2026-01-02"));
+        assert!(is_chaos_timestamp_newer("non-rfc-b", "non-rfc-a"));
+
+        // Error Display coverage for Core and Io variants.
+        let c_err = ChaosError::Core(CoreError::Http("x".into()));
+        assert!(c_err.to_string().contains("Chaos core error"));
+        let io_err = ChaosError::Io(std::io::Error::other("disk"));
+        assert!(io_err.to_string().contains("Chaos I/O error"));
+    }
+
+    #[test]
+    fn decode_seen_hashes_zblob_rejects_64mib_bomb_and_handles_empty_and_unsorted() {
+        assert!(encode_seen_hashes_zblob(&[]).expect("empty").is_empty());
+        assert!(decode_seen_hashes_zblob(&[]).expect("empty").is_empty());
+
+        // Unsorted + duplicate input sorted and deduplicated on encode.
+        let enc = encode_seen_hashes_zblob(&[30, 10, 20, 10]).expect("enc");
+        assert_eq!(decode_seen_hashes_zblob(&enc).expect("dec"), vec![10, 20, 30]);
+
+        // Unsorted raw little-endian payload decoded and sorted.
+        let mut raw_unsorted = GzEncoder::new(Vec::new(), Compression::fast());
+        raw_unsorted.write_all(&50_u64.to_le_bytes()).expect("w");
+        raw_unsorted.write_all(&10_u64.to_le_bytes()).expect("w");
+        raw_unsorted.write_all(&10_u64.to_le_bytes()).expect("w");
+        let z_unsorted = raw_unsorted.finish().expect("fin");
+        assert_eq!(decode_seen_hashes_zblob(&z_unsorted).expect("dec"), vec![10, 50]);
+
+        // >64 MiB gzip bomb (all zeros compresses to ~65 KiB, streams fast).
+        let mut bomb_enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let chunk = vec![0_u8; 1024 * 1024];
+        for _ in 0..65 {
+            bomb_enc.write_all(&chunk).expect("write bomb");
+        }
+        let bomb = bomb_enc.finish().expect("finish bomb");
+        assert!(matches!(
+            decode_seen_hashes_zblob(&bomb),
+            Err(ChaosError::ZipBombRejected { .. })
+        ));
     }
 }

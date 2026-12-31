@@ -5,13 +5,33 @@
 //! - Double-hashed FNV-1a signed feature hashing (Weinberger trick, zero vocabulary table).
 //! - Guaranteed finite outputs (all NaN/Inf inputs sanitized to `0.0`).
 
+use std::sync::OnceLock;
+
 use lodestone_core::{
     ActionVector32, AssetObservables, FeatureVector160, ProbeAction, ProgramMetrics,
 };
 use serde::{Deserialize, Serialize};
 
+/// Maximum permitted dimension for [`WelfordNormalizer`] (prevents OOB & OOM on deserialization).
+pub const MAX_WELFORD_DIM: usize = 4_096;
+/// Maximum finite magnitude permitted for running `mean` so `delta * delta2` never overflows `f64::MAX`.
+const MAX_WELFORD_MEAN_ABS: f64 = 1e100;
+/// Maximum finite `m2` sum of squared deviations permitted on deserialization and updates.
+const MAX_WELFORD_M2: f64 = 1e200;
+
+#[derive(Deserialize)]
+struct WelfordNormalizerRaw {
+    dim: usize,
+    count: u64,
+    #[serde(default)]
+    dim_counts: Vec<u64>,
+    mean: Vec<f64>,
+    m2: Vec<f64>,
+}
+
 /// Online Welford running mean/variance normalizer over `N` scalar channels.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "WelfordNormalizerRaw")]
 pub struct WelfordNormalizer {
     dim: usize,
     count: u64,
@@ -21,10 +41,64 @@ pub struct WelfordNormalizer {
     m2: Vec<f64>,
 }
 
+impl TryFrom<WelfordNormalizerRaw> for WelfordNormalizer {
+    type Error = String;
+
+    fn try_from(raw: WelfordNormalizerRaw) -> Result<Self, Self::Error> {
+        if raw.dim > MAX_WELFORD_DIM {
+            return Err(format!(
+                "WelfordNormalizer dim {} exceeds max {}",
+                raw.dim, MAX_WELFORD_DIM
+            ));
+        }
+        if raw.mean.len() != raw.dim || raw.m2.len() != raw.dim {
+            return Err(format!(
+                "WelfordNormalizer vector length mismatch: dim={}, mean.len()={}, m2.len()={}",
+                raw.dim,
+                raw.mean.len(),
+                raw.m2.len()
+            ));
+        }
+        if !raw
+            .mean
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= MAX_WELFORD_MEAN_ABS)
+            || !raw
+                .m2
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_WELFORD_M2)
+        {
+            return Err(
+                "WelfordNormalizer contains non-finite/out-of-range mean or negative/non-finite m2"
+                    .into(),
+            );
+        }
+        let dim_counts = if raw.dim_counts.is_empty() {
+            vec![raw.count; raw.dim]
+        } else if raw.dim_counts.len() == raw.dim {
+            raw.dim_counts
+        } else {
+            return Err(format!(
+                "WelfordNormalizer dim_counts length {} != dim {}",
+                raw.dim_counts.len(),
+                raw.dim
+            ));
+        };
+        Ok(Self {
+            dim: raw.dim,
+            count: raw.count,
+            dim_counts,
+            mean: raw.mean,
+            m2: raw.m2,
+        })
+    }
+}
+
 impl WelfordNormalizer {
-    /// Creates a new normalizer for `dim` continuous features.
+    /// Creates a new normalizer for `dim` continuous features (capped at [`MAX_WELFORD_DIM`]).
     #[must_use]
     pub fn new(dim: usize) -> Self {
+        let dim = dim.min(MAX_WELFORD_DIM);
         Self {
             dim,
             count: 0,
@@ -40,9 +114,9 @@ impl WelfordNormalizer {
         self.count
     }
 
-    /// Updates running statistics with `raw` and returns clipped z-scores in `[-5.0, +5.0]`.
-    pub fn update_and_normalize(&mut self, raw: &[f32]) -> Vec<f32> {
-        let len = self.dim.min(raw.len());
+    /// Updates running statistics with `raw` and writes clipped z-scores into `out`.
+    pub(crate) fn update_and_normalize_into(&mut self, raw: &[f32], out: &mut [f32]) {
+        let len = self.dim.min(raw.len()).min(self.mean.len()).min(self.m2.len());
         if self.dim_counts.len() != self.dim {
             self.dim_counts = vec![self.count; self.dim];
         }
@@ -52,18 +126,34 @@ impl WelfordNormalizer {
             let n = self.dim_counts[i] as f64;
             let x = sanitize_f32(r) as f64;
             let delta = x - self.mean[i];
-            self.mean[i] += delta / n;
+            let next_mean = self.mean[i] + delta / n;
+            if next_mean.is_finite() {
+                self.mean[i] = next_mean.clamp(-MAX_WELFORD_MEAN_ABS, MAX_WELFORD_MEAN_ABS);
+            }
             let delta2 = x - self.mean[i];
-            self.m2[i] += delta * delta2;
+            let next_m2 = self.m2[i] + delta * delta2;
+            if next_m2.is_finite() && next_m2 >= 0.0 {
+                self.m2[i] = next_m2.min(MAX_WELFORD_M2);
+            }
         }
-        self.normalize(raw)
+        self.normalize_into(raw, out);
     }
 
-    /// Normalizes `raw` without mutating running statistics, clipped to `[-5.0, +5.0]`.
-    #[must_use]
-    pub fn normalize(&self, raw: &[f32]) -> Vec<f32> {
-        let len = self.dim.min(raw.len());
+    /// Updates running statistics with `raw` and returns clipped z-scores in `[-5.0, +5.0]`.
+    pub fn update_and_normalize(&mut self, raw: &[f32]) -> Vec<f32> {
         let mut out = vec![0.0_f32; self.dim];
+        self.update_and_normalize_into(raw, &mut out);
+        out
+    }
+
+    /// Normalizes `raw` without mutating running statistics, writing clipped z-scores into `out`.
+    pub(crate) fn normalize_into(&self, raw: &[f32], out: &mut [f32]) {
+        let len = self
+            .dim
+            .min(raw.len())
+            .min(out.len())
+            .min(self.mean.len())
+            .min(self.m2.len());
         for (i, &r) in raw.iter().enumerate().take(len) {
             let x = sanitize_f32(r) as f64;
             let c = self.dim_counts.get(i).copied().unwrap_or(self.count);
@@ -76,6 +166,13 @@ impl WelfordNormalizer {
             };
             out[i] = sanitize_f32(val as f32).clamp(-5.0, 5.0);
         }
+    }
+
+    /// Normalizes `raw` without mutating running statistics, clipped to `[-5.0, +5.0]`.
+    #[must_use]
+    pub fn normalize(&self, raw: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0_f32; self.dim];
+        self.normalize_into(raw, &mut out);
         out
     }
 }
@@ -92,24 +189,34 @@ pub fn fnv1a_64_seeded(bytes: &[u8], seed: u64) -> u64 {
     hash
 }
 
-/// Double-hashed FNV-1a signed feature hashing (Weinberger trick) with L2 normalization.
-#[must_use]
-pub fn signed_feature_hash(tokens: &[String], dim: usize) -> Vec<f32> {
+#[inline]
+fn fnv1a_64_ascii_lower_seeded(bytes: &[u8], seed: u64) -> u64 {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = seed;
+    for &b in bytes {
+        hash ^= u64::from(b.to_ascii_lowercase());
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Zero-allocation signed feature hashing into an existing output slice `out`.
+pub(crate) fn signed_feature_hash_into(tokens: &[String], out: &mut [f32]) {
     const SEED_BUCKET: u64 = 0xcbf2_9ce4_8422_2325;
     const SEED_SIGN: u64 = 0x9e37_79b9_7f4a_7c15;
-    let mut out = vec![0.0_f32; dim];
+    let dim = out.len();
+    out.fill(0.0);
     if dim == 0 {
-        return out;
+        return;
     }
     for tok in tokens {
         let cleaned = tok.trim();
         if cleaned.is_empty() {
             continue;
         }
-        let lower = cleaned.to_ascii_lowercase();
-        let bytes = lower.as_bytes();
-        let bucket = (fnv1a_64_seeded(bytes, SEED_BUCKET) as usize) % dim;
-        let sign_hash = fnv1a_64_seeded(bytes, SEED_SIGN);
+        let bytes = cleaned.as_bytes();
+        let bucket = (fnv1a_64_ascii_lower_seeded(bytes, SEED_BUCKET) as usize) % dim;
+        let sign_hash = fnv1a_64_ascii_lower_seeded(bytes, SEED_SIGN);
         let sign = if (sign_hash & 1) == 0 {
             1.0_f32
         } else {
@@ -120,10 +227,17 @@ pub fn signed_feature_hash(tokens: &[String], dim: usize) -> Vec<f32> {
     let norm_sq: f32 = out.iter().map(|v| v * v).sum();
     if norm_sq > 1e-12 {
         let inv_norm = norm_sq.sqrt().recip();
-        for v in &mut out {
+        for v in out.iter_mut() {
             *v = sanitize_f32(*v * inv_norm).clamp(-5.0, 5.0);
         }
     }
+}
+
+/// Double-hashed FNV-1a signed feature hashing (Weinberger trick) with L2 normalization.
+#[must_use]
+pub fn signed_feature_hash(tokens: &[String], dim: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; dim];
+    signed_feature_hash_into(tokens, &mut out);
     out
 }
 
@@ -402,9 +516,14 @@ impl FeatureEncoder {
     /// Encodes `obs` into [`FeatureVector160`], updating online Welford normalization stats.
     pub fn encode_state_mut(&mut self, obs: &StateObservation) -> FeatureVector160 {
         let mut raw = build_raw_state_vector(obs);
-        let cont: Vec<f32> = CONTINUOUS_INDICES.iter().map(|&idx| raw[idx]).collect();
-        let normed = self.normalizer.update_and_normalize(&cont);
-        for (&idx, val) in CONTINUOUS_INDICES.iter().zip(normed) {
+        let mut cont = [0.0_f32; 16];
+        let mut normed = [0.0_f32; 16];
+        for (slot, &idx) in cont.iter_mut().zip(CONTINUOUS_INDICES.iter()) {
+            *slot = raw[idx];
+        }
+        self.normalizer
+            .update_and_normalize_into(&cont, &mut normed);
+        for (&idx, &val) in CONTINUOUS_INDICES.iter().zip(normed.iter()) {
             raw[idx] = val;
         }
         finalize_160(raw)
@@ -414,9 +533,13 @@ impl FeatureEncoder {
     #[must_use]
     pub fn encode_state(&self, obs: &StateObservation) -> FeatureVector160 {
         let mut raw = build_raw_state_vector(obs);
-        let cont: Vec<f32> = CONTINUOUS_INDICES.iter().map(|&idx| raw[idx]).collect();
-        let normed = self.normalizer.normalize(&cont);
-        for (&idx, val) in CONTINUOUS_INDICES.iter().zip(normed) {
+        let mut cont = [0.0_f32; 16];
+        let mut normed = [0.0_f32; 16];
+        for (slot, &idx) in cont.iter_mut().zip(CONTINUOUS_INDICES.iter()) {
+            *slot = raw[idx];
+        }
+        self.normalizer.normalize_into(&cont, &mut normed);
+        for (&idx, &val) in CONTINUOUS_INDICES.iter().zip(normed.iter()) {
             raw[idx] = val;
         }
         finalize_160(raw)
@@ -431,15 +554,20 @@ impl FeatureEncoder {
         out[13] = sanitize_f32(desc.depth_norm).clamp(0.0, 1.0);
         out[14] = sanitize_f32(desc.method_code).clamp(0.0, 1.0);
         out[15] = if desc.is_active { 1.0 } else { 0.0 };
-        let hashed = signed_feature_hash(&desc.tags, 16);
-        out[16..32].copy_from_slice(&hashed);
+        signed_feature_hash_into(&desc.tags, &mut out[16..32]);
         ActionVector32(out)
     }
 
-    /// Convenience encoder for a closed [`ProbeAction`] with canonical parameters.
+    /// Zero-allocation cached encoder for a closed [`ProbeAction`] with canonical parameters.
     #[must_use]
     pub fn encode_probe_action(action: ProbeAction) -> ActionVector32 {
-        Self::encode_action(&ActionDescriptor::from_probe_action(action))
+        static PROBE_ACTION_LUT: OnceLock<[ActionVector32; 12]> = OnceLock::new();
+        let lut = PROBE_ACTION_LUT.get_or_init(|| {
+            std::array::from_fn(|idx| {
+                Self::encode_action(&ActionDescriptor::from_probe_action(ALL_PROBE_ACTIONS[idx]))
+            })
+        });
+        lut[probe_action_index(action)].clone()
     }
 }
 
@@ -506,16 +634,12 @@ fn build_raw_state_vector(obs: &StateObservation) -> [f32; 160] {
     v[72] = sanitize_f32(obs.body_simhash_dist).clamp(0.0, 1.0);
     v[73] = sanitize_f32(obs.stack_jaccard_dist).clamp(0.0, 1.0);
     v[74] = (obs.dt_hours.max(0.0)).ln_1p();
-    let diff_hashed = signed_feature_hash(&obs.diff_event_tags, 21);
-    v[75..96].copy_from_slice(&diff_hashed);
+    signed_feature_hash_into(&obs.diff_event_tags, &mut v[75..96]);
 
     // --- Block D (96..160) ---
-    let url_hashed = signed_feature_hash(&obs.url_tokens, 24);
-    let hdr_hashed = signed_feature_hash(&obs.header_tokens, 16);
-    let content_hashed = signed_feature_hash(&obs.content_tokens, 24);
-    v[96..120].copy_from_slice(&url_hashed);
-    v[120..136].copy_from_slice(&hdr_hashed);
-    v[136..160].copy_from_slice(&content_hashed);
+    signed_feature_hash_into(&obs.url_tokens, &mut v[96..120]);
+    signed_feature_hash_into(&obs.header_tokens, &mut v[120..136]);
+    signed_feature_hash_into(&obs.content_tokens, &mut v[136..160]);
 
     v
 }
@@ -702,5 +826,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn welford_deserialization_rejects_mismatched_dims_oversized_and_non_finite() {
+        // #273 #32: dim > mean.len() must be rejected on deserialize (never OOB panic).
+        let oob = r#"{"dim":8,"count":2,"mean":[0.0,0.0],"m2":[0.0,0.0]}"#;
+        assert!(serde_json::from_str::<WelfordNormalizer>(oob).is_err());
+
+        // dim > MAX_WELFORD_DIM rejected.
+        let huge = format!(
+            "{{\"dim\":{},\"count\":0,\"mean\":[],\"m2\":[]}}",
+            MAX_WELFORD_DIM + 1
+        );
+        assert!(serde_json::from_str::<WelfordNormalizer>(&huge).is_err());
+
+        // Negative m2 rejected.
+        let neg_m2 = r#"{"dim":2,"count":2,"mean":[0.0,0.0],"m2":[0.0,-1.0]}"#;
+        assert!(serde_json::from_str::<WelfordNormalizer>(neg_m2).is_err());
+
+        // Mismatched dim_counts rejected.
+        let bad_dc = r#"{"dim":2,"count":2,"dim_counts":[1],"mean":[0.0,0.0],"m2":[0.0,0.0]}"#;
+        assert!(serde_json::from_str::<WelfordNormalizer>(bad_dc).is_err());
+
+        // #320 #41: Extreme mean=1e308 must be rejected on deserialization so m2 can never overflow to +Inf!
+        let huge_mean = r#"{"dim":2,"count":2,"mean":[1e308,0.0],"m2":[0.0,0.0]}"#;
+        assert!(serde_json::from_str::<WelfordNormalizer>(huge_mean).is_err());
+        let huge_m2 = r#"{"dim":2,"count":2,"mean":[0.0,0.0],"m2":[1e308,0.0]}"#;
+        assert!(serde_json::from_str::<WelfordNormalizer>(huge_m2).is_err());
+
+        // Valid legacy snapshot without dim_counts deserializes cleanly and backfills dim_counts.
+        let ok_legacy = r#"{"dim":2,"count":3,"mean":[1.0,2.0],"m2":[0.5,0.5]}"#;
+        let norm: WelfordNormalizer = serde_json::from_str(ok_legacy).expect("valid legacy");
+        assert_eq!(norm.count(), 3);
+        let z = norm.normalize(&[1.0, 2.0]);
+        assert_eq!(z, vec![0.0, 0.0]);
     }
 }

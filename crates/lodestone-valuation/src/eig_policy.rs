@@ -1,8 +1,8 @@
 //! Information-Theoretic Multi-Hypothesis EIG Planner & Passive Role-Policy Matrix Invariant
 //! Solver (`eig_policy`).
 //!
-//! Strictly defensive, passive/offline, and analytical decision theory for authorized security
-//! assessment — zero offensive payloads, zero credential storage, zero external dependencies:
+//! Authorized, scope-governed analytical decision theory for autonomous pentest and bug bounty
+//! assessment — zero custom exploit payloads, zero credential storage, zero external dependencies:
 //! - [`ExpectedInformationGainPlanner`] (Lindley 1956; Bayesian Optimal Experimental Design):
 //!   maintains a normalized joint belief simplex `b in Delta^{H-1}` across competing hypotheses
 //!   on an asset together with Dirichlet-updated observation likelihoods `P(O | H_i, a)` over
@@ -18,6 +18,7 @@
 //!   *Verb/Method Symmetry Gap*), and computes marginal test-account provisioning ROI
 //!   ([`TestAccountRoiPlan`]) for `1` vs `2` peer vs privileged roles.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use lodestone_core::{AuthDiffVerdict, ProbeAction, SecretRedactor};
@@ -141,20 +142,134 @@ pub fn normalize_simplex(weights: &[f64]) -> Vec<f64> {
     cleaned
 }
 
+/// Bitmask position for each closed allowlisted [`ProbeAction`] variant (`0..12`).
+#[inline]
+const fn probe_action_bit(action: ProbeAction) -> u16 {
+    match action {
+        ProbeAction::PassiveInspect => 1 << 0,
+        ProbeAction::HttpFingerprint => 1 << 1,
+        ProbeAction::ArtifactDiff => 1 << 2,
+        ProbeAction::SafeParamProbe => 1 << 3,
+        ProbeAction::CorsOriginCheck => 1 << 4,
+        ProbeAction::RedirectCanaryCheck => 1 << 5,
+        ProbeAction::AuthzDiffCheck => 1 << 6,
+        ProbeAction::JwtOauthCheck => 1 << 7,
+        ProbeAction::TakeoverAudit => 1 << 8,
+        ProbeAction::GraphqlBoundaryCheck => 1 << 9,
+        ProbeAction::TargetedNuclei => 1 << 10,
+        ProbeAction::WhiteboxStaticBridge => 1 << 11,
+    }
+}
+
+/// Normalizes up to `MAX_JOINT_HYPOTHESES` weights into a stack-allocated simplex slice,
+/// returning the written length `h <= MAX_JOINT_HYPOTHESES` with zero heap allocation.
+#[inline]
+fn normalize_simplex_into(weights: &[f64], out: &mut [f64; MAX_JOINT_HYPOTHESES]) -> usize {
+    let n = weights.len().min(MAX_JOINT_HYPOTHESES);
+    if n == 0 {
+        return 0;
+    }
+    let mut sum = 0.0_f64;
+    for i in 0..n {
+        let v = sanitize_nonneg(weights[i], 0.0).min(1e150);
+        out[i] = v;
+        sum += v;
+    }
+    if !sum.is_finite() || sum <= 1e-300 {
+        let u = 1.0 / (n as f64);
+        for slot in out.iter_mut().take(n) {
+            *slot = u;
+        }
+        return n;
+    }
+    let mut s2 = 0.0_f64;
+    for slot in out.iter_mut().take(n) {
+        let p = (*slot / sum).clamp(0.0, 1.0);
+        *slot = p;
+        s2 += p;
+    }
+    if s2.is_finite() && s2 > 0.0 {
+        for slot in out.iter_mut().take(n) {
+            *slot /= s2;
+        }
+    }
+    n
+}
+
+/// Computes Shannon entropy in bits directly on an already-normalized simplex (zero heap alloc).
+#[inline]
+fn shannon_entropy_bits_normalized(probs: &[f64]) -> f64 {
+    if probs.len() <= 1 {
+        return 0.0;
+    }
+    let mut h = 0.0_f64;
+    for &pi in probs {
+        if pi > 1e-300 {
+            h -= pi * pi.log2();
+        }
+    }
+    sanitize_nonneg(h, 0.0)
+}
+
 /// Computes Shannon entropy in **bits** (`log2`): `H_2(p) = -sum_i p_i log2(p_i) >= 0.0`.
 #[must_use]
 pub fn shannon_entropy_bits(probs: &[f64]) -> f64 {
     if probs.len() <= 1 {
         return 0.0;
     }
+    if probs.len() <= MAX_JOINT_HYPOTHESES {
+        let mut buf = [0.0_f64; MAX_JOINT_HYPOTHESES];
+        let n = normalize_simplex_into(probs, &mut buf);
+        return shannon_entropy_bits_normalized(&buf[..n]);
+    }
     let p = normalize_simplex(probs);
-    let mut h = 0.0_f64;
-    for &pi in &p {
-        if pi > 1e-300 {
-            h -= pi * pi.log2();
+    shannon_entropy_bits_normalized(&p)
+}
+
+/// Zero-allocation EIG calculation when `b` is already normalized and each row of `likelihoods`
+/// is already normalized (stack fast path for `h <= MAX_JOINT_HYPOTHESES`).
+#[inline]
+fn compute_eig_bits_from_normalized(
+    b: &[f64],
+    rows: &[[f64; NUM_OUTCOME_BUCKETS]],
+) -> f64 {
+    let h = b.len().min(rows.len());
+    if h <= 1 {
+        return 0.0;
+    }
+    let mut marginal = [0.0_f64; NUM_OUTCOME_BUCKETS];
+    for i in 0..h {
+        let bi = b[i];
+        let row = rows[i];
+        for o in 0..NUM_OUTCOME_BUCKETS {
+            marginal[o] += bi * row[o];
         }
     }
-    sanitize_nonneg(h, 0.0)
+
+    let mut mi = 0.0_f64;
+    for o in 0..NUM_OUTCOME_BUCKETS {
+        let po = marginal[o];
+        if po <= 1e-300 {
+            continue;
+        }
+        let inv_po = 1.0 / po;
+        for i in 0..h {
+            let r_io = rows[i][o];
+            let joint = b[i] * r_io;
+            if joint > 1e-300 {
+                let ratio = r_io * inv_po;
+                if ratio > 0.0 && ratio.is_finite() {
+                    mi += joint * ratio.log2();
+                }
+            }
+        }
+    }
+
+    if !mi.is_finite() || mi <= 1e-15 {
+        0.0
+    } else {
+        mi.min((h as f64).log2())
+    }
 }
 
 /// Computes exact Expected Information Gain (mutual information `I(H; O | a)`) in **Shannon bits**
@@ -171,43 +286,22 @@ pub fn compute_eig_bits(belief: &[f64], likelihoods: &[[f64; NUM_OUTCOME_BUCKETS
     if h <= 1 {
         return 0.0;
     }
-    let b = normalize_simplex(&belief[..h]);
-
-    // Sanitize each row into a valid probability distribution over NUM_OUTCOME_BUCKETS.
-    let mut rows: Vec<[f64; NUM_OUTCOME_BUCKETS]> = Vec::with_capacity(h);
-    let mut marginal = [0.0_f64; NUM_OUTCOME_BUCKETS];
-    for i in 0..h {
-        let norm_row = normalize_outcome_row(likelihoods[i]);
-        for o in 0..NUM_OUTCOME_BUCKETS {
-            marginal[o] += b[i] * norm_row[o];
-        }
-        rows.push(norm_row);
-    }
-
-    // Exact mutual information in bits via non-negative KL sum.
-    let mut mi = 0.0_f64;
-    for o in 0..NUM_OUTCOME_BUCKETS {
-        let po = marginal[o];
-        if po <= 1e-300 {
-            continue;
-        }
+    if h <= MAX_JOINT_HYPOTHESES {
+        let mut b_buf = [0.0_f64; MAX_JOINT_HYPOTHESES];
+        let mut rows_buf = [[0.0_f64; NUM_OUTCOME_BUCKETS]; MAX_JOINT_HYPOTHESES];
+        normalize_simplex_into(&belief[..h], &mut b_buf);
         for i in 0..h {
-            let joint = b[i] * rows[i][o];
-            if joint > 1e-300 {
-                let ratio = rows[i][o] / po;
-                if ratio > 0.0 && ratio.is_finite() {
-                    mi += joint * ratio.log2();
-                }
-            }
+            rows_buf[i] = normalize_outcome_row(likelihoods[i]);
         }
+        return compute_eig_bits_from_normalized(&b_buf[..h], &rows_buf[..h]);
     }
 
-    // Eliminate microscopic negative floating-point dust (`-1e-16`) when rows are identical.
-    if !mi.is_finite() || mi <= 1e-15 {
-        0.0
-    } else {
-        mi.min((h as f64).log2())
+    let b = normalize_simplex(&belief[..h]);
+    let mut rows: Vec<[f64; NUM_OUTCOME_BUCKETS]> = Vec::with_capacity(h);
+    for row in likelihoods.iter().take(h) {
+        rows.push(normalize_outcome_row(*row));
     }
+    compute_eig_bits_from_normalized(&b, &rows)
 }
 
 /// Computes exact joint mutual information `I(H; O_1, ..., O_k)` in **Shannon bits** for a sequence
@@ -493,12 +587,18 @@ impl ExpectedInformationGainPlanner {
         action: ProbeAction,
         hypothesis_class: &str,
     ) -> [f64; NUM_OUTCOME_BUCKETS] {
-        let cls = canonical_class_key(hypothesis_class);
+        let cls = canonical_class_cow(hypothesis_class);
+        if self.dirichlet_counts.is_empty() {
+            return normalize_outcome_row(builtin_likelihood_profile(action, cls.as_ref()));
+        }
         let counts = self
             .dirichlet_counts
-            .get(&(action, cls.clone()))
+            .get(&(action, cls.into_owned()))
             .copied()
-            .unwrap_or_else(|| self.prior_dirichlet_counts(action, &cls));
+            .unwrap_or_else(|| {
+                let c = canonical_class_cow(hypothesis_class);
+                self.prior_dirichlet_counts(action, c.as_ref())
+            });
         normalize_outcome_row(counts)
     }
 
@@ -526,32 +626,70 @@ impl ExpectedInformationGainPlanner {
     ) -> Vec<EigActionRanking> {
         let capped: &[JointHypothesisSpec] =
             &hypotheses[..hypotheses.len().min(MAX_JOINT_HYPOTHESES)];
-        if capped.is_empty() || candidate_actions.is_empty() {
+        let h = capped.len();
+        if h == 0 || candidate_actions.is_empty() {
             return Vec::new();
         }
-        let raw_priors: Vec<f64> = capped.iter().map(|h| h.prior_prob).collect();
-        let belief = normalize_simplex(&raw_priors);
-        let prior_h = shannon_entropy_bits(&belief);
-        let expected_v: f64 = capped
-            .iter()
-            .zip(belief.iter())
-            .map(|(h, &p)| {
-                if h.is_null_hypothesis {
-                    0.0
-                } else {
-                    p * sanitize_nonneg(h.expected_net_value_usd, 0.0).min(1e9)
-                }
-            })
-            .sum();
 
-        let mut dedup_actions = BTreeSet::new();
-        let mut ranked = Vec::with_capacity(candidate_actions.len());
+        let mut raw_priors = [0.0_f64; MAX_JOINT_HYPOTHESES];
+        for (i, hyp) in capped.iter().enumerate() {
+            raw_priors[i] = hyp.prior_prob;
+        }
+        let mut belief_buf = [0.0_f64; MAX_JOINT_HYPOTHESES];
+        normalize_simplex_into(&raw_priors[..h], &mut belief_buf);
+        let belief = &belief_buf[..h];
+        let prior_h = shannon_entropy_bits_normalized(belief);
+
+        let mut expected_v = 0.0_f64;
+        for (hyp, &p) in capped.iter().zip(belief.iter()) {
+            if !hyp.is_null_hypothesis {
+                expected_v += p * sanitize_nonneg(hyp.expected_net_value_usd, 0.0).min(1e9);
+            }
+        }
+
+        // Canonicalize hypothesis class keys ONCE before the 12-action loop (zero-alloc borrow
+        // when already trimmed ASCII lowercase).
+        let mut canonical_classes: [Cow<'_, str>; MAX_JOINT_HYPOTHESES] =
+            std::array::from_fn(|_| Cow::Borrowed(""));
+        for (i, hyp) in capped.iter().enumerate() {
+            canonical_classes[i] = canonical_class_cow(&hyp.hypothesis_class);
+        }
+
+        let has_overrides = !self.dirichlet_counts.is_empty();
+        let mut lookup_key = if has_overrides {
+            Some((ProbeAction::PassiveInspect, String::with_capacity(32)))
+        } else {
+            None
+        };
+
+        let mut mat_buf = [[0.0_f64; NUM_OUTCOME_BUCKETS]; MAX_JOINT_HYPOTHESES];
+        let mut seen_mask = 0_u16;
+        let mut ranked = Vec::with_capacity(candidate_actions.len().min(ALL_CLOSED_ACTIONS.len()));
         for &action in candidate_actions {
-            if !dedup_actions.insert(action) {
+            let bit = probe_action_bit(action);
+            if (seen_mask & bit) != 0 {
                 continue;
             }
-            let mat = self.likelihood_matrix(action, capped);
-            let eig = compute_eig_bits(&belief, &mat);
+            seen_mask |= bit;
+
+            for i in 0..h {
+                let cls = canonical_classes[i].as_ref();
+                let row = if let Some(ref mut key_buf) = lookup_key {
+                    key_buf.0 = action;
+                    key_buf.1.clear();
+                    key_buf.1.push_str(cls);
+                    if let Some(&counts) = self.dirichlet_counts.get(key_buf) {
+                        normalize_outcome_row(counts)
+                    } else {
+                        normalize_outcome_row(builtin_likelihood_profile(action, cls))
+                    }
+                } else {
+                    normalize_outcome_row(builtin_likelihood_profile(action, cls))
+                };
+                mat_buf[i] = row;
+            }
+
+            let eig = compute_eig_bits_from_normalized(belief, &mat_buf[..h]);
             let post_h = (prior_h - eig).max(0.0);
             let step_cost = default_action_step_cost(action);
             let comp_risk = default_action_compliance_risk(action);
@@ -591,33 +729,52 @@ impl ExpectedInformationGainPlanner {
         hypotheses: &[JointHypothesisSpec],
         candidate_actions: &[ProbeAction],
     ) -> EigPlanDecision {
+        self.select_next_action_with_rankings(hypotheses, candidate_actions)
+            .0
+    }
+
+    fn select_next_action_with_rankings(
+        &self,
+        hypotheses: &[JointHypothesisSpec],
+        candidate_actions: &[ProbeAction],
+    ) -> (EigPlanDecision, Vec<EigActionRanking>) {
         let capped: &[JointHypothesisSpec] =
             &hypotheses[..hypotheses.len().min(MAX_JOINT_HYPOTHESES)];
-        let priors: Vec<f64> = capped.iter().map(|h| h.prior_prob).collect();
-        let remaining_h = shannon_entropy_bits(&priors);
-
         let ranked = self.rank_actions(capped, candidate_actions);
+
         let Some(best) = ranked.first().cloned() else {
-            return EigPlanDecision::OptimalStop {
-                max_eig_roi: 0.0,
-                min_roi_floor: self.config.min_eig_roi_floor,
-                remaining_entropy_bits: remaining_h,
-                reason: "no_hypotheses_or_actions".to_string(),
-            };
+            let mut raw_priors = [0.0_f64; MAX_JOINT_HYPOTHESES];
+            for (i, hyp) in capped.iter().enumerate() {
+                raw_priors[i] = hyp.prior_prob;
+            }
+            let remaining_h = shannon_entropy_bits(&raw_priors[..capped.len()]);
+            return (
+                EigPlanDecision::OptimalStop {
+                    max_eig_roi: 0.0,
+                    min_roi_floor: self.config.min_eig_roi_floor,
+                    remaining_entropy_bits: remaining_h,
+                    reason: "no_hypotheses_or_actions".to_string(),
+                },
+                ranked,
+            );
         };
 
+        let remaining_h = best.prior_entropy_bits;
         if best.eig_bits < self.config.min_eig_bits_floor
             || best.eig_roi_usd_bits_per_step < self.config.min_eig_roi_floor
         {
-            return EigPlanDecision::OptimalStop {
-                max_eig_roi: best.eig_roi_usd_bits_per_step,
-                min_roi_floor: self.config.min_eig_roi_floor,
-                remaining_entropy_bits: remaining_h,
-                reason: format!(
-                    "eig_roi_below_floor (best={:.3} < {:.3}, eig={:.4} bits)",
-                    best.eig_roi_usd_bits_per_step, self.config.min_eig_roi_floor, best.eig_bits
-                ),
-            };
+            return (
+                EigPlanDecision::OptimalStop {
+                    max_eig_roi: best.eig_roi_usd_bits_per_step,
+                    min_roi_floor: self.config.min_eig_roi_floor,
+                    remaining_entropy_bits: remaining_h,
+                    reason: format!(
+                        "eig_roi_below_floor (best={:.3} < {:.3}, eig={:.4} bits)",
+                        best.eig_roi_usd_bits_per_step, self.config.min_eig_roi_floor, best.eig_bits
+                    ),
+                },
+                ranked,
+            );
         }
 
         let reason = format!(
@@ -628,11 +785,15 @@ impl ExpectedInformationGainPlanner {
             best.step_cost,
             best.compliance_risk
         );
-        EigPlanDecision::ExecuteAction {
-            best,
-            ranked,
-            reason,
-        }
+        let top = ranked.clone();
+        (
+            EigPlanDecision::ExecuteAction {
+                best,
+                ranked,
+                reason,
+            },
+            top,
+        )
     }
 
     /// Computes exact Bayesian posterior belief `P(H | outcome, action, b)` strictly normalized
@@ -712,6 +873,16 @@ impl ExpectedInformationGainPlanner {
 
 fn canonical_class_key(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
+}
+
+#[inline]
+fn canonical_class_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
 }
 
 /// Domain-calibrated non-destructive likelihood profile `[NoSignal, WeakAnomaly, StrongDiff, Block]`.
@@ -1065,14 +1236,17 @@ pub struct EigPolicySummary {
     pub auto_submit_prohibited: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct StoredCell {
     state: PolicyCellState,
     tenant_id: Option<String>,
     resource_owner_tenant: Option<String>,
-    /// Preserves every observed cross-tenant owner access (`foreign_owner_tenant -> merged state`)
-    /// so same-tenant baseline observations can never mask a confirmed BOLA/IDOR leak.
-    cross_tenant_accesses: BTreeMap<String, PolicyCellState>,
+    /// Tracks per-owner merged access states (`owner_tenant -> PolicyCellState`) across both
+    /// same-tenant and foreign-tenant observations so `CrossTenantSymmetryGap` is emitted strictly
+    /// when a foreign owner's resource actually granted access (zero false positives on secure
+    /// two-tenant audits where foreign access is `Deny` and same-tenant baseline is `Allow`).
+    #[serde(default)]
+    owner_accesses: BTreeMap<String, PolicyCellState>,
     has_tenant_scope_predicate: bool,
     security_schemes: BTreeSet<String>,
     structural_hash: Option<u64>,
@@ -1139,10 +1313,6 @@ impl RolePolicyMatrixSolver {
         if let Some(rank) = obs.declared_privilege_rank {
             role_entry.1 = Some(rank);
         }
-        let effective_role_tenant = tenant_clean
-            .as_deref()
-            .or(role_entry.0.as_deref())
-            .map(str::to_owned);
 
         let schemes: BTreeSet<String> = obs
             .openapi_security_schemes
@@ -1152,11 +1322,9 @@ impl RolePolicyMatrixSolver {
             .collect();
         let ev = sanitize_nonneg(obs.expected_finding_ev_usd, default_endpoint_ev()).min(1e9);
 
-        let mut initial_cross = BTreeMap::new();
-        if let (Some(rt), Some(owner_t)) = (&effective_role_tenant, &owner_clean) {
-            if rt != owner_t {
-                initial_cross.insert(owner_t.clone(), obs.state);
-            }
+        let mut initial_owners = BTreeMap::new();
+        if let Some(owner_t) = &owner_clean {
+            initial_owners.insert(owner_t.clone(), obs.state);
         }
 
         self.cells
@@ -1170,19 +1338,12 @@ impl RolePolicyMatrixSolver {
                 if existing.resource_owner_tenant.is_none() {
                     existing.resource_owner_tenant = owner_clean.clone();
                 }
-                if let (Some(rt), Some(owner_t)) = (
-                    existing
-                        .tenant_id
-                        .as_deref()
-                        .or(effective_role_tenant.as_deref()),
-                    owner_clean.as_deref(),
-                ) {
-                    if rt != owner_t
-                        && (existing.cross_tenant_accesses.contains_key(owner_t)
-                            || existing.cross_tenant_accesses.len() < 64)
+                if let Some(owner_t) = owner_clean.as_deref() {
+                    if existing.owner_accesses.contains_key(owner_t)
+                        || existing.owner_accesses.len() < 64
                     {
                         existing
-                            .cross_tenant_accesses
+                            .owner_accesses
                             .entry(owner_t.to_owned())
                             .and_modify(|st| *st = merge_cell_state(*st, obs.state))
                             .or_insert(obs.state);
@@ -1199,7 +1360,7 @@ impl RolePolicyMatrixSolver {
                 state: obs.state,
                 tenant_id: tenant_clean,
                 resource_owner_tenant: owner_clean,
-                cross_tenant_accesses: initial_cross,
+                owner_accesses: initial_owners,
                 has_tenant_scope_predicate: obs.has_tenant_scope_predicate,
                 security_schemes: schemes,
                 structural_hash: obs.observed_structural_hash,
@@ -1328,6 +1489,13 @@ impl RolePolicyMatrixSolver {
     #[must_use]
     pub fn detect_anomalies(&self) -> Vec<PolicyAnomaly> {
         let hierarchy = self.infer_role_hierarchy();
+        self.detect_anomalies_with_hierarchy(&hierarchy)
+    }
+
+    /// Evaluates all algebraic access-control invariants using a precomputed role partial-order
+    /// `hierarchy` (avoiding duplicate `infer_role_hierarchy()` work inside [`Self::summarize_with_eig`]).
+    #[must_use]
+    pub fn detect_anomalies_with_hierarchy(&self, hierarchy: &[RoleOrderEdge]) -> Vec<PolicyAnomaly> {
         let mut anomalies = Vec::new();
 
         // Index observed cells by (resource_template, verb) for O(R) pairwise comparison.
@@ -1393,58 +1561,30 @@ impl RolePolicyMatrixSolver {
                     .as_deref()
                     .or_else(|| self.roles.get(role).and_then(|v| v.0.as_deref()));
 
-                // 2a. Explicit cross-tenant access on any foreign tenant's owned resource
-                // (preserving multi-observation cross-tenant accesses even after same-tenant Allow).
-                let mut reported_owners: BTreeSet<&str> = BTreeSet::new();
-                for (owner_t, &cross_state) in &cell.cross_tenant_accesses {
-                    if cross_state.grants_access() && reported_owners.insert(owner_t.as_str()) {
-                        let rt_label = role_tenant.unwrap_or("unknown");
-                        let conf = if cross_state == PolicyCellState::Drift {
-                            0.95
-                        } else {
-                            0.85
-                        };
-                        anomalies.push(PolicyAnomaly {
-                            kind: PolicyAnomalyKind::CrossTenantSymmetryGap,
-                            resource_template: (*res).to_owned(),
-                            verb: (*verb).clone(),
-                            involved_roles: vec![role.to_owned(), format!("owner:{owner_t}")],
-                            confidence: conf,
-                            recommended_action: ProbeAction::AuthzDiffCheck,
-                            rationale: format!(
-                                "cross-tenant isolation gap: role `{role}` (tenant `{rt_label}`) received {cross_state:?} on tenant `{owner_t}` resource {} `{res}`",
-                                verb.as_str()
-                            ),
-                            requires_human_review: true,
-                        });
-                    }
-                }
-                if let (Some(rt), Some(owner_t)) =
-                    (role_tenant, cell.resource_owner_tenant.as_deref())
-                {
-                    if rt != owner_t
-                        && cell.state.grants_access()
-                        && reported_owners.insert(owner_t)
-                    {
-                        let conf = if cell.state == PolicyCellState::Drift {
-                            0.95
-                        } else {
-                            0.85
-                        };
-                        anomalies.push(PolicyAnomaly {
-                            kind: PolicyAnomalyKind::CrossTenantSymmetryGap,
-                            resource_template: (*res).to_owned(),
-                            verb: (*verb).clone(),
-                            involved_roles: vec![role.to_owned(), format!("owner:{owner_t}")],
-                            confidence: conf,
-                            recommended_action: ProbeAction::AuthzDiffCheck,
-                            rationale: format!(
-                                "cross-tenant isolation gap: role `{role}` (tenant `{rt}`) received {:?} on tenant `{owner_t}` resource {} `{res}`",
-                                cell.state,
-                                verb.as_str()
-                            ),
-                            requires_human_review: true,
-                        });
+                // 2a. Explicit cross-tenant access emitted SOLELY from per-owner `owner_accesses`
+                // where a foreign owner's resource actually granted access (`Allow` or `Drift`).
+                if let Some(rt) = role_tenant {
+                    for (owner_t, &owner_state) in &cell.owner_accesses {
+                        if rt != owner_t.as_str() && owner_state.grants_access() {
+                            let conf = if owner_state == PolicyCellState::Drift {
+                                0.95
+                            } else {
+                                0.85
+                            };
+                            anomalies.push(PolicyAnomaly {
+                                kind: PolicyAnomalyKind::CrossTenantSymmetryGap,
+                                resource_template: (*res).to_owned(),
+                                verb: (*verb).clone(),
+                                involved_roles: vec![role.to_owned(), format!("owner:{owner_t}")],
+                                confidence: conf,
+                                recommended_action: ProbeAction::AuthzDiffCheck,
+                                rationale: format!(
+                                    "cross-tenant isolation gap: role `{role}` (tenant `{rt}`) received {owner_state:?} on tenant `{owner_t}` resource {} `{res}`",
+                                    verb.as_str()
+                                ),
+                                requires_human_review: true,
+                            });
+                        }
                     }
                 }
             }
@@ -1580,13 +1720,17 @@ impl RolePolicyMatrixSolver {
         // Group distinct (resource_template, verb) surfaces with their max expected EV & properties.
         let mut surfaces: BTreeMap<(&str, &PolicyVerb), (f64, bool, bool, bool)> = BTreeMap::new();
         for ((role, res, verb), cell) in &self.cells {
+            let is_cell_multi_tenant = res.contains("{id}")
+                || cell.resource_owner_tenant.is_some()
+                || !cell.owner_accesses.is_empty();
             let entry = surfaces.entry((res.as_str(), verb)).or_insert((
                 0.0,
-                res.contains("{id}") || cell.resource_owner_tenant.is_some(),
+                is_cell_multi_tenant,
                 verb.is_state_mutating() || is_privileged_resource(res),
                 false,
             ));
             entry.0 = entry.0.max(cell.expected_ev_usd);
+            entry.1 |= is_cell_multi_tenant;
             if role == "unauth" && cell.state == PolicyCellState::Deny
                 || !cell.security_schemes.is_empty()
                 || cell.state == PolicyCellState::Unknown
@@ -1720,15 +1864,10 @@ impl RolePolicyMatrixSolver {
         current_provisioned_roles: u8,
         has_privileged_role: bool,
     ) -> EigPolicySummary {
-        let eig_decision = planner.select_next_action(hypotheses, candidate_actions);
-        let top_action_rankings = match &eig_decision {
-            EigPlanDecision::ExecuteAction { ranked, .. } => ranked.clone(),
-            EigPlanDecision::OptimalStop { .. } => {
-                planner.rank_actions(hypotheses, candidate_actions)
-            }
-        };
+        let (eig_decision, top_action_rankings) =
+            planner.select_next_action_with_rankings(hypotheses, candidate_actions);
         let inferred_role_hierarchy = self.infer_role_hierarchy();
-        let anomalies = self.detect_anomalies();
+        let anomalies = self.detect_anomalies_with_hierarchy(&inferred_role_hierarchy);
         let test_account_roi = self.compute_test_account_roi(
             target_id,
             current_provisioned_roles,
@@ -2360,5 +2499,316 @@ mod tests {
                 "submodularity violated: gain_small={gain_small}, gain_large={gain_large}"
             );
         }
+    }
+
+    #[test]
+    fn secure_two_tenant_audit_never_false_triggers_cross_tenant_gap_and_roi_ors_multi_tenant() {
+        // #273 #15 reproducer: secure 2-tenant audit with two clean Denied cross-tenant checks
+        // followed by own-tenant baselines MUST emit ZERO CrossTenantSymmetryGap anomalies.
+        let mut solver = RolePolicyMatrixSolver::new();
+        solver.ingest_auth_diff_verdict(
+            &AuthDiffVerdict {
+                url: "https://api.acme.test/api/v1/invoices/2002".into(),
+                method: "GET".into(),
+                classification: "clean_denied".into(),
+                latent_leak_ratio: 0.05,
+                json_schema_jaccard: 0.10,
+                owner_canary_leaked: false,
+                double_replay_confirmed: false,
+            },
+            "tenant_b_user",
+            Some("tenant_b"),
+            "tenant_a_user",
+            Some("tenant_a"),
+            4_000.0,
+        );
+        solver.ingest_auth_diff_verdict(
+            &AuthDiffVerdict {
+                url: "https://api.acme.test/api/v1/invoices/1001".into(),
+                method: "GET".into(),
+                classification: "clean_denied".into(),
+                latent_leak_ratio: 0.04,
+                json_schema_jaccard: 0.08,
+                owner_canary_leaked: false,
+                double_replay_confirmed: false,
+            },
+            "tenant_a_user",
+            Some("tenant_a"),
+            "tenant_b_user",
+            Some("tenant_b"),
+            4_000.0,
+        );
+
+        let anomalies = solver.detect_anomalies();
+        assert!(
+            !anomalies
+                .iter()
+                .any(|a| a.kind == PolicyAnomalyKind::CrossTenantSymmetryGap),
+            "secure 2-tenant audit falsely triggered CrossTenantSymmetryGap: {anomalies:?}"
+        );
+        assert_eq!(solver.cell_count(), 2);
+
+        // #273 #15 ROI flag OR regression: earlier role lacks resource_owner_tenant on a non-{id}
+        // URL, later role supplies resource_owner_tenant -> surface must be marked multi-tenant!
+        let mut roi_solver = RolePolicyMatrixSolver::new();
+        roi_solver.observe(&PolicyObservation {
+            role_id: "unauth".into(),
+            tenant_id: None,
+            declared_privilege_rank: Some(0),
+            resource_template: "/api/v1/org/export".into(),
+            verb: PolicyVerb::Get,
+            state: PolicyCellState::Deny,
+            resource_owner_tenant: None,
+            has_tenant_scope_predicate: false,
+            openapi_security_schemes: vec!["bearerAuth".into()],
+            observed_structural_hash: None,
+            expected_finding_ev_usd: 4_000.0,
+        });
+        roi_solver.observe(&PolicyObservation {
+            role_id: "tenant_a_user".into(),
+            tenant_id: Some("tenant_a".into()),
+            declared_privilege_rank: Some(10),
+            resource_template: "/api/v1/org/export".into(),
+            verb: PolicyVerb::Get,
+            state: PolicyCellState::Allow,
+            resource_owner_tenant: Some("tenant_a".into()),
+            has_tenant_scope_predicate: false,
+            openapi_security_schemes: vec!["bearerAuth".into()],
+            observed_structural_hash: None,
+            expected_finding_ev_usd: 4_000.0,
+        });
+        let roi = roi_solver.compute_test_account_roi("api.acme.test", 1, false);
+        assert_eq!(
+            roi.recommended_next_tier,
+            Some(TestAccountTier::DualPeerTenantAccounts)
+        );
+        let dual_tier = roi
+            .tier_rankings
+            .iter()
+            .find(|t| t.tier == TestAccountTier::DualPeerTenantAccounts)
+            .expect("dual tier present");
+        assert_eq!(dual_tier.unlocked_surface_count, 1);
+    }
+
+    #[test]
+    fn coverage_set_likelihood_row_optimal_stop_drift_and_hash_collision_anomalies() {
+        // 1. set_likelihood_row + non-empty dirichlet_counts rank_actions + duplicate actions mask
+        let mut planner = ExpectedInformationGainPlanner::new(EigPlannerConfig {
+            min_eig_roi_floor: 1.0,
+            min_eig_bits_floor: 0.005,
+            ..EigPlannerConfig::default()
+        });
+        assert!((planner.config().compliance_risk_lambda - 2.5).abs() < 1e-12);
+        planner.set_likelihood_row(
+            ProbeAction::CorsOriginCheck,
+            "  BOLA_IDOR ",
+            [0.05, 0.05, 0.85, 0.05],
+        );
+        let row = planner.likelihood_row(ProbeAction::CorsOriginCheck, "bola_idor");
+        assert!((row[ProbeOutcomeBucket::StrongDifferential.index()] - 0.85).abs() < 1e-9);
+
+        let hyps = sample_hypotheses();
+        let dup_actions = [
+            ProbeAction::CorsOriginCheck,
+            ProbeAction::CorsOriginCheck,
+            ProbeAction::AuthzDiffCheck,
+            ProbeAction::PassiveInspect,
+        ];
+        let ranked = planner.rank_actions(&hyps, &dup_actions);
+        assert_eq!(ranked.len(), 3, "duplicate actions must be deduplicated");
+        let mat = planner.likelihood_matrix(ProbeAction::CorsOriginCheck, &hyps);
+        assert_eq!(mat.len(), hyps.len());
+
+        // 2. OptimalStop when EIG-ROI falls below floor (both direct and via summarize_with_eig)
+        let strict_planner = ExpectedInformationGainPlanner::new(EigPlannerConfig {
+            min_eig_roi_floor: 1e9,
+            min_eig_bits_floor: 0.005,
+            ..EigPlannerConfig::default()
+        });
+        let stop_dec = strict_planner.select_next_action(&hyps, &ALL_CLOSED_ACTIONS);
+        assert!(matches!(
+            stop_dec,
+            EigPlanDecision::OptimalStop { ref reason, .. } if reason.contains("eig_roi_below_floor")
+        ));
+
+        // 3. Cross-tenant Drift (0.95) and Allow (0.85) + structural hash collision (0.78)
+        let mut solver = RolePolicyMatrixSolver::new();
+        // Direct Allow on foreign owner's resource -> confidence 0.85
+        solver.observe(&PolicyObservation {
+            role_id: "tenant_a_user".into(),
+            tenant_id: Some("tenant_a".into()),
+            declared_privilege_rank: Some(10),
+            resource_template: "/api/v1/reports/42".into(),
+            verb: PolicyVerb::Get,
+            state: PolicyCellState::Allow,
+            resource_owner_tenant: Some("tenant_b".into()),
+            has_tenant_scope_predicate: false,
+            openapi_security_schemes: vec!["bearerAuth".into()],
+            observed_structural_hash: Some(0xDEAD_BEEF),
+            expected_finding_ev_usd: 3_000.0,
+        });
+        // Peer tenant_b accesses same template with identical structural hash -> collision 0.78
+        solver.observe(&PolicyObservation {
+            role_id: "tenant_b_user".into(),
+            tenant_id: Some("tenant_b".into()),
+            declared_privilege_rank: Some(10),
+            resource_template: "/api/v1/reports/99".into(),
+            verb: PolicyVerb::Get,
+            state: PolicyCellState::Allow,
+            resource_owner_tenant: Some("tenant_b".into()),
+            has_tenant_scope_predicate: false,
+            openapi_security_schemes: vec!["bearerAuth".into()],
+            observed_structural_hash: Some(0xDEAD_BEEF),
+            expected_finding_ev_usd: 3_000.0,
+        });
+        // Cross-tenant Drift -> confidence 0.95
+        solver.observe(&PolicyObservation {
+            role_id: "tenant_b_user".into(),
+            tenant_id: Some("tenant_b".into()),
+            declared_privilege_rank: Some(10),
+            resource_template: "/api/v1/secrets/77".into(),
+            verb: PolicyVerb::Get,
+            state: PolicyCellState::Drift,
+            resource_owner_tenant: Some("tenant_a".into()),
+            has_tenant_scope_predicate: false,
+            openapi_security_schemes: vec![],
+            observed_structural_hash: None,
+            expected_finding_ev_usd: 8_000.0,
+        });
+        // GraphQL Mutation VerbMethodSymmetryGap + allow_set_inclusion edge
+        solver.observe(&PolicyObservation {
+            role_id: "member_basic".into(),
+            tenant_id: None,
+            declared_privilege_rank: None,
+            resource_template: "/graphql".into(),
+            verb: PolicyVerb::GraphQlQuery,
+            state: PolicyCellState::Allow,
+            resource_owner_tenant: None,
+            has_tenant_scope_predicate: false,
+            openapi_security_schemes: vec!["bearerAuth".into()],
+            observed_structural_hash: None,
+            expected_finding_ev_usd: 2_000.0,
+        });
+        solver.observe(&PolicyObservation {
+            role_id: "member_power".into(),
+            tenant_id: None,
+            declared_privilege_rank: None,
+            resource_template: "/graphql".into(),
+            verb: PolicyVerb::GraphQlQuery,
+            state: PolicyCellState::Allow,
+            resource_owner_tenant: None,
+            has_tenant_scope_predicate: false,
+            openapi_security_schemes: vec!["bearerAuth".into()],
+            observed_structural_hash: None,
+            expected_finding_ev_usd: 2_000.0,
+        });
+        solver.observe(&PolicyObservation {
+            role_id: "member_power".into(),
+            tenant_id: None,
+            declared_privilege_rank: None,
+            resource_template: "/graphql".into(),
+            verb: PolicyVerb::GraphQlMutation,
+            state: PolicyCellState::Drift,
+            resource_owner_tenant: None,
+            has_tenant_scope_predicate: false,
+            openapi_security_schemes: vec![],
+            observed_structural_hash: None,
+            expected_finding_ev_usd: 4_000.0,
+        });
+
+        let hierarchy = solver.infer_role_hierarchy();
+        assert!(hierarchy
+            .iter()
+            .any(|e| e.lower_role == "member_basic"
+                && e.higher_role == "member_power"
+                && e.basis == "allow_set_inclusion"));
+
+        let anomalies = solver.detect_anomalies_with_hierarchy(&hierarchy);
+        assert_eq!(anomalies, solver.detect_anomalies());
+        assert!(anomalies.iter().any(|a| {
+            a.kind == PolicyAnomalyKind::CrossTenantSymmetryGap
+                && (a.confidence - 0.95).abs() < 1e-9
+        }));
+        assert!(anomalies.iter().any(|a| {
+            a.kind == PolicyAnomalyKind::CrossTenantSymmetryGap
+                && (a.confidence - 0.85).abs() < 1e-9
+        }));
+        assert!(anomalies.iter().any(|a| {
+            a.kind == PolicyAnomalyKind::CrossTenantSymmetryGap
+                && (a.confidence - 0.78).abs() < 1e-9
+                && a.rationale.contains("structural hash collision")
+        }));
+        assert!(anomalies.iter().any(|a| {
+            a.kind == PolicyAnomalyKind::VerbMethodSymmetryGap
+                && a.recommended_action == ProbeAction::GraphqlBoundaryCheck
+        }));
+
+        let summary = solver.summarize_with_eig(
+            "api.acme.test",
+            &strict_planner,
+            &hyps,
+            &ALL_CLOSED_ACTIONS,
+            2,
+            true,
+        );
+        assert!(matches!(summary.eig_decision, EigPlanDecision::OptimalStop { .. }));
+        assert!(!summary.top_action_rankings.is_empty());
+
+        // 4. Enum & utility branch coverage (PolicyVerb, PolicyAnomalyKind, TestAccountTier, >32 hyps)
+        for (raw, expected) in [
+            ("GET", PolicyVerb::Get),
+            ("HEAD", PolicyVerb::Head),
+            ("OPTIONS", PolicyVerb::Options),
+            ("POST", PolicyVerb::Post),
+            ("PUT", PolicyVerb::Put),
+            ("PATCH", PolicyVerb::Patch),
+            ("DELETE", PolicyVerb::Delete),
+            ("QUERY", PolicyVerb::GraphQlQuery),
+            ("MUTATION", PolicyVerb::GraphQlMutation),
+            ("TRACE", PolicyVerb::Other("TRACE".into())),
+        ] {
+            let parsed = PolicyVerb::parse(raw);
+            assert_eq!(parsed, expected);
+            assert!(!parsed.as_str().is_empty());
+        }
+        assert_eq!(PolicyAnomalyKind::PrivilegeInversion.as_str(), "privilege_inversion");
+        assert_eq!(
+            PolicyAnomalyKind::CrossTenantSymmetryGap.as_str(),
+            "cross_tenant_symmetry_gap"
+        );
+        assert_eq!(
+            PolicyAnomalyKind::VerbMethodSymmetryGap.as_str(),
+            "verb_method_symmetry_gap"
+        );
+        assert_eq!(TestAccountTier::SingleUserAccount.as_str(), "single_user_account");
+        assert_eq!(
+            TestAccountTier::DualPeerTenantAccounts.as_str(),
+            "dual_peer_tenant_accounts"
+        );
+        assert_eq!(
+            TestAccountTier::PrivilegedAdminAccount.as_str(),
+            "privileged_admin_account"
+        );
+
+        // > 32 hypotheses exercises heap fallback paths of shannon_entropy_bits & compute_eig_bits
+        let big_b = vec![1.0_f64; 40];
+        let big_l: Vec<[f64; NUM_OUTCOME_BUCKETS]> = (0..40)
+            .map(|i| {
+                let mut r = [0.1_f64; NUM_OUTCOME_BUCKETS];
+                r[i % NUM_OUTCOME_BUCKETS] = 0.7;
+                r
+            })
+            .collect();
+        assert!(shannon_entropy_bits(&big_b) > 5.0);
+        assert!(compute_eig_bits(&big_b, &big_l) > 0.5);
+        assert_eq!(compute_joint_eig_bits(&[0.5, 0.5], &[]), 0.0);
+        assert_eq!(compute_joint_eig_bits(&[0.5, 0.5], &[vec![[0.5; 4]]]), 0.0);
+        assert_eq!(
+            parameterize_resource_template("http://user:pass@host.test/api/:orgId/550e8400-e29b-41d4-a716-446655440000"),
+            "/api/{id}/{id}"
+        );
+        assert_eq!(parameterize_resource_template("   "), "");
+        assert_eq!(parameterize_resource_template("user@host/"), "/");
+        assert!(planner.update_belief(&[], ProbeAction::PassiveInspect, ProbeOutcomeBucket::NoSignal).posterior.is_empty());
     }
 }

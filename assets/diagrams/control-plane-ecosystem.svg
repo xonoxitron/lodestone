@@ -1,0 +1,304 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 680" width="1280" height="680" role="img" aria-label="LODESTONE Unified Dual Control Plane (CLI TUI, Web Console, CLI, 24-Tool MCP, 10 Steering Actions) and 16 ProjectDiscovery + 11 Sibling Suite Matrix">
+  <defs>
+    <clipPath id="cpe_clip">
+      <rect x="0.5" y="0.5" width="1279" height="679" rx="14"/>
+    </clipPath>
+    <pattern id="cpe_dot" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.65" fill="#F1F5F9" fill-opacity="0.075"/>
+    </pattern>
+    <linearGradient id="cpe_rule" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="48%" stop-color="#38BDF8"/>
+      <stop offset="85%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <marker id="cpe_arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="cpe_arrGold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#F59E0B"/>
+    </marker>
+    <marker id="cpe_arrEm" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#10B981"/>
+    </marker>
+    <marker id="cpe_arrCrim" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#F43F5E"/>
+    </marker>
+    <marker id="cpe_arrVio" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#A78BFA"/>
+    </marker>
+    
+    <linearGradient id="cpe_octRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="cpe_facetTL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E3A5F"/>
+      <stop offset="100%" stop-color="#0E1B2E"/>
+    </linearGradient>
+    <linearGradient id="cpe_facetTR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#152C4E"/>
+    </linearGradient>
+    <linearGradient id="cpe_facetBL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D1929"/>
+      <stop offset="100%" stop-color="#080F1A"/>
+    </linearGradient>
+    <linearGradient id="cpe_facetBR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#153E5C"/>
+      <stop offset="100%" stop-color="#0C1F33"/>
+    </linearGradient>
+    <linearGradient id="cpe_northNeedle" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="45%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="cpe_southNeedle" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="cpe_fluxL" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.75"/>
+      <stop offset="50%" stop-color="#3B82F6" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.75"/>
+    </linearGradient>
+    
+  </defs>
+
+  <g clip-path="url(#cpe_clip)">
+    <rect x="0" y="0" width="1280" height="680" fill="#080D14"/>
+    <rect x="0" y="60" width="1280" height="620" fill="url(#cpe_dot)"/>
+    <rect x="0" y="0" width="1280" height="3" fill="url(#cpe_rule)"/>
+
+    <!-- HEADER BAR (y=3..60) -->
+    <rect x="0" y="3" width="1280" height="57" fill="#0F1724"/>
+    <line x1="0" y1="60" x2="1280" y2="60" stroke="#1F3047" stroke-width="1"/>
+  <g transform="translate(38.00, 31.50) scale(0.14500)">
+    
+    <!-- Faceted Magnetite Octahedron Crystal (4 crisp geometric facets) -->
+    <polygon points="0,-116 0,0 -100,0" fill="url(#cpe_facetTL)"/>
+    <polygon points="0,-116 100,0 0,0" fill="url(#cpe_facetTR)"/>
+    <polygon points="-100,0 0,0 0,116" fill="url(#cpe_facetBL)"/>
+    <polygon points="100,0 0,116 0,0" fill="url(#cpe_facetBR)"/>
+
+    <!-- Inner Crystal Refraction Facets -->
+    <polygon points="0,-78 66,0 0,78 -66,0" fill="none" stroke="#38BDF8" stroke-opacity="0.34" stroke-width="1.8"/>
+    <line x1="-100" y1="0" x2="100" y2="0" stroke="#7DD3FC" stroke-opacity="0.45" stroke-width="1.6"/>
+    <line x1="0" y1="-116" x2="0" y2="116" stroke="#F1F5F9" stroke-opacity="0.22" stroke-width="1.4"/>
+
+    <!-- Octahedron Outer Structural Bezel -->
+    <polygon points="0,-116 100,0 0,116 -100,0"
+             fill="none" stroke="url(#cpe_octRim)" stroke-width="4.4" stroke-linejoin="round"/>
+
+    <!-- Secondary Horizontal Compass Wing Blades (East / West) -->
+    <polygon points="-76,0 -20,-12 -20,12" fill="#F1F5F9" fill-opacity="0.78"/>
+    <polygon points="76,0 20,-12 20,12" fill="#F1F5F9" fill-opacity="0.92"/>
+
+    <!-- True-North Precision Compass Needle (Gold North Spire + Cyan South Spire) -->
+    <polygon points="0,-106 20,0 0,-12" fill="url(#cpe_northNeedle)"/>
+    <polygon points="0,-106 -20,0 0,-12" fill="#FDE68A" fill-opacity="0.95"/>
+    <polygon points="0,106 20,0 0,12" fill="#1D4ED8"/>
+    <polygon points="0,106 -20,0 0,12" fill="url(#cpe_southNeedle)"/>
+
+    <!-- Central Machined Pivot Housing & Oracle Emerald Core -->
+    <circle cx="0" cy="0" r="21" fill="#080D14" stroke="#F1F5F9" stroke-width="3.6"/>
+    <circle cx="0" cy="0" r="11.5" fill="#10B981"/>
+    <circle cx="0" cy="0" r="4.6" fill="#ECFDF5"/>
+  </g>
+    <text x="66" y="29" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="13.0" font-weight="700" letter-spacing="1.4" fill="#F1F5F9">DUAL CONTROL PLANE &amp; 16 PD + 11 SIBLING ECOSYSTEM MATRIX</text>
+    <text x="66" y="47" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11.5" font-weight="400" fill="#7D93AE">One shared ControlPlaneSnapshot driving CLI TUI, 57.7 KB Web Console, 27/47 CLI &amp; 24-Tool MCP + zero-overlap suite delegation</text>
+
+    <rect x="958" y="17" width="298" height="28" rx="6" fill="#162234" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1"/>
+    <circle cx="974" cy="31" r="3.6" fill="#38BDF8"/>
+    <text x="986" y="35" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#38BDF8">57.7 KB WEB · 24 MCP · 11 SIBLINGS</text>
+
+    <!-- TOP ZONE: UNIFIED DUAL CONTROL PLANE (y=74..354) -->
+    <rect x="24" y="74" width="1232" height="280" rx="10" fill="#0B1320" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.2"/>
+    <text x="42" y="96" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.8" font-weight="700" letter-spacing="1.4" fill="#38BDF8">UNIFIED DUAL CONTROL PLANE (ONE ControlPlaneSnapshot + FrontiersSnapshot)</text>
+    <text x="1238" y="96" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.0" font-weight="700" fill="#10B981">AlertEngine (9 Kinds) · SessionRegistry · 0o600 Steering</text>
+    <line x1="42" y1="106" x2="1238" y2="106" stroke="#1F3047" stroke-width="1"/>
+
+    <!-- 4 Operator Control Surfaces -->
+        <rect x="40" y="118" width="290" height="166" rx="8" fill="#080D14" stroke="#38BDF8" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="40" y="118" width="4" height="166" rx="2" fill="#38BDF8"/>
+    <text x="55" y="140" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="700" fill="#F1F5F9">6-Tab CLI TUI (lodestone tui)</text>
+    <text x="318" y="139" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#38BDF8">SSH READY</text>
+    <text x="55" y="158" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#38BDF8">crossterm 0.29 · Unicode aligned</text>
+    <text x="55" y="174" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">CWE-150 ANSI injection scrubbed</text>
+    <text x="55" y="190" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">Headless --once --plain snapshot</text>
+    <text x="55" y="206" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#10B981">Loopback --attach (0 local DB)</text>
+    <text x="55" y="222" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#7D93AE">Tabs: Overview · Programs · Queue</text>
+    <text x="55" y="238" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#7D93AE">      Alerts · Chains/6F · Health</text>
+
+        <rect x="344" y="118" width="290" height="166" rx="8" fill="#080D14" stroke="#3B82F6" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="344" y="118" width="4" height="166" rx="2" fill="#3B82F6"/>
+    <text x="359" y="140" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="700" fill="#F1F5F9">6-Tab Web UI (lodestone ui)</text>
+    <text x="622" y="139" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#3B82F6">57.7 KB</text>
+    <text x="359" y="158" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#38BDF8">57.7 KB (&lt; 60 KB) Zero-CDN SPA</text>
+    <text x="359" y="174" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">127.0.0.1:8420 Loopback Only</text>
+    <text x="359" y="190" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">14 Routes + GET /api/frontiers</text>
+    <text x="359" y="206" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#10B981">Semaphore(16) SSE live stream</text>
+    <text x="359" y="222" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#F59E0B">X-Lodestone-Csrf + Host/Origin</text>
+    <text x="359" y="238" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#7D93AE">100% .textContent XSS-safe DOM</text>
+
+        <rect x="648" y="118" width="290" height="166" rx="8" fill="#080D14" stroke="#F59E0B" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="648" y="118" width="4" height="166" rx="2" fill="#F59E0B"/>
+    <text x="663" y="140" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="700" fill="#F1F5F9">Full CLI (27 Top / 47 Leaf)</text>
+    <text x="926" y="139" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#F59E0B">27 / 47</text>
+    <text x="663" y="158" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#F59E0B">doctor · demo · bench · daemon</text>
+    <text x="663" y="174" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">scope sync/diff/export · chaos</text>
+    <text x="663" y="190" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">race · drift · blast-radius</text>
+    <text x="663" y="206" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">policy-matrix · findings cluster</text>
+    <text x="663" y="222" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#10B981">scorecard --fdr · export --cvd</text>
+    <text x="663" y="238" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#7D93AE">Strict --json machine output</text>
+
+        <rect x="952" y="118" width="286" height="166" rx="8" fill="#080D14" stroke="#A78BFA" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="952" y="118" width="4" height="166" rx="2" fill="#A78BFA"/>
+    <text x="967" y="140" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="700" fill="#F1F5F9">Stdio MCP 2025-11-25 (24)</text>
+    <text x="1226" y="139" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#A78BFA">24 TOOLS</text>
+    <text x="967" y="158" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#A78BFA">--profile core: 19 Read-Only</text>
+    <text x="967" y="174" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">--profile full: +5 Local Steer</text>
+    <text x="967" y="190" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#38BDF8">All 6 SOTA Frontier MCP tools</text>
+    <text x="967" y="206" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">Depth&lt;=64 · NUL ban · Limit&lt;=500</text>
+    <text x="967" y="222" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#10B981">SecretRedactor + Ancestor Jail</text>
+    <text x="967" y="238" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#F43F5E">0% Auto-Submit across all tools</text>
+
+    <!-- 10-Action Per-Bounty Steering Strip -->
+    <text x="42" y="305" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.6" font-weight="700" letter-spacing="1.1" fill="#F59E0B">10 GATEKEEPER-AUDITED PER-BOUNTY STEERING ACTIONS (TUI + WEB + MCP steer_program):</text>
+    <rect x="40" y="314" width="114" height="24" rx="4" fill="#162234" stroke="#38BDF8" stroke-opacity="0.50" stroke-width="0.9"/>
+    <text x="97.0" y="329.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="700" fill="#F1F5F9">PauseProgram</text>
+    <rect x="160" y="314" width="114" height="24" rx="4" fill="#162234" stroke="#38BDF8" stroke-opacity="0.50" stroke-width="0.9"/>
+    <text x="217.0" y="329.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="700" fill="#F1F5F9">ResumeProgram</text>
+    <rect x="280" y="314" width="114" height="24" rx="4" fill="#162234" stroke="#F59E0B" stroke-opacity="0.50" stroke-width="0.9"/>
+    <text x="337.0" y="329.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="700" fill="#F1F5F9">BoostPriority</text>
+    <rect x="400" y="314" width="114" height="24" rx="4" fill="#162234" stroke="#F59E0B" stroke-opacity="0.50" stroke-width="0.9"/>
+    <text x="457.0" y="329.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="700" fill="#F1F5F9">UnstickProgram</text>
+    <rect x="520" y="314" width="114" height="24" rx="4" fill="#162234" stroke="#38BDF8" stroke-opacity="0.50" stroke-width="0.9"/>
+    <text x="577.0" y="329.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="700" fill="#F1F5F9">SetRpsCap</text>
+    <rect x="640" y="314" width="114" height="24" rx="4" fill="#162234" stroke="#38BDF8" stroke-opacity="0.50" stroke-width="0.9"/>
+    <text x="697.0" y="329.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="700" fill="#F1F5F9">SetFocusMode</text>
+    <rect x="760" y="314" width="114" height="24" rx="4" fill="#162234" stroke="#38BDF8" stroke-opacity="0.50" stroke-width="0.9"/>
+    <text x="817.0" y="329.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="700" fill="#F1F5F9">MuteAsset</text>
+    <rect x="880" y="314" width="114" height="24" rx="4" fill="#162234" stroke="#38BDF8" stroke-opacity="0.50" stroke-width="0.9"/>
+    <text x="937.0" y="329.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="700" fill="#F1F5F9">MarkTestAccts</text>
+    <rect x="1000" y="314" width="114" height="24" rx="4" fill="#162234" stroke="#F59E0B" stroke-opacity="0.50" stroke-width="0.9"/>
+    <text x="1057.0" y="329.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="700" fill="#F1F5F9">ForcePivot</text>
+    <rect x="1120" y="314" width="114" height="24" rx="4" fill="#162234" stroke="#F43F5E" stroke-opacity="0.50" stroke-width="0.9"/>
+    <text x="1177.0" y="329.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="700" fill="#F1F5F9">EmergencyHalt</text>
+
+    <!-- BOTTOM LEFT: 16 PROJECTDISCOVERY CLIs + massdns (x=24..438, y=370..626) -->
+    <rect x="24" y="370" width="414" height="256" rx="10" fill="#0F1724" stroke="#3B82F6" stroke-opacity="0.55" stroke-width="1.2"/>
+    <rect x="24" y="370" width="414" height="34" rx="10" fill="#3B82F6" fill-opacity="0.11"/>
+    <line x1="24" y1="404" x2="438" y2="404" stroke="#3B82F6" stroke-opacity="0.35" stroke-width="1"/>
+    <circle cx="42" cy="387" r="4" fill="#38BDF8"/>
+    <text x="54" y="391" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.4" font-weight="700" letter-spacing="1.0" fill="#38BDF8">16 PROJECTDISCOVERY CLIs + massdns</text>
+
+    <text x="40" y="420" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.0" font-weight="700" letter-spacing="1.0" fill="#38BDF8">DISCOVERY (6)</text>
+    <rect x="40" y="427" width="63" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="71.7" y="441.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">subfinder</text>
+    <rect x="108" y="427" width="44" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="130.3" y="441.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">chaos</text>
+    <rect x="157" y="427" width="69" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="191.8" y="441.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">shuffledns</text>
+    <rect x="231" y="427" width="46" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="254.4" y="441.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">alterx</text>
+    <rect x="282" y="427" width="52" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="308.4" y="441.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">uncover</text>
+    <rect x="339" y="427" width="52" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="365.3" y="441.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">massdns</text>
+    <text x="40" y="466" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.0" font-weight="700" letter-spacing="1.0" fill="#3B82F6">DNS / NET (5)</text>
+    <rect x="40" y="473" width="44" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="62.0" y="487.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">dnsx</text>
+    <rect x="89" y="473" width="46" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="112.1" y="487.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">asnmap</text>
+    <rect x="140" y="473" width="58" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="169.0" y="487.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">cdncheck</text>
+    <rect x="203" y="473" width="52" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="228.7" y="487.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">mapcidr</text>
+    <rect x="260" y="473" width="44" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="281.7" y="487.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">naabu</text>
+    <text x="40" y="512" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.0" font-weight="700" letter-spacing="1.0" fill="#F59E0B">HTTP / WEB (6)</text>
+    <rect x="40" y="519" width="44" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="62.0" y="533.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">httpx</text>
+    <rect x="89" y="519" width="44" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="111.0" y="533.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">tlsx</text>
+    <rect x="138" y="519" width="46" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="161.1" y="533.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">katana</text>
+    <rect x="189" y="519" width="63" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="220.8" y="533.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">urlfinder</text>
+    <rect x="258" y="519" width="46" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="280.6" y="533.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">cvemap</text>
+    <rect x="309" y="519" width="46" height="21" rx="4" fill="#162234" stroke="#334E73" stroke-width="0.9"/>
+    <text x="331.8" y="533.0" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.6" font-weight="600" fill="#F1F5F9">nuclei</text>
+
+    <rect x="38" y="582" width="386" height="32" rx="5" fill="#080D14" stroke="#1F3047" stroke-width="1"/>
+    <text x="231" y="601.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.2" font-weight="600" fill="#10B981">Direct argv · process_group(0) · GOMEMLIMIT · ScopeEgressProxy</text>
+
+    <!-- BOTTOM RIGHT: 11 OPTIONAL SIBLING SUITE MATRIX (x=456..1256, y=370..626) -->
+    <rect x="456" y="370" width="800" height="256" rx="10" fill="#0F1724" stroke="#10B981" stroke-opacity="0.55" stroke-width="1.2"/>
+    <rect x="456" y="370" width="800" height="34" rx="10" fill="#10B981" fill-opacity="0.11"/>
+    <line x1="456" y1="404" x2="1256" y2="404" stroke="#10B981" stroke-opacity="0.35" stroke-width="1"/>
+    <circle cx="474" cy="387" r="4" fill="#10B981"/>
+    <text x="486" y="391" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.4" font-weight="700" letter-spacing="1.0" fill="#10B981">11 OPTIONAL SIBLING SUITE ZERO-OVERLAP DELEGATION MATRIX</text>
+    <text x="1240" y="391" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.2" font-weight="700" fill="#B4C4D8">LODESTONE_SUITE_ROOT</text>
+
+    <rect x="474" y="416" width="248" height="42" rx="6" fill="#080D14" stroke="#F59E0B" stroke-opacity="0.50" stroke-width="1"/>
+    <rect x="474" y="416" width="3.5" height="42" rx="1.8" fill="#F59E0B"/>
+    <text x="486" y="433" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F1F5F9">boresight</text>
+    <text x="486" y="449" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="10.0" fill="#B4C4D8">CTI KB + 2M LE Chaos Seeder</text>
+    <rect x="732" y="416" width="248" height="42" rx="6" fill="#080D14" stroke="#38BDF8" stroke-opacity="0.50" stroke-width="1"/>
+    <rect x="732" y="416" width="3.5" height="42" rx="1.8" fill="#38BDF8"/>
+    <text x="744" y="433" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F1F5F9">caplock</text>
+    <text x="744" y="449" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="10.0" fill="#B4C4D8">caplock.toml + :8788 LLM Proxy</text>
+    <rect x="990" y="416" width="248" height="42" rx="6" fill="#080D14" stroke="#A78BFA" stroke-opacity="0.50" stroke-width="1"/>
+    <rect x="990" y="416" width="3.5" height="42" rx="1.8" fill="#A78BFA"/>
+    <text x="1002" y="433" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F1F5F9">asmie</text>
+    <text x="1002" y="449" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="10.0" fill="#B4C4D8">Local Tier-2 Constrained SLM</text>
+    <rect x="474" y="466" width="248" height="42" rx="6" fill="#080D14" stroke="#FB923C" stroke-opacity="0.50" stroke-width="1"/>
+    <rect x="474" y="466" width="3.5" height="42" rx="1.8" fill="#FB923C"/>
+    <text x="486" y="483" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F1F5F9">ironforge</text>
+    <text x="486" y="499" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="10.0" fill="#B4C4D8">Datalog SBM/v1 AuthZ Sinks</text>
+    <rect x="732" y="466" width="248" height="42" rx="6" fill="#080D14" stroke="#10B981" stroke-opacity="0.50" stroke-width="1"/>
+    <rect x="732" y="466" width="3.5" height="42" rx="1.8" fill="#10B981"/>
+    <text x="744" y="483" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F1F5F9">shearwall</text>
+    <text x="744" y="499" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="10.0" fill="#B4C4D8">IaC Kill-Graph + Suite Policy</text>
+    <rect x="990" y="466" width="248" height="42" rx="6" fill="#080D14" stroke="#38BDF8" stroke-opacity="0.50" stroke-width="1"/>
+    <rect x="990" y="466" width="3.5" height="42" rx="1.8" fill="#38BDF8"/>
+    <text x="1002" y="483" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F1F5F9">caisson</text>
+    <text x="1002" y="499" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="10.0" fill="#B4C4D8">Zero-Import C7 Wasm Guards</text>
+    <rect x="474" y="516" width="248" height="42" rx="6" fill="#080D14" stroke="#F43F5E" stroke-opacity="0.50" stroke-width="1"/>
+    <rect x="474" y="516" width="3.5" height="42" rx="1.8" fill="#F43F5E"/>
+    <text x="486" y="533" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F1F5F9">bulkhead</text>
+    <text x="486" y="549" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="10.0" fill="#B4C4D8">Userspace Host Containment</text>
+    <rect x="732" y="516" width="248" height="42" rx="6" fill="#080D14" stroke="#F59E0B" stroke-opacity="0.50" stroke-width="1"/>
+    <rect x="732" y="516" width="3.5" height="42" rx="1.8" fill="#F59E0B"/>
+    <text x="744" y="533" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F1F5F9">L.A.Z.A.R.U.S.</text>
+    <text x="744" y="549" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="10.0" fill="#B4C4D8">allow.txt + HMAC allow.sig</text>
+    <rect x="990" y="516" width="248" height="42" rx="6" fill="#080D14" stroke="#A78BFA" stroke-opacity="0.50" stroke-width="1"/>
+    <rect x="990" y="516" width="3.5" height="42" rx="1.8" fill="#A78BFA"/>
+    <text x="1002" y="533" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F1F5F9">L.A.Z.A.R.U.S.-GYM</text>
+    <text x="1002" y="549" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="10.0" fill="#B4C4D8">GGUF + llama-server Discovery</text>
+    <rect x="474" y="566" width="248" height="42" rx="6" fill="#080D14" stroke="#F43F5E" stroke-opacity="0.50" stroke-width="1"/>
+    <rect x="474" y="566" width="3.5" height="42" rx="1.8" fill="#F43F5E"/>
+    <text x="486" y="583" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F1F5F9">metamorph</text>
+    <text x="486" y="599" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="10.0" fill="#B4C4D8">Offline validate/export ONLY</text>
+    <rect x="732" y="566" width="248" height="42" rx="6" fill="#080D14" stroke="#10B981" stroke-opacity="0.50" stroke-width="1"/>
+    <rect x="732" y="566" width="3.5" height="42" rx="1.8" fill="#10B981"/>
+    <text x="744" y="583" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F1F5F9">bounty-report-studio</text>
+    <text x="744" y="599" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="10.0" fill="#B4C4D8">6-Step Offline CVD Packaging</text>
+    <rect x="990" y="566" width="248" height="42" rx="6" fill="#162234" stroke="#B4C4D8" stroke-opacity="0.50" stroke-width="1"/>
+    <rect x="990" y="566" width="3.5" height="42" rx="1.8" fill="#B4C4D8"/>
+    <text x="1002" y="583" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F1F5F9">STANDALONE MODE</text>
+    <text x="1002" y="599" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="10.0" fill="#B4C4D8">0 Required Siblings · Graceful</text>
+
+    <!-- BOTTOM INVARIANT / LEGEND BAR -->
+    <rect x="24" y="638" width="1232" height="30" rx="6" fill="#0F1724" stroke="#1F3047" stroke-width="1"/>
+    <rect x="36" y="649" width="8" height="8" rx="2" fill="#38BDF8"/>
+    <text x="52" y="657" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="700" letter-spacing="1.2" fill="#38BDF8">INTEROP CONTRACT</text>
+    <line x1="204" y1="645" x2="204" y2="661" stroke="#334E73" stroke-width="1"/>
+    <text x="218" y="657" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="500" fill="#B4C4D8">Zero Functional Duplication · Concurrent tokio::join! Discovery · OWASP OAM JSON Export · Direct argv Subprocess Isolation</text>
+  </g>
+  <rect x="0.5" y="0.5" width="1279" height="679" rx="14" fill="none" stroke="#334E73" stroke-width="1.2"/>
+</svg>

@@ -350,6 +350,30 @@ pub struct ChaosProgramState {
     pub updated_at: i64,
 }
 
+/// Lightweight blob-less metadata projection of [`ChaosProgramState`] (`chaos_program_state`).
+///
+/// Omits `seen_hashes_zblob` so dashboard/control-plane snapshots never read megabytes of
+/// compressed subdomain hash blobs from SQLite when only counts and watermarks are needed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChaosProgramSummary {
+    /// Canonical program ID (`PRIMARY KEY`).
+    pub program_id: String,
+    /// Program display name from Chaos `index.json`.
+    pub chaos_name: String,
+    /// Pinned Chaos `.zip` URL.
+    pub chaos_url: String,
+    /// Last HTTP `ETag` header observed.
+    pub etag: Option<String>,
+    /// Last HTTP `Last-Modified` header observed.
+    pub last_modified: Option<String>,
+    /// Last RFC 3339 nanosecond `last_updated` timestamp from Chaos `index.json` or Boresight seed.
+    pub last_updated: String,
+    /// Last observed subdomain count.
+    pub last_count: u64,
+    /// Last modification timestamp (UNIX seconds).
+    pub updated_at: i64,
+}
+
 /// Cross-program tech-stack to CWE transfer-learning prior (`stack_cwe_priors`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StackCwePrior {

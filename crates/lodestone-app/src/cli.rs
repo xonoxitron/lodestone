@@ -4,7 +4,6 @@
 //! `collision`, `gatekeeper`, `race`, `drift`, `blast-radius`, `policy-matrix`, `mcp`, `demo`,
 //! `bench` — 47 leaf commands total).
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -86,7 +85,7 @@ pub struct Cli {
 pub enum Commands {
     /// Scaffold a validated `lodestone.toml` and initialize persistent data directories.
     Init(InitArgs),
-    /// Inspect all 16 PD binaries, 12 sibling suite tools, cgroup watchdog, and CVD readiness.
+    /// Inspect all 16 PD binaries, 11 public sibling suite tools, cgroup watchdog, and CVD readiness.
     Doctor,
     /// Manage multi-platform bug bounty scopes, diffs, AST evaluations, and sibling policy exports.
     Scope {
@@ -117,6 +116,10 @@ pub enum Commands {
         /// Number of cycles to run (`>= 1`).
         #[arg(long, default_value_t = 1)]
         cycles: u32,
+        /// Explicitly authorize active ProjectDiscovery stages (`httpx`/`tlsx`, `katana`, `naabu`, `nuclei`)
+        /// strictly routed through loopback `ScopeEgressProxy`, `CompiledScopeAst`, and `BehavioralGatekeeper`.
+        #[arg(long)]
+        authorized_active: bool,
     },
     /// Run the long-lived autonomous pod daemon with active cgroup watchdog and optional local UI.
     Daemon {
@@ -126,6 +129,10 @@ pub enum Commands {
         /// Optional maximum ticks before clean shutdown (useful for smoke tests).
         #[arg(long)]
         max_cycles: Option<u32>,
+        /// Explicitly authorize active ProjectDiscovery stages (`httpx`/`tlsx`, `katana`, `naabu`, `nuclei`)
+        /// strictly routed through loopback `ScopeEgressProxy`, `CompiledScopeAst`, and `BehavioralGatekeeper`.
+        #[arg(long)]
+        authorized_active: bool,
     },
     /// Deterministically replay offline scope fixtures through AST, diff, valuation, and Tier-1 AI.
     Replay {
@@ -178,7 +185,9 @@ pub enum Commands {
         /// Attach to a running loopback `lodestone ui` daemon URL (e.g. `http://127.0.0.1:8420`).
         #[arg(long)]
         attach: Option<String>,
-        /// Optional 256-bit hex CSRF token for `--attach` steering mutations (or `LODESTONE_UI_CSRF`).
+        /// Optional 256-bit hex CSRF token for `--attach` steering mutations.
+        /// Prefer `LODESTONE_UI_CSRF` env var or automatic `<data_dir>/ui-session.csrf` file
+        /// rather than CLI argv (which is visible to local users in `/proc/<pid>/cmdline`).
         #[arg(long, env = "LODESTONE_UI_CSRF")]
         csrf_token: Option<String>,
         /// Initial active control-plane tab (`1..=6`).
@@ -683,14 +692,42 @@ pub enum SteerCommands {
     },
 }
 
+/// Resolves `PodBudget::tokio_worker_threads` from parsed CLI `--config` / `--profile`
+/// before constructing the Tokio runtime (`#268 #11`).
+#[must_use]
+pub fn resolve_worker_threads_for_cli(cli: &Cli) -> usize {
+    if let Some(ref prof) = cli.profile {
+        if let Ok(parsed) = parse_pod_profile(prof) {
+            return parsed.budget().tokio_worker_threads.max(1);
+        }
+    }
+    if let Some(ref cfg_path) = cli.config {
+        if let Ok(cfg) = LodestoneConfig::load_from_file(cfg_path) {
+            return cfg.pod_budget().tokio_worker_threads.max(1);
+        }
+    }
+    LodestoneConfig::default()
+        .pod_budget()
+        .tokio_worker_threads
+        .max(1)
+}
+
+/// Entrypoint executing an already-parsed [`Cli`] (used by `main.rs` after sizing the Tokio runtime).
+///
+/// # Errors
+/// Returns an error on invalid config, missing files, or cryptographic/scope failures.
+pub async fn run_parsed(cli: Cli) -> Result<ExitCode> {
+    init_tracing(cli.json);
+    execute_cli(cli).await
+}
+
 /// Entrypoint parsing process arguments and executing the selected `lodestone` subcommand.
 ///
 /// # Errors
 /// Returns an error on invalid config, missing files, or cryptographic/scope failures.
 pub async fn run_from_env() -> Result<ExitCode> {
     let cli = Cli::parse();
-    init_tracing(cli.json);
-    execute_cli(cli).await
+    run_parsed(cli).await
 }
 
 fn init_tracing(json: bool) {
@@ -738,7 +775,6 @@ fn resolve_config(globals: &GlobalOverrides) -> Result<LodestoneConfig> {
 }
 
 enum StatefulCommand {
-    Doctor,
     Scope {
         action: ScopeCommands,
     },
@@ -753,10 +789,12 @@ enum StatefulCommand {
     },
     Run {
         cycles: u32,
+        authorized_active: bool,
     },
     Daemon {
         with_ui: bool,
         max_cycles: Option<u32>,
+        authorized_active: bool,
     },
     Replay {
         dir: PathBuf,
@@ -893,7 +931,7 @@ pub async fn execute_cli(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Demo { out_dir } => {
             let cfg = resolve_config(&globals)?;
-            let report = run_demo(&out_dir, Some(&cfg.ecosystem.bounty_studio_cli)).await?;
+            let report = Box::pin(run_demo(&out_dir, Some(&cfg.ecosystem.bounty_studio_cli))).await?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -946,28 +984,11 @@ pub async fn execute_cli(cli: Cli) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         Commands::VerifyEvidence { bundle, pubkey } => {
-            let meta = std::fs::symlink_metadata(&bundle)
-                .with_context(|| format!("failed to inspect `{}`", bundle.display()))?;
-            if !meta.file_type().is_file() {
-                bail!(
-                    "evidence bundle path `{}` must be a regular file",
-                    bundle.display()
-                );
-            }
-            let file = std::fs::File::open(&bundle)
-                .with_context(|| format!("failed to open `{}`", bundle.display()))?;
-            let mut raw_bytes = Vec::new();
-            file.take((MAX_EVIDENCE_FILE_BYTES as u64) + 1)
-                .read_to_end(&mut raw_bytes)?;
-            if raw_bytes.len() > MAX_EVIDENCE_FILE_BYTES {
-                bail!(
-                    "evidence bundle `{}` exceeds {MAX_EVIDENCE_FILE_BYTES} byte limit",
-                    bundle.display()
-                );
-            }
-            let raw = String::from_utf8(raw_bytes).with_context(|| {
-                format!("evidence bundle `{}` is not valid UTF-8", bundle.display())
-            })?;
+            let raw = crate::config::read_regular_file_utf8_bounded(
+                &bundle,
+                MAX_EVIDENCE_FILE_BYTES,
+                "evidence bundle",
+            )?;
             let parsed: EvidenceBundleV1 = serde_json::from_str(&raw)?;
             let expected_vk = match pubkey.as_deref() {
                 Some(hex_str) => Some(verifying_key_from_hex(hex_str)?),
@@ -987,18 +1008,76 @@ pub async fn execute_cli(cli: Cli) -> Result<ExitCode> {
             }
             return Ok(ExitCode::SUCCESS);
         }
-        Commands::Doctor => StatefulCommand::Doctor,
+        Commands::Doctor => {
+            // Standalone doctor does NOT open SQLite or require a writable CWD/data_dir (#267 #7),
+            // cleanly reporting `data_dir_writable: false` when invoked from read-only filesystems.
+            let cfg = resolve_config(&globals)?;
+            let report = DaemonState::doctor_report_standalone(&cfg).await;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let pd_ready = report
+                    .recon_binaries
+                    .values()
+                    .filter(|s| matches!(s, lodestone_core::AdapterStatus::Ready { .. }))
+                    .count();
+                let eco_ready = report
+                    .ecosystem
+                    .tools
+                    .values()
+                    .filter(|s| matches!(s, lodestone_core::AdapterStatus::Ready { .. }))
+                    .count();
+                println!(
+                    "LODESTONE v{} Doctor (profile={}, shard={}/{})",
+                    report.version,
+                    pod_profile_slug(report.pod_budget.profile),
+                    report.shard_index,
+                    report.shard_total
+                );
+                println!(
+                    "  Data Dir Writable    : {}",
+                    report.data_dir_writable
+                );
+                println!(
+                    "  Recon Binaries Ready : {}/{}",
+                    pd_ready,
+                    report.recon_binaries.len()
+                );
+                println!(
+                    "  Sibling Tools Ready  : {}/{}",
+                    eco_ready,
+                    report.ecosystem.tools.len()
+                );
+                println!(
+                    "  Watchdog RAM Usage   : {:.1}% ({:?})",
+                    report.watchdog.usage_pct, report.watchdog.pressure
+                );
+                println!(
+                    "  Zero Auto-Submit     : {}",
+                    report.zero_auto_submission_enforced
+                );
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
         Commands::Scope { action } => StatefulCommand::Scope { action },
         Commands::Chaos { action } => StatefulCommand::Chaos { action },
         Commands::Rank { limit } => StatefulCommand::Rank { limit },
         Commands::Scorecard { fdr } => StatefulCommand::Scorecard { fdr },
-        Commands::Run { cycles } => StatefulCommand::Run { cycles },
+        Commands::Run {
+            cycles,
+            authorized_active,
+        } => StatefulCommand::Run {
+            cycles,
+            authorized_active,
+        },
         Commands::Daemon {
             with_ui,
             max_cycles,
+            authorized_active,
         } => StatefulCommand::Daemon {
             with_ui,
             max_cycles,
+            authorized_active,
         },
         Commands::Replay { dir } => StatefulCommand::Replay { dir },
         Commands::Sync { action } => StatefulCommand::Sync { action },
@@ -1009,45 +1088,39 @@ pub async fn execute_cli(cli: Cli) -> Result<ExitCode> {
             once,
             plain,
             refresh_ms,
-            attach: Some(attach_url),
+            attach,
             csrf_token,
             tab,
             width,
             height,
         } => {
-            let cfg = resolve_config(&globals)?;
-            let opts = TuiOptions {
+            warn_if_csrf_token_set(csrf_token.as_deref());
+            if let Some(attach_url) = attach {
+                let cfg = resolve_config(&globals)?;
+                let opts = TuiOptions {
+                    once,
+                    plain: plain || no_color,
+                    refresh_ms,
+                    attach_url: Some(attach_url),
+                    csrf_token,
+                    initial_tab: tab,
+                    width,
+                    height,
+                };
+                Box::pin(run_tui_attach(&cfg.data_dir, opts)).await?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            StatefulCommand::Tui {
                 once,
-                plain: plain || no_color,
+                plain,
                 refresh_ms,
-                attach_url: Some(attach_url),
+                attach: None,
                 csrf_token,
-                initial_tab: tab,
+                tab,
                 width,
                 height,
-            };
-            run_tui_attach(&cfg.data_dir, opts).await?;
-            return Ok(ExitCode::SUCCESS);
+            }
         }
-        Commands::Tui {
-            once,
-            plain,
-            refresh_ms,
-            attach,
-            csrf_token,
-            tab,
-            width,
-            height,
-        } => StatefulCommand::Tui {
-            once,
-            plain,
-            refresh_ms,
-            attach,
-            csrf_token,
-            tab,
-            width,
-            height,
-        },
         Commands::Steer { action } => StatefulCommand::Steer { action },
         Commands::Alerts { severity, program } => StatefulCommand::Alerts { severity, program },
         Commands::Footprint { fixture } => StatefulCommand::Footprint { fixture },
@@ -1082,9 +1155,28 @@ pub async fn execute_cli(cli: Cli) -> Result<ExitCode> {
         },
     };
 
-    let cfg = resolve_config(&globals)?;
-    let state = DaemonState::open(cfg).await?;
-    let res = execute_stateful_command(state.clone(), stateful, json_out, no_color).await;
+    let mut cfg = resolve_config(&globals)?;
+    if matches!(
+        stateful,
+        StatefulCommand::Run {
+            authorized_active: true,
+            ..
+        } | StatefulCommand::Daemon {
+            authorized_active: true,
+            ..
+        }
+    ) {
+        cfg.runtime.enable_active_scanners = true;
+        cfg.validate()?;
+    }
+    let state = Box::pin(DaemonState::open(cfg)).await?;
+    let res = Box::pin(execute_stateful_command(
+        state.clone(),
+        stateful,
+        json_out,
+        no_color,
+    ))
+    .await;
     let _ = state.graceful_shutdown().await;
     res
 }
@@ -1120,25 +1212,19 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-fn read_regular_utf8_bounded(path: &Path, label: &str) -> Result<String> {
-    let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("failed to inspect {label} `{}`", path.display()))?;
-    if !meta.file_type().is_file() {
-        bail!("{label} path `{}` must be a regular file", path.display());
-    }
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("failed to open {label} `{}`", path.display()))?;
-    let mut raw_bytes = Vec::new();
-    file.take((MAX_EVIDENCE_FILE_BYTES as u64) + 1)
-        .read_to_end(&mut raw_bytes)?;
-    if raw_bytes.len() > MAX_EVIDENCE_FILE_BYTES {
-        bail!(
-            "{label} `{}` exceeds {MAX_EVIDENCE_FILE_BYTES} byte limit",
-            path.display()
+fn warn_if_csrf_token_set(csrf_token: Option<&str>) -> bool {
+    if csrf_token.is_some() {
+        warn!(
+            "passing --csrf-token on CLI argv exposes the token in /proc/<pid>/cmdline; prefer LODESTONE_UI_CSRF env var or automatic ui-session.csrf file"
         );
+        true
+    } else {
+        false
     }
-    String::from_utf8(raw_bytes)
-        .with_context(|| format!("{label} `{}` is not valid UTF-8", path.display()))
+}
+
+fn read_regular_utf8_bounded(path: &Path, label: &str) -> Result<String> {
+    crate::config::read_regular_file_utf8_bounded(path, MAX_EVIDENCE_FILE_BYTES, label)
 }
 
 async fn execute_stateful_command(
@@ -1148,50 +1234,6 @@ async fn execute_stateful_command(
     no_color: bool,
 ) -> Result<ExitCode> {
     match command {
-        StatefulCommand::Doctor => {
-            let report = state.doctor_report().await;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                let pd_ready = report
-                    .recon_binaries
-                    .values()
-                    .filter(|s| matches!(s, lodestone_core::AdapterStatus::Ready { .. }))
-                    .count();
-                let eco_ready = report
-                    .ecosystem
-                    .tools
-                    .values()
-                    .filter(|s| matches!(s, lodestone_core::AdapterStatus::Ready { .. }))
-                    .count();
-                println!(
-                    "LODESTONE v{} Doctor (profile={}, shard={}/{})",
-                    report.version,
-                    pod_profile_slug(report.pod_budget.profile),
-                    report.shard_index,
-                    report.shard_total
-                );
-                println!(
-                    "  Recon Binaries Ready : {}/{}",
-                    pd_ready,
-                    report.recon_binaries.len()
-                );
-                println!(
-                    "  Sibling Tools Ready  : {}/{}",
-                    eco_ready,
-                    report.ecosystem.tools.len()
-                );
-                println!(
-                    "  Watchdog RAM Usage   : {:.1}% ({:?})",
-                    report.watchdog.usage_pct, report.watchdog.pressure
-                );
-                println!(
-                    "  Zero Auto-Submit     : {}",
-                    report.zero_auto_submission_enforced
-                );
-            }
-            Ok(ExitCode::SUCCESS)
-        }
         StatefulCommand::Scope { action } => match action {
             ScopeCommands::Sync { offline_only } => {
                 let summary = state.sync_scopes(offline_only).await?;
@@ -1209,7 +1251,8 @@ async fn execute_stateful_command(
             ScopeCommands::Eval { target, action } => {
                 let act: ScopeAction = action.into();
                 let progs = state.store.list_programs().await?;
-                let ast = CompiledScopeAst::from_programs(&progs);
+                let ast = CompiledScopeAst::from_programs(&progs)
+                    .with_allow_loopback_sim(state.config.runtime.allow_loopback_sim);
                 let cand = if starts_with_http_scheme(&target) {
                     ScopeCandidate::Url { url: target }
                 } else if let Ok(ip) = target.parse() {
@@ -1287,10 +1330,13 @@ async fn execute_stateful_command(
             }
             Ok(ExitCode::SUCCESS)
         }
-        StatefulCommand::Run { cycles } => {
+        StatefulCommand::Run {
+            cycles,
+            authorized_active: _,
+        } => {
             let mut summaries = Vec::new();
             for _ in 0..cycles.max(1) {
-                summaries.push(state.run_single_cycle().await?);
+                summaries.push(Box::pin(state.run_single_cycle()).await?);
             }
             print_value(&summaries, json_out)?;
             Ok(ExitCode::SUCCESS)
@@ -1298,14 +1344,15 @@ async fn execute_stateful_command(
         StatefulCommand::Daemon {
             with_ui,
             max_cycles,
+            authorized_active: _,
         } => {
             let ui_handle = if with_ui {
-                let h = start_ui_server(
+                let h = Box::pin(start_ui_server(
                     state.clone(),
                     &state.config.runtime.ui_bind,
                     state.config.runtime.ui_read_only,
                     state.cancel.clone(),
-                )
+                ))
                 .await?;
                 eprintln!(
                     "LODESTONE local dashboard listening on http://{}",
@@ -1350,18 +1397,18 @@ async fn execute_stateful_command(
                     && !sync_interval.is_zero()
                     && last_sync.elapsed() >= sync_interval
                 {
-                    if let Err(err) = state.sync_scopes(false).await {
+                    if let Err(err) = Box::pin(state.sync_scopes(false)).await {
                         warn!(error = %err, "periodic daemon scope sync failed; will retry next window");
                     }
                     if state.config.scope.enable_chaos_public {
-                        if let Err(err) = state.sync_chaos(false, None).await {
+                        if let Err(err) = Box::pin(state.sync_chaos(false, None)).await {
                             warn!(error = %err, "periodic daemon Chaos sync failed; will retry next window");
                         }
                     }
                     last_sync = tokio::time::Instant::now();
                 }
 
-                let sleep_for = match state.run_single_cycle().await {
+                let sleep_for = match Box::pin(state.run_single_cycle()).await {
                     Ok(_) => {
                         error_backoff_secs = 1;
                         completed = completed.saturating_add(1);
@@ -1507,7 +1554,7 @@ async fn execute_stateful_command(
                     let fkey = args.finding_key.as_deref().ok_or_else(|| {
                         anyhow::anyhow!("--finding-key is required for --format cvd")
                     })?;
-                    let pkg = state.prepare_cvd_draft(fkey, &args.out).await?;
+                    let pkg = Box::pin(state.prepare_cvd_draft(fkey, &args.out)).await?;
                     print_value(&pkg, json_out)?;
                     Ok(ExitCode::SUCCESS)
                 }
@@ -1517,7 +1564,7 @@ async fn execute_stateful_command(
             let addr = bind.unwrap_or_else(|| state.config.runtime.ui_bind.clone());
             let ro = read_only || state.config.runtime.ui_read_only;
             let cancel = CancellationToken::new();
-            let handle = start_ui_server(state.clone(), &addr, ro, cancel).await?;
+            let handle = Box::pin(start_ui_server(state.clone(), &addr, ro, cancel)).await?;
             eprintln!(
                 "LODESTONE local dashboard listening on http://{} (read_only={})",
                 handle.local_addr(),
@@ -1547,7 +1594,7 @@ async fn execute_stateful_command(
                 width,
                 height,
             };
-            run_tui(state, opts).await?;
+            Box::pin(run_tui(state, opts)).await?;
             Ok(ExitCode::SUCCESS)
         }
         StatefulCommand::Steer { action } => {
@@ -1569,14 +1616,21 @@ async fn execute_stateful_command(
                     multiplier,
                     pin_fast_lane,
                     reason,
-                } => (
-                    SteeringAction::BoostPriority {
-                        program_id: program,
-                        multiplier,
-                        pin_fast_lane,
-                    },
-                    reason,
-                ),
+                } => {
+                    if !multiplier.is_finite() || multiplier <= 0.0 || multiplier > 4.0 {
+                        bail!(
+                            "invalid --multiplier `{multiplier}`: must be finite and in (0.0, 4.0] (no silent clamping)"
+                        );
+                    }
+                    (
+                        SteeringAction::BoostPriority {
+                            program_id: program,
+                            multiplier,
+                            pin_fast_lane,
+                        },
+                        reason,
+                    )
+                }
                 SteerCommands::Unstick {
                     program,
                     no_requeue_dead_letters,
@@ -1594,13 +1648,20 @@ async fn execute_stateful_command(
                     program,
                     max_rps,
                     reason,
-                } => (
-                    SteeringAction::SetRpsCap {
-                        program_id: program,
-                        max_rps,
-                    },
-                    reason,
-                ),
+                } => {
+                    if !max_rps.is_finite() || max_rps <= 0.0 {
+                        bail!(
+                            "invalid --max-rps `{max_rps}`: must be finite and > 0.0 (no silent clamping)"
+                        );
+                    }
+                    (
+                        SteeringAction::SetRpsCap {
+                            program_id: program,
+                            max_rps,
+                        },
+                        reason,
+                    )
+                }
                 SteerCommands::Focus {
                     program,
                     mode,
@@ -1632,16 +1693,23 @@ async fn execute_stateful_command(
                     labels,
                     expires_at_unix,
                     reason,
-                } => (
-                    SteeringAction::MarkTestAccountsProvisioned {
-                        program_id: program,
-                        asset_canonical: asset,
-                        role_count: roles,
-                        role_labels: labels,
-                        expires_at_unix,
-                    },
-                    reason,
-                ),
+                } => {
+                    if roles > 2 {
+                        bail!(
+                            "invalid --roles `{roles}`: must be in 0..=2 (max dual-role non-secret slots; no silent clamping)"
+                        );
+                    }
+                    (
+                        SteeringAction::MarkTestAccountsProvisioned {
+                            program_id: program,
+                            asset_canonical: asset,
+                            role_count: roles,
+                            role_labels: labels,
+                            expires_at_unix,
+                        },
+                        reason,
+                    )
+                }
                 SteerCommands::Pivot {
                     program,
                     source_id,
@@ -1661,13 +1729,12 @@ async fn execute_stateful_command(
                     Some(reason),
                 ),
             };
-            let outcome = state
-                .apply_steering(SteeringCommand {
-                    actor: "cli".to_owned(),
-                    action: steering_action,
-                    reason,
-                })
-                .await?;
+            let outcome = Box::pin(state.apply_steering(SteeringCommand {
+                actor: "cli".to_owned(),
+                action: steering_action,
+                reason,
+            }))
+            .await?;
             let accepted = outcome.accepted;
             print_value(&outcome, json_out)?;
             Ok(if accepted {
@@ -1678,7 +1745,7 @@ async fn execute_stateful_command(
         }
         StatefulCommand::Alerts { severity, program } => {
             let sev_filter: Option<AlertSeverity> = severity.map(Into::into);
-            let mut alerts = state.alerts_snapshot().await?;
+            let mut alerts = Box::pin(state.alerts_snapshot()).await?;
             if let Some(sev) = sev_filter {
                 alerts.retain(|a| a.severity == sev);
             }
@@ -1795,7 +1862,7 @@ async fn execute_stateful_command(
                 CliMcpProfile::Full => McpProfile::Full,
             };
             let mut srv = McpServer::new(state, mcp_prof, workspace_root);
-            srv.run_stdio().await?;
+            Box::pin(srv.run_stdio()).await?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -1813,16 +1880,28 @@ fn print_value<T: serde::Serialize>(val: &T, json_out: bool) -> Result<()> {
 
 /// Utility helper comparing two scope JSON snapshot files offline (used in CLI tests).
 ///
+/// Reads both files strictly via `crate::config::read_regular_file_utf8_bounded`
+/// (`O_NOFOLLOW | O_NONBLOCK` + open-fd `fstat` + bounded `16 MiB` limit).
+///
 /// # Errors
-/// Returns an error if either file cannot be parsed as a [`lodestone_core::ProgramRecord`].
+/// Returns an error if either file is non-regular/symlink/FIFO/oversized or cannot be parsed as a
+/// [`lodestone_core::ProgramRecord`].
 pub fn diff_program_files(
     old_path: &Path,
     new_path: &Path,
 ) -> Result<Vec<lodestone_core::DeltaEvent>> {
-    let old: lodestone_core::ProgramRecord =
-        serde_json::from_str(&std::fs::read_to_string(old_path)?)?;
-    let new: lodestone_core::ProgramRecord =
-        serde_json::from_str(&std::fs::read_to_string(new_path)?)?;
+    let old_raw = crate::config::read_regular_file_utf8_bounded(
+        old_path,
+        MAX_EVIDENCE_FILE_BYTES,
+        "old scope snapshot",
+    )?;
+    let new_raw = crate::config::read_regular_file_utf8_bounded(
+        new_path,
+        MAX_EVIDENCE_FILE_BYTES,
+        "new scope snapshot",
+    )?;
+    let old: lodestone_core::ProgramRecord = serde_json::from_str(&old_raw)?;
+    let new: lodestone_core::ProgramRecord = serde_json::from_str(&new_raw)?;
     Ok(diff_program_records(
         Some(&old),
         &new,
@@ -1884,6 +1963,182 @@ mod tests {
                 Cli::try_parse_from(&argv).is_ok(),
                 "failed to parse CLI argv {argv:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_focus_modes_colored_demo_config_workers_and_edge_commands() {
+        assert_eq!(ProgramFocusMode::from(CliFocusMode::All), ProgramFocusMode::All);
+        assert_eq!(
+            ProgramFocusMode::from(CliFocusMode::RareCornersFirst),
+            ProgramFocusMode::RareCornersFirst
+        );
+        assert_eq!(
+            ProgramFocusMode::from(CliFocusMode::FreshDeltasOnly),
+            ProgramFocusMode::FreshDeltasOnly
+        );
+        assert_eq!(
+            ProgramFocusMode::from(CliFocusMode::CredentialedOnly),
+            ProgramFocusMode::CredentialedOnly
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("lodestone.toml");
+        let mut cfg = LodestoneConfig::for_profile(lodestone_core::PodProfile::Standard4Gb);
+        cfg.data_dir = dir.path().join("data");
+        std::fs::write(&cfg_path, cfg.to_toml_string().expect("toml")).expect("write cfg");
+
+        let cli_with_cfg = Cli::try_parse_from([
+            "lodestone",
+            "--config",
+            cfg_path.to_str().expect("str"),
+            "bench",
+        ])
+        .expect("parse");
+        assert_eq!(
+            resolve_worker_threads_for_cli(&cli_with_cfg),
+            lodestone_core::PodProfile::Standard4Gb
+                .budget()
+                .tokio_worker_threads
+        );
+
+        // Colored non-JSON Demo output path (`L942-945`)
+        let demo_dir = dir.path().join("demo-out");
+        let demo_cli = Cli::try_parse_from([
+            "lodestone",
+            "--data-dir",
+            cfg.data_dir.to_str().expect("str"),
+            "demo",
+            "--out-dir",
+            demo_dir.to_str().expect("str"),
+        ])
+        .expect("parse demo");
+        assert_eq!(
+            execute_cli(demo_cli).await.expect("demo ok"),
+            ExitCode::SUCCESS
+        );
+
+        // Footprint invalid fixture JSON error path
+        let bad_fp = dir.path().join("bad-fp.json");
+        std::fs::write(&bad_fp, "{not-an-array").expect("write");
+        let fp_cli = Cli::try_parse_from([
+            "lodestone",
+            "--data-dir",
+            cfg.data_dir.to_str().expect("str"),
+            "footprint",
+            "--fixture",
+            bad_fp.to_str().expect("str"),
+        ])
+        .expect("parse fp");
+        assert!(execute_cli(fp_cli).await.is_err());
+
+        // Collision --program + --hypothesis-id path (errors cleanly when hypothesis absent)
+        let coll_cli = Cli::try_parse_from([
+            "lodestone",
+            "--data-dir",
+            cfg.data_dir.to_str().expect("str"),
+            "collision",
+            "--program",
+            "hackerone:acme",
+            "--hypothesis-id",
+            "hyp_missing",
+        ])
+        .expect("parse coll");
+        let _ = execute_cli(coll_cli).await;
+    }
+
+    #[tokio::test]
+    async fn cli_diff_program_files_bounded_reader_and_csrf_token_warning() {
+        // 1. --csrf-token warning triggers unconditionally whenever csrf_token is Some,
+        //    including on `lodestone tui --once --plain --csrf-token ...` WITHOUT `--attach`.
+        assert!(!warn_if_csrf_token_set(None));
+        let synth_csrf = ["dead", "beef", "0123456789abcdef"].concat();
+        assert!(warn_if_csrf_token_set(Some(&synth_csrf)));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let tui_cli = Cli::try_parse_from([
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().expect("str"),
+            "tui",
+            "--once",
+            "--plain",
+            "--csrf-token",
+            &synth_csrf,
+        ])
+        .expect("parse tui without attach");
+        assert_eq!(
+            execute_cli(tui_cli).await.expect("tui once ok"),
+            ExitCode::SUCCESS
+        );
+
+        // 2. diff_program_files reads valid snapshots and rejects oversized, symlinks, and FIFOs.
+        let now = lodestone_core::now_unix_secs();
+        let make_prog = |domain: &str| {
+            let kind = lodestone_core::AssetKind::ApexDomain {
+                domain: domain.into(),
+            };
+            let mut rec = lodestone_core::ProgramRecord {
+                program_id: "hackerone:diff-test".into(),
+                platform: lodestone_core::Platform::HackerOne,
+                name: "Diff Test".into(),
+                url: "https://hackerone.com/diff-test".into(),
+                active: true,
+                offers_bounty: true,
+                managed: true,
+                policy: lodestone_core::ProgramPolicy::default(),
+                payout_table: lodestone_core::PayoutTable::default(),
+                includes: vec![lodestone_core::ScopeRule {
+                    rule_id: lodestone_scope::compute_rule_id(&kind, domain, false),
+                    raw_identifier: domain.into(),
+                    kind,
+                    canonical: domain.into(),
+                    is_exclusion: false,
+                    eligible_for_bounty: true,
+                    eligible_for_submission: true,
+                    max_severity: None,
+                    instruction: None,
+                }],
+                excludes: Vec::new(),
+                scope_blake3: String::new(),
+                policy_blake3: String::new(),
+                fetched_at_unix: now,
+            };
+            lodestone_scope::finalize_program_record(&mut rec).expect("finalize");
+            rec
+        };
+        let old_path = dir.path().join("old.json");
+        let new_path = dir.path().join("new.json");
+        std::fs::write(&old_path, serde_json::to_vec(&make_prog("a.example.test")).unwrap())
+            .unwrap();
+        std::fs::write(&new_path, serde_json::to_vec(&make_prog("b.example.test")).unwrap())
+            .unwrap();
+        let deltas = diff_program_files(&old_path, &new_path).expect("diff ok");
+        assert!(!deltas.is_empty());
+
+        let huge = dir.path().join("huge.json");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len((MAX_EVIDENCE_FILE_BYTES as u64) + 32).unwrap();
+        drop(f);
+        assert!(diff_program_files(&huge, &new_path).is_err());
+        assert!(diff_program_files(&old_path, &huge).is_err());
+
+        #[cfg(unix)]
+        {
+            let sym = dir.path().join("sym.json");
+            std::os::unix::fs::symlink(&old_path, &sym).unwrap();
+            assert!(diff_program_files(&sym, &new_path).is_err());
+            assert!(diff_program_files(&old_path, &sym).is_err());
+
+            let fifo = dir.path().join("pipe.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success());
+            assert!(diff_program_files(&fifo, &new_path).is_err());
+            assert!(diff_program_files(&old_path, &fifo).is_err());
         }
     }
 }

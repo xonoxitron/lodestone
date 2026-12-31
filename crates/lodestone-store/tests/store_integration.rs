@@ -5126,22 +5126,28 @@ async fn explain_query_plan_verifies_zero_full_scans_and_zero_temp_btrees_on_all
         (
             "list_work_units_program_status",
             "SELECT work_id FROM work_units WHERE program_id = 'p' AND status = 'queued' \
-             ORDER BY priority_score DESC, created_at_unix ASC LIMIT 50",
+             ORDER BY priority_score DESC, created_at_unix ASC, work_id ASC LIMIT 50",
         ),
         (
             "list_work_units_program",
             "SELECT work_id FROM work_units WHERE program_id = 'p' \
-             ORDER BY priority_score DESC, created_at_unix ASC LIMIT 50",
+             ORDER BY priority_score DESC, created_at_unix ASC, work_id ASC LIMIT 50",
         ),
         (
             "list_work_units_status",
             "SELECT work_id FROM work_units WHERE status = 'queued' \
-             ORDER BY priority_score DESC, created_at_unix ASC LIMIT 50",
+             ORDER BY priority_score DESC, created_at_unix ASC, work_id ASC LIMIT 50",
         ),
         (
             "list_work_units_all",
             "SELECT work_id FROM work_units \
-             ORDER BY priority_score DESC, created_at_unix ASC LIMIT 50",
+             ORDER BY priority_score DESC, created_at_unix ASC, work_id ASC LIMIT 50",
+        ),
+        (
+            "cancel_scope_work_program_asset_status",
+            "SELECT work_id FROM work_units \
+             WHERE program_id = 'p' AND asset_id = 'a-0-0.test' \
+               AND status IN ('queued', 'leased', 'running')",
         ),
         (
             "list_findings_program_status",
@@ -5232,6 +5238,23 @@ async fn explain_query_plan_verifies_zero_full_scans_and_zero_temp_btrees_on_all
             "list_graph_nodes_all",
             "SELECT node_id FROM graph_nodes WHERE program_id = 'p' \
              ORDER BY scope_distance ASC, node_id ASC",
+        ),
+        (
+            "list_graph_edges_join",
+            "SELECT e.src_node_id, e.dst_node_id, e.relation, e.weight_millis \
+             FROM graph_edges e \
+             WHERE e.src_node_id IN ( \
+                 SELECT n.node_id FROM graph_nodes n WHERE n.program_id = 'p' \
+             ) \
+             ORDER BY e.src_node_id ASC, e.dst_node_id ASC, e.relation ASC",
+        ),
+        (
+            "list_hypothesis_edges_union_all",
+            "SELECT parent_hypothesis_id, child_hypothesis_id, relation, created_at, updated_at \
+             FROM hypothesis_edges WHERE parent_hypothesis_id = 'h1' \
+             UNION ALL \
+             SELECT parent_hypothesis_id, child_hypothesis_id, relation, created_at, updated_at \
+             FROM hypothesis_edges WHERE child_hypothesis_id = 'h1' AND parent_hypothesis_id != 'h1'",
         ),
         (
             "list_stack_cwe_priors",
@@ -5938,4 +5961,747 @@ async fn drop_store_on_multithread_tokio_runtime_does_not_panic_and_flushes() {
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].audit_id, "aud_mt_drop");
     reopened.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_checkpoint_never_starves_under_sustained_concurrent_write_storm() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("wal_storm.db");
+    let cfg = StoreConfig::new(db_path.clone(), PodProfile::Small2Gb)
+        .with_checkpoint_interval(Duration::from_millis(80))
+        .with_wal_truncate_threshold_bytes(2 * 1024 * 1024)
+        .with_batch_max_ops(32)
+        .with_batch_flush_interval(Duration::from_millis(10));
+    let store = LodestoneStore::open(cfg).expect("open storm store");
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for worker_idx in 0..4_usize {
+        let s = store.clone();
+        let stop_flag = stop.clone();
+        handles.push(tokio::spawn(async move {
+            let mut seq = 0_u64;
+            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                seq += 1;
+                let canon = format!("storm-{worker_idx}-{seq}.acme.test");
+                let asset = AssetRecord {
+                    asset_id: AssetRecord::deterministic_id("hackerone:storm", &canon),
+                    program_id: "hackerone:storm".into(),
+                    canonical_value: canon,
+                    asset_kind: "fqdn".into(),
+                    scope_distance: 0,
+                    hop_depth: 0,
+                    active: true,
+                    first_seen_at: 1_700_000_000,
+                    last_seen_at: 1_700_000_000 + seq as i64,
+                    metadata_json: format!(r#"{{"pad":"{}"}}"#, "x".repeat(256)),
+                    updated_at: 1_700_000_000 + seq as i64,
+                };
+                if seq % 2 == 0 {
+                    s.upsert_asset(asset).await.expect("imm upsert");
+                } else {
+                    s.enqueue_asset_upsert(asset).await.expect("batched upsert");
+                }
+            }
+            seq
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut total_ops = 0_u64;
+    for h in handles {
+        total_ops += h.await.expect("writer join");
+    }
+    assert!(total_ops > 100, "storm should drive substantial writes");
+
+    let m = store.metrics();
+    assert!(
+        m.wal_checkpoints_passive >= 1,
+        "periodic WAL checkpoint MUST NOT be starved by sustained write storms (metrics={m:?})"
+    );
+    assert_eq!(m.sqlite_busy_errors, 0);
+
+    let wal_path = {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push("-wal");
+        std::path::PathBuf::from(os)
+    };
+    let wal_bytes = std::fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+    assert!(
+        wal_bytes < 32 * 1024 * 1024,
+        "WAL file must remain bounded well below 32 MiB (got {wal_bytes} bytes)"
+    );
+    store.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn bulk_upsert_assets_handles_pk_collision_and_coalesced_bandit_batch_recomputes_once() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = LodestoneStore::open(
+        StoreConfig::new(dir.path().join("bulk_assets.db"), PodProfile::Small2Gb)
+            .with_batch_max_ops(128)
+            .with_batch_flush_interval(Duration::from_secs(10)),
+    )
+    .expect("open");
+
+    let pid = "hackerone:bulk";
+    let mut batch: Vec<AssetRecord> = (0..500_i64)
+        .map(|i| {
+            let canon = format!("sub-{i}.bulk.test");
+            AssetRecord {
+                asset_id: AssetRecord::deterministic_id(pid, &canon),
+                program_id: pid.into(),
+                canonical_value: canon,
+                asset_kind: "fqdn".into(),
+                scope_distance: 1,
+                hop_depth: 1,
+                active: true,
+                first_seen_at: 2_000,
+                last_seen_at: 2_000 + i,
+                metadata_json: "{}".into(),
+                updated_at: 2_000 + i,
+            }
+        })
+        .collect();
+    // Re-upsert sub-0 with earlier first_seen_at, later last_seen_at, and closer scope_distance.
+    batch.push(AssetRecord {
+        asset_id: String::new(),
+        program_id: pid.into(),
+        canonical_value: "sub-0.bulk.test".into(),
+        asset_kind: "fqdn".into(),
+        scope_distance: 0,
+        hop_depth: 0,
+        active: true,
+        first_seen_at: 1_500,
+        last_seen_at: 9_999,
+        metadata_json: r#"{"updated":true}"#.into(),
+        updated_at: 9_999,
+    });
+    // Trigger foreign PK collision: supply sub-1's asset_id on a brand new canonical_value.
+    let colliding_id = AssetRecord::deterministic_id(pid, "sub-1.bulk.test");
+    batch.push(AssetRecord {
+        asset_id: colliding_id.clone(),
+        program_id: pid.into(),
+        canonical_value: "collider.bulk.test".into(),
+        asset_kind: "fqdn".into(),
+        scope_distance: 0,
+        hop_depth: 0,
+        active: true,
+        first_seen_at: 3_000,
+        last_seen_at: 3_000,
+        metadata_json: "{}".into(),
+        updated_at: 3_000,
+    });
+
+    let upserted = store.upsert_assets(batch).await.expect("bulk upsert");
+    assert_eq!(upserted, 502);
+    assert_eq!(store.upsert_assets(vec![]).await.expect("empty bulk"), 0);
+
+    let sub0 = store
+        .get_asset(pid, "sub-0.bulk.test")
+        .await
+        .expect("get sub0")
+        .expect("exists");
+    assert_eq!(sub0.first_seen_at, 1_500);
+    assert_eq!(sub0.last_seen_at, 9_999);
+    assert_eq!(sub0.scope_distance, 0);
+
+    let collider = store
+        .get_asset(pid, "collider.bulk.test")
+        .await
+        .expect("get collider")
+        .expect("exists");
+    assert_ne!(collider.asset_id, colliding_id);
+    assert_eq!(
+        collider.asset_id,
+        AssetRecord::deterministic_id(pid, "collider.bulk.test")
+    );
+
+    // Enqueue 64 bandit deltas across 2 keys inside one batch; coalesced recompute must yield
+    // exact totals in a single flush!
+    for i in 0..64_u64 {
+        let key = if i % 2 == 0 {
+            "arm:alpha"
+        } else {
+            "arm:beta"
+        };
+        store
+            .enqueue_bandit_update(BanditShardDelta {
+                bandit_key: key.into(),
+                alpha_delta: 1.5,
+                beta_delta: 0.5,
+                pulls_delta: 1,
+                reward_delta: 2.0,
+                lints_a_delta: vec![1.0, 2.0, 3.0],
+                lints_b_delta: vec![0.25, 0.5],
+                updated_at: 1_700_000_000 + i as i64,
+            })
+            .await
+            .expect("enqueue bandit");
+    }
+    let flushed = store.flush_batched().await.expect("flush bandit batch");
+    assert_eq!(flushed, 64);
+
+    for key in ["arm:alpha", "arm:beta"] {
+        let st = store
+            .get_bandit_state(key)
+            .await
+            .expect("get bandit")
+            .expect("exists");
+        assert_eq!(st.pulls, 32);
+        assert!((st.alpha - 48.0).abs() < 1e-9);
+        assert!((st.beta - 16.0).abs() < 1e-9);
+        assert!((st.reward_sum - 64.0).abs() < 1e-9);
+        assert_eq!(st.lints_a, vec![32.0, 64.0, 96.0]);
+        assert_eq!(st.lints_b, vec![8.0, 16.0]);
+    }
+    store.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn scope_revocation_cancels_scheme_case_matrix_bare_host_wildcard_url_glob_and_cidr() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = LodestoneStore::open(StoreConfig::new(
+        dir.path().join("revocation_complete.db"),
+        PodProfile::Small2Gb,
+    ))
+    .expect("open");
+
+    let pid = "hackerone:revcomplete";
+    let initial = sample_program(
+        pid,
+        vec![sample_rule(
+            "inc_wild",
+            "*.acme.test",
+            AssetKind::WildcardDomain {
+                base_domain: "acme.test".into(),
+                include_apex: true,
+            },
+            "*.acme.test",
+            false,
+        )],
+        vec![],
+        1_000,
+    );
+    store
+        .scope_snapshot_swap(initial.clone(), vec![], vec![])
+        .await
+        .expect("seed prog");
+
+    let targets = [
+        ("wu_http_admin", "http://api.acme.test/admin"),
+        ("wu_upper_admin", "https://api.acme.test/ADMIN/users"),
+        ("wu_matrix_admin", "https://api.acme.test/admin;jsessionid=1/x"),
+        ("wu_bare_root", "root-excl.acme.test"),
+        ("wu_wild_url", "https://sub.wild.test/admin/panel"),
+        ("wu_glob_host", "https://staging-eu.acme.test/v1"),
+        ("wu_psl_wild", "acme.github.io"),
+        ("wu_cidr_ip", "http://203.0.113.42:8080/health"),
+        // Controls that MUST stay queued:
+        ("wu_keep_administrator", "https://api.acme.test/administrator"),
+        ("wu_keep_public", "https://api.acme.test/public"),
+        ("wu_keep_prod", "https://prod-eu.acme.test/v1"),
+    ];
+    let units: Vec<WorkUnit> = targets
+        .iter()
+        .enumerate()
+        .map(|(idx, (wid, target))| {
+            let mut wu = sample_work_unit(wid, pid, target, 100.0 - idx as f64, 1_000);
+            if *wid == "wu_matrix_admin" {
+                wu.status = WorkUnitStatus::PausedBackoff;
+                wu.resume_at_unix = Some(9_999);
+            }
+            wu
+        })
+        .collect();
+    store.enqueue_work_units(units).await.expect("enqueue");
+    // Lease `wu_http_admin` so we prove leased units cancel too!
+    let leased = store
+        .lease_next_work_unit_at("w1", 60, 1_000)
+        .await
+        .expect("lease")
+        .expect("u");
+    assert_eq!(leased.work_id, "wu_http_admin");
+
+    let mut updated = initial;
+    updated.fetched_at_unix = 2_000;
+    updated.excludes = vec![
+        sample_rule(
+            "ex_admin_url",
+            "https://api.acme.test/admin",
+            AssetKind::UrlPrefix {
+                scheme: Some("https".into()),
+                host: "api.acme.test".into(),
+                port: None,
+                path_prefix: "/admin".into(),
+            },
+            "https://api.acme.test/admin",
+            true,
+        ),
+        sample_rule(
+            "ex_root_url",
+            "https://root-excl.acme.test/",
+            AssetKind::UrlPrefix {
+                scheme: Some("https".into()),
+                host: "root-excl.acme.test".into(),
+                port: None,
+                path_prefix: "/".into(),
+            },
+            "https://root-excl.acme.test/",
+            true,
+        ),
+        sample_rule(
+            "ex_wild_url",
+            "https://*.wild.test/admin",
+            AssetKind::UnsupportedManual {
+                raw_type: "url".into(),
+            },
+            "https://*.wild.test/admin",
+            true,
+        ),
+        sample_rule(
+            "ex_glob",
+            "staging-*.acme.test",
+            AssetKind::UnsupportedManual {
+                raw_type: "wildcard".into(),
+            },
+            "staging-*.acme.test",
+            true,
+        ),
+        sample_rule(
+            "ex_psl",
+            "*.github.io",
+            AssetKind::UnsupportedManual {
+                raw_type: "wildcard".into(),
+            },
+            "*.github.io",
+            true,
+        ),
+        sample_rule(
+            "ex_cidr",
+            "203.0.113.0/24",
+            AssetKind::Cidr {
+                network: "203.0.113.0/24".into(),
+            },
+            "203.0.113.0/24",
+            true,
+        ),
+    ];
+
+    let swap = store
+        .scope_snapshot_swap(updated, vec![], vec![])
+        .await
+        .expect("swap");
+    assert_eq!(swap.work_units_cancelled, 8);
+
+    for cancelled_id in [
+        "wu_http_admin",
+        "wu_upper_admin",
+        "wu_matrix_admin",
+        "wu_bare_root",
+        "wu_wild_url",
+        "wu_glob_host",
+        "wu_psl_wild",
+        "wu_cidr_ip",
+    ] {
+        let wu = store
+            .get_work_unit(cancelled_id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(
+            wu.status,
+            WorkUnitStatus::CancelledScopeRevoked,
+            "work unit `{cancelled_id}` MUST be cancelled"
+        );
+    }
+    for kept_id in ["wu_keep_administrator", "wu_keep_public", "wu_keep_prod"] {
+        let wu = store
+            .get_work_unit(kept_id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(
+            wu.status,
+            WorkUnitStatus::Queued,
+            "control work unit `{kept_id}` MUST remain queued"
+        );
+    }
+
+    // Also verify direct `cancel_scope_work` with wildcard-URL and host-glob keys!
+    let c1 = store
+        .cancel_scope_work(pid, Some("https://*.acme.test/public"))
+        .await
+        .expect("cancel wild url");
+    assert_eq!(c1, 1);
+    let c2 = store
+        .cancel_scope_work(pid, Some("prod-*.acme.test"))
+        .await
+        .expect("cancel glob");
+    assert_eq!(c2, 1);
+    assert_eq!(
+        store
+            .get_work_unit("wu_keep_administrator")
+            .await
+            .expect("get")
+            .expect("exists")
+            .status,
+        WorkUnitStatus::Queued
+    );
+    store.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn full_15_table_crdt_export_since_to_import_bundle_and_not_found_errors() {
+    let dir = TempDir::new().expect("tempdir");
+    let s0_cfg = ShardConfig::new(0, 2).expect("0/2");
+    let s1_cfg = ShardConfig::new(1, 2).expect("1/2");
+    let sk0 = SigningKey::from_bytes(&[0xb7_u8; 32]);
+
+    let s0 = LodestoneStore::open(
+        StoreConfig::new(dir.path().join("all15_s0.db"), PodProfile::Small2Gb).with_shard(s0_cfg),
+    )
+    .expect("open s0");
+    let s1 = LodestoneStore::open(
+        StoreConfig::new(dir.path().join("all15_s1.db"), PodProfile::Small2Gb).with_shard(s1_cfg),
+    )
+    .expect("open s1");
+
+    let pid = "hackerone:e2e15";
+    let aid = AssetRecord::deterministic_id(pid, "app.e2e15.test");
+
+    // Seed ALL 15 syncable CRDT tables on shard 0:
+    // 1. programs
+    s0.scope_snapshot_swap(sample_program(pid, vec![], vec![], 1_700_000_000), vec![], vec![])
+        .await
+        .expect("1. program");
+    // 2. assets
+    s0.upsert_asset(AssetRecord {
+        asset_id: aid.clone(),
+        program_id: pid.into(),
+        canonical_value: "app.e2e15.test".into(),
+        asset_kind: "fqdn".into(),
+        scope_distance: 0,
+        hop_depth: 0,
+        active: true,
+        first_seen_at: 1_700_000_001,
+        last_seen_at: 1_700_000_010,
+        metadata_json: r#"{"tls":"1.3"}"#.into(),
+        updated_at: 1_700_000_010,
+    })
+    .await
+    .expect("2. asset");
+    // 3. asset_snapshots
+    s0.enqueue_asset_snapshot(AssetSnapshot {
+        snapshot_id: "as_e2e15".into(),
+        program_id: pid.into(),
+        asset_id: aid.clone(),
+        stage: Stage::HttpTlsFingerprint,
+        content_blake3: blake3_hex(b"as_e2e15"),
+        snapshot_json: r#"{"status":200}"#.into(),
+        observed_at: 1_700_000_011,
+        updated_at: 1_700_000_011,
+    })
+    .await
+    .expect("3. asset_snapshot");
+    // 4. artifact_snapshots
+    s0.enqueue_artifact_snapshot(ArtifactSnapshot {
+        snapshot_id: "art_e2e15".into(),
+        program_id: pid.into(),
+        origin: "https://app.e2e15.test".into(),
+        artifact_kind: "openapi".into(),
+        content_blake3: blake3_hex(b"art_e2e15"),
+        previous_blake3: None,
+        diff_summary_json: r#"{"routes":3}"#.into(),
+        captured_at: 1_700_000_012,
+        updated_at: 1_700_000_012,
+    })
+    .await
+    .expect("4. artifact_snapshot");
+    // 5. stage_watermarks
+    s0.enqueue_stage_watermark(StageWatermark {
+        program_id: pid.into(),
+        asset_id: aid.clone(),
+        stage: Stage::PassiveRecon,
+        content_blake3: blake3_hex(b"wm_e2e15"),
+        last_completed_at: 1_700_000_013,
+        metadata_json: "{}".into(),
+        updated_at: 1_700_000_013,
+    })
+    .await
+    .expect("5. stage_watermark");
+    // 6. graph_nodes
+    s0.upsert_graph_node(GraphNode {
+        node_id: "gn_e2e15_src".into(),
+        program_id: pid.into(),
+        kind: "fqdn".into(),
+        canonical_key: "app.e2e15.test".into(),
+        scope_distance: 0,
+        hop_depth: 0,
+        metadata_json: "{}".into(),
+    })
+    .await
+    .expect("6. graph_node src");
+    s0.upsert_graph_node(GraphNode {
+        node_id: "gn_e2e15_dst".into(),
+        program_id: pid.into(),
+        kind: "endpoint".into(),
+        canonical_key: "https://app.e2e15.test/api".into(),
+        scope_distance: 0,
+        hop_depth: 1,
+        metadata_json: "{}".into(),
+    })
+    .await
+    .expect("6b. graph_node dst");
+    // 7. graph_edges
+    s0.upsert_graph_edge(GraphEdge {
+        src_node_id: "gn_e2e15_src".into(),
+        dst_node_id: "gn_e2e15_dst".into(),
+        relation: "EXPOSES".into(),
+        weight_millis: 125,
+    })
+    .await
+    .expect("7. graph_edge");
+    // 8. findings
+    s0.insert_finding_dedupe(sample_finding(
+        "fk_e2e15",
+        pid,
+        "https://app.e2e15.test/api",
+        FindingSeverity::High,
+        FindingStatus::Corroborated,
+        1_700_000_014,
+        true,
+    ))
+    .await
+    .expect("8. finding");
+    // 9. hypotheses
+    let mut hyp_parent = Hypothesis::new(pid, "https://app.e2e15.test/api", "CWE-639", 0.75, 8);
+    hyp_parent.id = "hyp_e2e15_parent".into();
+    hyp_parent.created_at_unix = 1_700_000_015;
+    hyp_parent.updated_at_unix = 1_700_000_015;
+    s0.upsert_hypothesis(hyp_parent.clone())
+        .await
+        .expect("9. hypothesis parent");
+    let mut hyp_child = Hypothesis::new(pid, "https://app.e2e15.test/admin", "CWE-863", 0.9, 6);
+    hyp_child.id = "hyp_e2e15_child".into();
+    hyp_child.parent_hypothesis_ids = vec![hyp_parent.id.clone()];
+    hyp_child.created_at_unix = 1_700_000_016;
+    hyp_child.updated_at_unix = 1_700_000_016;
+    s0.upsert_hypothesis(hyp_child.clone())
+        .await
+        .expect("9b. hypothesis child");
+    // 10. hypothesis_edges (also explicit edge upsert)
+    s0.upsert_hypothesis_edge(HypothesisEdge {
+        parent_hypothesis_id: hyp_parent.id.clone(),
+        child_hypothesis_id: hyp_child.id.clone(),
+        relation: "escalates".into(),
+        created_at: 1_700_000_016,
+        updated_at: 1_700_000_017,
+    })
+    .await
+    .expect("10. hypothesis_edge");
+    // 11. chaos_program_state
+    s0.swap_chaos_program_state(ChaosProgramState {
+        program_id: pid.into(),
+        chaos_name: "e2e15".into(),
+        chaos_url: "https://chaos.test/e2e15.zip".into(),
+        etag: Some("etag-15".into()),
+        last_modified: Some("Wed, 30 Dec 2026 00:00:00 GMT".into()),
+        last_updated: "2026-12-30T00:00:00Z".into(),
+        last_count: 2,
+        seen_hashes_zblob: encode_seen_hashes_zblob(&[11, 22]).expect("zblob"),
+        updated_at: 1_700_000_018,
+    })
+    .await
+    .expect("11. chaos_program_state");
+    // 12. stack_cwe_priors
+    s0.upsert_stack_cwe_prior(StackCwePrior {
+        stack_fingerprint: "nextjs-graphql".into(),
+        cwe_id: "CWE-639".into(),
+        alpha: 4.0,
+        beta: 2.0,
+        sample_count: 6,
+        prior_prob: 0.6667,
+        metadata_json: r#"{"source":"transfer"}"#.into(),
+        updated_at: 1_700_000_019,
+    })
+    .await
+    .expect("12. stack_cwe_prior");
+    // 13. latent_prototypes
+    s0.upsert_latent_prototype(LatentPrototype {
+        prototype_id: "proto_e2e15".into(),
+        vuln_class: "CWE-639".into(),
+        stack_tag: "nextjs-graphql".into(),
+        centroid_blob: vec![0x10, 0x20, 0x30, 0x40],
+        radius: 0.42,
+        support_count: 9,
+        updated_at: 1_700_000_020,
+    })
+    .await
+    .expect("13. latent_prototype");
+    // 14. bandit_shard_stats
+    s0.enqueue_bandit_update(BanditShardDelta {
+        bandit_key: "arm:e2e15".into(),
+        alpha_delta: 3.0,
+        beta_delta: 1.0,
+        pulls_delta: 4,
+        reward_delta: 12.5,
+        lints_a_delta: vec![1.0, 0.0, 0.0, 1.0],
+        lints_b_delta: vec![0.5, 0.75],
+        updated_at: 1_700_000_021,
+    })
+    .await
+    .expect("14. bandit_shard_stats");
+    // 15. jepa_checkpoints
+    s0.enqueue_jepa_checkpoint(JepaCheckpointRecord {
+        checkpoint_id: "cp_e2e15".into(),
+        model_version: "lejepa-v1".into(),
+        step_count: 77,
+        loss_ema: 0.11,
+        crc32: 0x1234_5678,
+        weights_zblob: vec![7, 8, 9, 10],
+        metrics_json: r#"{"auroc":0.91}"#.into(),
+        created_at: 1_700_000_022,
+        updated_at: 1_700_000_022,
+    })
+    .await
+    .expect("15. jepa_checkpoint");
+
+    // Full streaming export_since(0) on shard 0 -> verify ALL 15 tables are exported!
+    let exporter = DeltaBundleExporter::new(s0.clone(), s0_cfg, sk0.clone());
+    let bundle = exporter.export_since(0).await.expect("export_since(0)");
+    let importer = DeltaBundleImporter::new(s1.clone(), vec![sk0.verifying_key()]);
+    let verified_records = importer.verify_bundle(&bundle).expect("verify bundle");
+    let mut seen_tables: std::collections::BTreeSet<&'static str> =
+        std::collections::BTreeSet::new();
+    for rec in &verified_records {
+        let tag = match rec {
+            SyncDeltaRecord::Program { .. } => "01_programs",
+            SyncDeltaRecord::Asset(_) => "02_assets",
+            SyncDeltaRecord::AssetSnapshot(_) => "03_asset_snapshots",
+            SyncDeltaRecord::ArtifactSnapshot(_) => "04_artifact_snapshots",
+            SyncDeltaRecord::StageWatermark(_) => "05_stage_watermarks",
+            SyncDeltaRecord::GraphNode { .. } => "06_graph_nodes",
+            SyncDeltaRecord::GraphEdge { .. } => "07_graph_edges",
+            SyncDeltaRecord::Finding { .. } => "08_findings",
+            SyncDeltaRecord::Hypothesis(_) => "09_hypotheses",
+            SyncDeltaRecord::HypothesisEdge(_) => "10_hypothesis_edges",
+            SyncDeltaRecord::ChaosProgramState(_) => "11_chaos_program_state",
+            SyncDeltaRecord::StackCwePrior(_) => "12_stack_cwe_priors",
+            SyncDeltaRecord::LatentPrototype(_) => "13_latent_prototypes",
+            SyncDeltaRecord::BanditShardStats(_) => "14_bandit_shard_stats",
+            SyncDeltaRecord::JepaCheckpoint(_) => "15_jepa_checkpoints",
+        };
+        seen_tables.insert(tag);
+    }
+    assert_eq!(
+        seen_tables.len(),
+        15,
+        "ALL 15 CRDT tables must roundtrip through export_since(0): {seen_tables:?}"
+    );
+
+    // Import onto shard 1 and verify EVERY table materialized!
+    let rep1 = importer.import_bundle(&bundle).await.expect("import 1");
+    assert_eq!(rep1.records_applied, bundle.record_count);
+    assert_eq!(rep1.records_skipped, 0);
+    assert_eq!(rep1.bandit_keys_recomputed, 1);
+
+    assert!(s1.get_program(pid).await.expect("p").is_some());
+    assert!(s1.get_asset(pid, "app.e2e15.test").await.expect("a").is_some());
+    assert_eq!(s1.list_asset_snapshots(pid, &aid, 10).await.expect("as").len(), 1);
+    assert!(s1
+        .latest_artifact_snapshot(pid, "https://app.e2e15.test", "openapi")
+        .await
+        .expect("art")
+        .is_some());
+    assert!(s1
+        .get_stage_watermark(pid, &aid, Stage::PassiveRecon)
+        .await
+        .expect("wm")
+        .is_some());
+    assert_eq!(s1.list_graph_nodes(pid, None).await.expect("gn").len(), 2);
+    assert_eq!(s1.list_graph_edges(pid).await.expect("ge").len(), 1);
+    assert!(s1.get_finding("fk_e2e15").await.expect("f").is_some());
+    assert!(s1.get_hypothesis("hyp_e2e15_parent").await.expect("hp").is_some());
+    assert!(s1.get_hypothesis("hyp_e2e15_child").await.expect("hc").is_some());
+    assert_eq!(
+        s1.list_hypothesis_edges("hyp_e2e15_parent")
+            .await
+            .expect("he")
+            .len(),
+        1
+    );
+    assert_eq!(
+        s1.list_hypothesis_edges("hyp_e2e15_child")
+            .await
+            .expect("he child")
+            .len(),
+        1
+    );
+    assert!(s1.get_chaos_program_state(pid).await.expect("ch").is_some());
+    assert_eq!(
+        s1.list_stack_cwe_priors("nextjs-graphql")
+            .await
+            .expect("priors")
+            .len(),
+        1
+    );
+    assert_eq!(
+        s1.list_latent_prototypes(Some("CWE-639"))
+            .await
+            .expect("protos")
+            .len(),
+        1
+    );
+    assert_eq!(
+        s1.get_bandit_state("arm:e2e15")
+            .await
+            .expect("bandit")
+            .expect("exists")
+            .pulls,
+        4
+    );
+    assert_eq!(
+        s1.latest_jepa_checkpoint()
+            .await
+            .expect("jepa")
+            .expect("exists")
+            .checkpoint_id,
+        "cp_e2e15"
+    );
+
+    // Idempotent re-import must skip 100% of records via timestamp-before-JCS early reject!
+    let rep2 = importer.import_bundle(&bundle).await.expect("import 2");
+    assert_eq!(rep2.records_applied, 0);
+    assert_eq!(rep2.records_skipped, bundle.record_count);
+
+    // Verify StoreError::NotFound on every work-unit mutation targeting a missing work_id!
+    let missing = "wu_does_not_exist_404";
+    assert!(matches!(
+        s1.renew_work_lease_at(missing, "w1", 30, None, 1_700_000_100)
+            .await,
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        s1.complete_work_unit_fenced(missing, "w1", Some(1), None)
+            .await,
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        s1.fail_work_unit(missing, true, None, None).await,
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        s1.finish_work_unit_fenced(missing, "w1", Some(1), WorkUnitStatus::Completed, None, None)
+            .await,
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        s1.preempt_work_unit(missing, 1_700_000_200, None).await,
+        Err(StoreError::NotFound(_))
+    ));
+
+    s0.shutdown().await.expect("shutdown s0");
+    s1.shutdown().await.expect("shutdown s1");
 }

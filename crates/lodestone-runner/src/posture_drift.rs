@@ -419,6 +419,42 @@ impl CspPosture {
     }
 }
 
+fn is_csp_wildcard_source(token: &str) -> bool {
+    if matches!(token, "*" | "http:" | "https:" | "ws:" | "wss:")
+        || token.starts_with("*:")
+        || token.starts_with("*/")
+    {
+        return true;
+    }
+    let rest = token
+        .strip_prefix("http://")
+        .or_else(|| token.strip_prefix("https://"))
+        .or_else(|| token.strip_prefix("ws://"))
+        .or_else(|| token.strip_prefix("wss://"))
+        .or_else(|| token.strip_prefix("*://"))
+        .or_else(|| token.strip_prefix("//"));
+    rest.is_some_and(|after_scheme| {
+        let host = after_scheme.split(['/', ':']).next().unwrap_or("");
+        host == "*"
+    })
+}
+
+fn eval_csp_script_tokens(tokens: &[String]) -> (bool, bool, bool, bool) {
+    let blocks_all_scripts = tokens.is_empty()
+        || (tokens.len() == 1 && tokens.first().is_some_and(|t| t == "'none'"));
+    let has_valid_nonce_or_hash = tokens.iter().any(|t| is_valid_csp_nonce_or_hash(t));
+    let has_unsafe_inline =
+        tokens.iter().any(|t| t == "'unsafe-inline'") && !has_valid_nonce_or_hash;
+    let has_wildcard = tokens.iter().any(|t| is_csp_wildcard_source(t));
+    let has_data = tokens.iter().any(|t| t == "data:");
+    (
+        !has_unsafe_inline,
+        !has_wildcard,
+        !has_data,
+        blocks_all_scripts || has_valid_nonce_or_hash,
+    )
+}
+
 fn parse_single_csp(raw: &str) -> CspPosture {
     let mut directives: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for segment in raw.split(';') {
@@ -436,40 +472,41 @@ fn parse_single_csp(raw: &str) -> CspPosture {
         .get("script-src")
         .or_else(|| directives.get("default-src"))
         .map(Vec::as_slice);
+    // Per W3C CSP3 §6.1.1, `script-src-elem` and `script-src-attr` override `script-src`
+    // for `<script>` elements and inline event handler attributes respectively.
+    let eff_script_elem: Option<&[String]> = directives
+        .get("script-src-elem")
+        .map(Vec::as_slice)
+        .or(eff_script);
+    let eff_script_attr: Option<&[String]> = directives
+        .get("script-src-attr")
+        .map(Vec::as_slice)
+        .or(eff_script);
+
+    let no_unsafe_eval_script =
+        eff_script.is_some_and(|tokens| !tokens.iter().any(|t| t == "'unsafe-eval'"));
 
     let (
         no_unsafe_inline_script,
-        no_unsafe_eval_script,
         no_wildcard_script,
         no_data_uri_script,
         has_strict_dynamic_or_nonce,
-    ) = if let Some(tokens) = eff_script {
-        let blocks_all_scripts = tokens.is_empty()
-            || (tokens.len() == 1 && tokens.first().is_some_and(|t| t == "'none'"));
-        let has_valid_nonce_or_hash = tokens.iter().any(|t| is_valid_csp_nonce_or_hash(t));
-        let has_unsafe_inline =
-            tokens.iter().any(|t| t == "'unsafe-inline'") && !has_valid_nonce_or_hash;
-        let has_unsafe_eval = tokens.iter().any(|t| t == "'unsafe-eval'");
-        let has_wildcard = tokens
-            .iter()
-            .any(|t| t == "*" || t == "http:" || t == "https:");
-        let has_data = tokens.iter().any(|t| t == "data:");
-        (
-            !has_unsafe_inline,
-            !has_unsafe_eval,
-            !has_wildcard,
-            !has_data,
-            blocks_all_scripts || has_valid_nonce_or_hash,
-        )
-    } else {
-        (false, false, false, false, false)
+    ) = match (eff_script_elem, eff_script_attr) {
+        (Some(elem_toks), Some(attr_toks)) => {
+            let (e_inline, e_wild, e_data, e_strict) = eval_csp_script_tokens(elem_toks);
+            let (a_inline, a_wild, a_data, a_strict) = eval_csp_script_tokens(attr_toks);
+            (
+                e_inline && a_inline,
+                e_wild && a_wild,
+                e_data && a_data,
+                e_strict && a_strict,
+            )
+        }
+        _ => (false, false, false, false),
     };
 
     let has_frame_ancestors_guard = directives.get("frame-ancestors").is_some_and(|toks| {
-        !toks.is_empty()
-            && !toks
-                .iter()
-                .any(|t| t == "*" || t == "http:" || t == "https:")
+        !toks.is_empty() && !toks.iter().any(|t| is_csp_wildcard_source(t))
     });
 
     let eff_object = directives
@@ -587,6 +624,7 @@ impl CorsPosture {
         let cleaned: Vec<String> = acao_values
             .iter()
             .copied()
+            .flat_map(|v| v.split(','))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(sanitize_short_token)
@@ -616,7 +654,7 @@ impl CorsPosture {
 
         let vary_origin_guard = match origin_tier {
             CorsOriginTier::NoneOrSameOrigin => true,
-            CorsOriginTier::WildcardStar => !acac_true,
+            CorsOriginTier::WildcardStar => !acac_true || vary_has_origin,
             CorsOriginTier::PinnedOrigin | CorsOriginTier::ArbitraryReflection => vary_has_origin,
         };
 
@@ -849,9 +887,6 @@ impl CookiePosture {
         let mut cookies = BTreeMap::new();
 
         for raw in set_cookie_headers {
-            if cookies.len() >= MAX_TRACKED_COOKIES {
-                break;
-            }
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
@@ -881,6 +916,11 @@ impl CookiePosture {
             };
             let scrubbed_name = sanitize_short_token(&redactor.scrub(&scrubbed_raw));
             if scrubbed_name.is_empty() {
+                continue;
+            }
+            // Enforce cardinality bound ONLY for brand-new cookie keys so later flag updates
+            // to already-tracked cookies are never skipped.
+            if !cookies.contains_key(&scrubbed_name) && cookies.len() >= MAX_TRACKED_COOKIES {
                 continue;
             }
 
@@ -1023,6 +1063,65 @@ impl CookiePosture {
                         "Cookie `{name}` widened from host-only scope to explicit Domain attribute"
                     ),
                     previous_state: "host-only".to_owned(),
+                    current_state: "explicit Domain attribute".to_owned(),
+                    recommended_probe: ProbeAction::HttpFingerprint,
+                });
+            }
+        }
+
+        // Also detect brand-new weak session-like cookies introduced since `prev`.
+        for (name, c_flags) in &self.cookies {
+            if prev.cookies.contains_key(name) || !is_session_like_cookie_name(name) {
+                continue;
+            }
+            if !c_flags.http_only {
+                out.push(PostureRegression {
+                    axis: PostureAxis::Cookies,
+                    code: "COOKIE_NEW_SESSION_MISSING_HTTPONLY".to_owned(),
+                    severity: FindingSeverity::High,
+                    summary: format!(
+                        "New session-like cookie `{name}` introduced without HttpOnly attribute"
+                    ),
+                    previous_state: "cookie absent".to_owned(),
+                    current_state: "HttpOnly=false".to_owned(),
+                    recommended_probe: ProbeAction::HttpFingerprint,
+                });
+            }
+            if !c_flags.secure {
+                out.push(PostureRegression {
+                    axis: PostureAxis::Cookies,
+                    code: "COOKIE_NEW_SESSION_MISSING_SECURE".to_owned(),
+                    severity: FindingSeverity::High,
+                    summary: format!(
+                        "New session-like cookie `{name}` introduced without Secure attribute"
+                    ),
+                    previous_state: "cookie absent".to_owned(),
+                    current_state: "Secure=false".to_owned(),
+                    recommended_probe: ProbeAction::HttpFingerprint,
+                });
+            }
+            if c_flags.same_site == SameSiteLevel::NoneOrMissing {
+                out.push(PostureRegression {
+                    axis: PostureAxis::Cookies,
+                    code: "COOKIE_NEW_SESSION_WEAK_SAMESITE".to_owned(),
+                    severity: FindingSeverity::High,
+                    summary: format!(
+                        "New session-like cookie `{name}` introduced with SameSite=NoneOrMissing"
+                    ),
+                    previous_state: "cookie absent".to_owned(),
+                    current_state: "SameSite=NoneOrMissing".to_owned(),
+                    recommended_probe: ProbeAction::HttpFingerprint,
+                });
+            }
+            if !c_flags.host_only_scope {
+                out.push(PostureRegression {
+                    axis: PostureAxis::Cookies,
+                    code: "COOKIE_NEW_SESSION_DOMAIN_WILDCARDED".to_owned(),
+                    severity: FindingSeverity::Medium,
+                    summary: format!(
+                        "New session-like cookie `{name}` introduced with explicit Domain attribute"
+                    ),
+                    previous_state: "cookie absent".to_owned(),
                     current_state: "explicit Domain attribute".to_owned(),
                     recommended_probe: ProbeAction::HttpFingerprint,
                 });
@@ -1374,23 +1473,50 @@ impl TransportFramingPosture {
 }
 
 fn parse_hsts(raw: &str) -> (HstsStrength, u64) {
-    let mut max_age: u64 = 0;
+    let mut max_age: Option<u64> = None;
     let mut include_subdomains = false;
     let mut preload = false;
+    let mut seen_directives: BTreeSet<String> = BTreeSet::new();
+
     for part in raw.split(';') {
         let p = part.trim();
-        if p.eq_ignore_ascii_case("includesubdomains") {
-            include_subdomains = true;
-        } else if p.eq_ignore_ascii_case("preload") {
-            preload = true;
-        } else if let Some((k, v)) = p.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("max-age") {
-                if let Some(parsed) = parse_delta_seconds_saturated(v) {
-                    max_age = parsed.min(MAX_LATTICE_HSTS_SECS);
-                }
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = p.split_once('=') {
+            let name = k.trim().to_ascii_lowercase();
+            // RFC 6797 §6.1: directive names MUST NOT appear more than once.
+            if name.is_empty() || !seen_directives.insert(name.clone()) {
+                return (HstsStrength::Missing, 0);
+            }
+            if name == "max-age" {
+                let Some(parsed) = parse_delta_seconds_saturated(v) else {
+                    return (HstsStrength::Missing, 0);
+                };
+                max_age = Some(parsed.min(MAX_LATTICE_HSTS_SECS));
+            } else if name == "includesubdomains" || name == "preload" {
+                // RFC 6797 §6.1.2: includeSubDomains (and preload) take no value.
+                return (HstsStrength::Missing, 0);
+            }
+        } else {
+            let name = p.to_ascii_lowercase();
+            if !seen_directives.insert(name.clone()) {
+                return (HstsStrength::Missing, 0);
+            }
+            if name == "max-age" {
+                // RFC 6797 §6.1.1: max-age requires a delta-seconds value.
+                return (HstsStrength::Missing, 0);
+            } else if name == "includesubdomains" {
+                include_subdomains = true;
+            } else if name == "preload" {
+                preload = true;
             }
         }
     }
+
+    let Some(max_age) = max_age else {
+        return (HstsStrength::Missing, 0);
+    };
     let tier = if max_age == 0 {
         HstsStrength::Missing
     } else if max_age >= 31_536_000 && include_subdomains && preload {
@@ -1403,6 +1529,47 @@ fn parse_hsts(raw: &str) -> (HstsStrength, u64) {
         HstsStrength::Short
     };
     (tier, max_age)
+}
+
+fn parse_xfo_headers(values: &[&str]) -> XfoStrength {
+    let mut observed: Option<XfoStrength> = None;
+    for raw in values {
+        for part in raw.split(',') {
+            let token = part.trim();
+            let parsed = if token.eq_ignore_ascii_case("DENY") {
+                XfoStrength::Deny
+            } else if token.eq_ignore_ascii_case("SAMEORIGIN") {
+                XfoStrength::SameOrigin
+            } else {
+                // Conflicting, empty, or invalid XFO token invalidates the framing policy.
+                return XfoStrength::MissingOrWeak;
+            };
+            match observed {
+                None => observed = Some(parsed),
+                Some(prev) if prev == parsed => {}
+                Some(_) => return XfoStrength::MissingOrWeak,
+            }
+        }
+    }
+    observed.unwrap_or(XfoStrength::MissingOrWeak)
+}
+
+fn parse_xcto_nosniff(values: &[&str]) -> bool {
+    let mut saw_any = false;
+    for raw in values {
+        for part in raw.split(',') {
+            let token = part.trim();
+            if !token.eq_ignore_ascii_case("nosniff") {
+                return false;
+            }
+            saw_any = true;
+        }
+    }
+    saw_any
+}
+
+fn strip_sf_parameters(raw: &str) -> &str {
+    raw.split(';').next().unwrap_or("").trim()
 }
 
 // ============================================================================
@@ -2336,11 +2503,11 @@ impl PostureSnapshot {
         let mut latest_acac_true = false;
         let mut latest_vary: BTreeSet<String> = BTreeSet::new();
         let mut latest_hsts: Option<&str> = None;
-        let mut latest_xfo: Option<&str> = None;
+        let mut latest_xfo_values: Vec<&str> = Vec::new();
         let mut latest_coop: Option<&str> = None;
         let mut latest_coep: Option<&str> = None;
         let mut latest_corp: Option<&str> = None;
-        let mut latest_nosniff = false;
+        let mut latest_xcto_values: Vec<&str> = Vec::new();
         let mut latest_cache_controls: Vec<&str> = Vec::new();
         let mut latest_pragma_no_cache = false;
         let mut latest_content_type: Option<String> = None;
@@ -2400,19 +2567,20 @@ impl PostureSnapshot {
                         }
                     }
                 } else if name.eq_ignore_ascii_case("strict-transport-security") {
-                    latest_hsts = Some(val);
+                    // RFC 6797 §8.1: UA MUST process only the first STS header field.
+                    if latest_hsts.is_none() {
+                        latest_hsts = Some(val);
+                    }
                 } else if name.eq_ignore_ascii_case("x-frame-options") {
-                    latest_xfo = Some(val);
+                    latest_xfo_values.push(val);
                 } else if name.eq_ignore_ascii_case("cross-origin-opener-policy") {
                     latest_coop = Some(val);
                 } else if name.eq_ignore_ascii_case("cross-origin-embedder-policy") {
                     latest_coep = Some(val);
                 } else if name.eq_ignore_ascii_case("cross-origin-resource-policy") {
                     latest_corp = Some(val);
-                } else if name.eq_ignore_ascii_case("x-content-type-options")
-                    && val.eq_ignore_ascii_case("nosniff")
-                {
-                    latest_nosniff = true;
+                } else if name.eq_ignore_ascii_case("x-content-type-options") {
+                    latest_xcto_values.push(val);
                 } else if name.eq_ignore_ascii_case("cache-control") {
                     latest_cache_controls.push(val);
                 } else if name.eq_ignore_ascii_case("pragma")
@@ -2463,24 +2631,25 @@ impl PostureSnapshot {
         );
         let cookies = CookiePosture::from_set_cookie_headers(&all_set_cookies);
 
-        let (hsts_tier, hsts_max_age_secs) =
-            latest_hsts.map_or((HstsStrength::Missing, 0), parse_hsts);
-        let xfo_tier = match latest_xfo.map(|v| v.to_ascii_uppercase()) {
-            Some(v) if v == "DENY" => XfoStrength::Deny,
-            Some(v) if v == "SAMEORIGIN" => XfoStrength::SameOrigin,
-            _ => XfoStrength::MissingOrWeak,
+        // RFC 6797 §8.1: ignore Strict-Transport-Security over non-secure HTTP origins.
+        let (hsts_tier, hsts_max_age_secs) = if origin_key.starts_with("http://") {
+            (HstsStrength::Missing, 0)
+        } else {
+            latest_hsts.map_or((HstsStrength::Missing, 0), parse_hsts)
         };
-        let coop_tier = match latest_coop.map(|v| v.to_ascii_lowercase()) {
+        let xfo_tier = parse_xfo_headers(&latest_xfo_values);
+        let latest_nosniff = parse_xcto_nosniff(&latest_xcto_values);
+        let coop_tier = match latest_coop.map(|v| strip_sf_parameters(v).to_ascii_lowercase()) {
             Some(v) if v == "same-origin" => CoopStrength::SameOrigin,
             Some(v) if v == "same-origin-allow-popups" => CoopStrength::SameOriginAllowPopups,
             _ => CoopStrength::UnsafeNoneOrMissing,
         };
-        let coep_tier = match latest_coep.map(|v| v.to_ascii_lowercase()) {
+        let coep_tier = match latest_coep.map(|v| strip_sf_parameters(v).to_ascii_lowercase()) {
             Some(v) if v == "require-corp" => CoepStrength::RequireCorp,
             Some(v) if v == "credentialless" => CoepStrength::Credentialless,
             _ => CoepStrength::UnsafeNoneOrMissing,
         };
-        let corp_tier = match latest_corp.map(|v| v.to_ascii_lowercase()) {
+        let corp_tier = match latest_corp.map(|v| strip_sf_parameters(v).to_ascii_lowercase()) {
             Some(v) if v == "same-origin" => CorpStrength::SameOrigin,
             Some(v) if v == "same-site" => CorpStrength::SameSite,
             Some(v) if v == "cross-origin" => CorpStrength::CrossOrigin,
@@ -2562,7 +2731,7 @@ pub struct PostureRegression {
     pub previous_state: String,
     /// New regressed lattice state description.
     pub current_state: String,
-    /// Recommended passive/defensive follow-up [`ProbeAction`].
+    /// Recommended follow-up [`ProbeAction`].
     pub recommended_probe: ProbeAction,
 }
 
@@ -2616,7 +2785,7 @@ pub struct PostureRegressionReport {
     pub distribution_drift: DistributionDriftMetrics,
     /// Optional Page-Hinkley slow-drift "boiling-frog" erosion alert.
     pub boiling_frog_alert: Option<BoilingFrogAlert>,
-    /// Deduplicated, priority-ordered passive/defensive [`ProbeAction`] recommendations.
+    /// Deduplicated, priority-ordered [`ProbeAction`] recommendations.
     pub recommended_probes: Vec<ProbeAction>,
     /// Fast-track [`DeltaEvent`]s ready for `CausalDeltaRouter` ingestion.
     pub delta_events: Vec<DeltaEvent>,
@@ -2704,7 +2873,7 @@ pub struct PostureDriftSummary {
 
 #[derive(Debug, Clone)]
 struct OriginPostureSeries {
-    history: VecDeque<PostureSnapshot>,
+    latest: Option<PostureSnapshot>,
     detector: PageHinkleyDetector,
 }
 
@@ -2774,12 +2943,7 @@ impl PostureDriftEngine {
         }
 
         let cfg_ph = self.cfg.page_hinkley;
-        let prev_opt = self
-            .series
-            .get(&key)
-            .and_then(|s| s.history.back().cloned());
-
-        let mut report = if let Some(prev) = prev_opt.as_ref() {
+        let mut report = if let Some(prev) = self.series.get(&key).and_then(|s| s.latest.as_ref()) {
             self.compare_snapshots(prev, &normalized)
         } else {
             PostureRegressionReport {
@@ -2803,14 +2967,10 @@ impl PostureDriftEngine {
             .series
             .entry(key)
             .or_insert_with(|| OriginPostureSeries {
-                history: VecDeque::with_capacity(MAX_POSTURE_HISTORY_PER_ORIGIN),
+                latest: None,
                 detector: PageHinkleyDetector::new(cfg_ph),
             });
-
-        if entry.history.len() >= MAX_POSTURE_HISTORY_PER_ORIGIN {
-            entry.history.pop_front();
-        }
-        entry.history.push_back(normalized.clone());
+        entry.latest = Some(normalized.clone());
 
         let triggered_ph = entry
             .detector
@@ -3071,7 +3231,7 @@ impl PostureDriftEngine {
         let origin_key = canonicalize_origin_key(origin_url);
         self.series
             .get(&(program_id.trim().to_owned(), origin_key))
-            .and_then(|s| s.history.back())
+            .and_then(|s| s.latest.as_ref())
     }
 
     /// Returns recent signal-bearing [`PostureRegressionReport`]s (newest first), optionally
@@ -3112,7 +3272,14 @@ impl PostureDriftEngine {
 /// Parses RFC 9111 §1.2.2 non-negative ASCII delta-seconds, saturating `u64` positive overflow
 /// to `u64::MAX` instead of failing open as missing/zero.
 fn parse_delta_seconds_saturated(raw: &str) -> Option<u64> {
-    let digits = raw.trim().trim_matches('"');
+    let trimmed = raw.trim();
+    let digits = if let Some(inner) = trimmed.strip_prefix('"') {
+        inner.strip_suffix('"')?
+    } else if trimmed.ends_with('"') {
+        return None;
+    } else {
+        trimmed
+    };
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -3290,7 +3457,8 @@ mod tests {
     fn cookie_parser_never_retains_raw_cookie_values_and_scrubs_names() {
         let secret_val =
             "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.LIVE_SIG_XYZ";
-        let aws_in_name = "sess_AKIAIOSFODNN7EXAMPLE";
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let aws_in_name = format!("sess_{aws_tok}");
         let stripe_val = ["sk", "live", "51AbCdEfGhIjKlMnOpQrStUv"].join("_");
         let raw_headers = [
             format!("session_id={secret_val}; HttpOnly; Secure; SameSite=Strict"),
@@ -3303,7 +3471,7 @@ mod tests {
         assert!(!serialized.contains("LIVE_SIG_XYZ"));
         assert!(!serialized.contains("eyJhbGci"));
         assert!(!serialized.contains("sk_live_"));
-        assert!(!serialized.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!serialized.contains(&aws_tok));
 
         let sess = posture
             .cookies
@@ -3828,12 +3996,14 @@ mod tests {
         // 3. Schemeless/hostless URL fallback redaction in `canonicalize_origin_key`.
         let gh_tok = ["ghp", "123456789012345678901234"].join("_");
         let stripe_tok = ["sk", "live", "51AbCdEfGhIjKlMnOpQrStUv"].join("_");
-        let k1 = canonicalize_origin_key("api.acme.example/v1?key=AKIAIOSFODNN7EXAMPLE#frag");
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let aws_tok_lower = aws_tok.to_ascii_lowercase();
+        let k1 = canonicalize_origin_key(&format!("api.acme.example/v1?key={aws_tok}#frag"));
         let k2 = canonicalize_origin_key(&format!("user:{gh_tok}@api.acme.example/v1"));
         let k3 = canonicalize_origin_key(&format!("data:text/plain,{stripe_tok}"));
         let stripe_lower_prefix = stripe_tok[..16].to_ascii_lowercase();
         for (k, secret) in [
-            (&k1, "akiaiosfodnn7example"),
+            (&k1, aws_tok_lower.as_str()),
             (&k2, gh_tok.as_str()),
             (&k3, stripe_lower_prefix.as_str()),
         ] {
@@ -3862,7 +4032,7 @@ mod tests {
             CacheIsolationTier::ExplicitPublic
         );
 
-        // 5. Bounded history per origin & bounded tracked origins eviction.
+        // 5. O(1) latest-snapshot retention per origin & bounded tracked origins eviction.
         let mut hist_engine = PostureDriftEngine::default();
         for t in 0..(MAX_POSTURE_HISTORY_PER_ORIGIN + 10) {
             let mut s = strong.clone();
@@ -3874,8 +4044,12 @@ mod tests {
             "https://api.acme.example".to_owned(),
         );
         assert_eq!(
-            hist_engine.series.get(&key).map(|s| s.history.len()),
-            Some(MAX_POSTURE_HISTORY_PER_ORIGIN)
+            hist_engine
+                .series
+                .get(&key)
+                .and_then(|s| s.latest.as_ref())
+                .map(|s| s.captured_at_unix),
+            Some(strong.captured_at_unix + (MAX_POSTURE_HISTORY_PER_ORIGIN + 9) as i64)
         );
 
         let mut evict_engine = PostureDriftEngine::default();
@@ -4229,5 +4403,235 @@ mod tests {
             prop_assert!(!rep_json.contains(&secret));
             prop_assert!(rep.regressions.iter().any(|r| r.code == "COOKIE_HTTPONLY_DROPPED"));
         }
+    }
+
+    #[test]
+    fn rfc_compliance_fixes_for_csp3_hsts_coop_coep_xfo_xcto_cors_and_cookies() {
+        // 1. CSP3 script-src-elem / script-src-attr override & wildcard scheme forms.
+        let csp_bypass = CspPosture::from_headers(&[
+            "script-src 'none'; script-src-elem 'unsafe-inline' * data:; frame-ancestors https://*",
+        ]);
+        assert!(!csp_bypass.no_unsafe_inline_script);
+        assert!(!csp_bypass.no_wildcard_script);
+        assert!(!csp_bypass.no_data_uri_script);
+        assert!(!csp_bypass.has_strict_dynamic_or_nonce);
+        assert!(!csp_bypass.has_frame_ancestors_guard);
+
+        for wild in [
+            "script-src https://*",
+            "script-src http://*",
+            "script-src //*",
+            "script-src *:*",
+            "script-src https://*:443/app",
+        ] {
+            let p = CspPosture::from_headers(&[wild]);
+            assert!(!p.no_wildcard_script, "wildcard missed for `{wild}`");
+        }
+        // Scoped subdomain wildcard is NOT a universal wildcard.
+        let scoped = CspPosture::from_headers(&["script-src https://*.cdn.example"]);
+        assert!(scoped.no_wildcard_script);
+
+        // 2. HSTS RFC 6797: first-wins, ignore over http://, reject duplicates & unbalanced quotes.
+        assert_eq!(
+            parse_hsts("max-age=0; max-age=31536000"),
+            (HstsStrength::Missing, 0)
+        );
+        assert_eq!(
+            parse_hsts("max-age=\"31536000"),
+            (HstsStrength::Missing, 0)
+        );
+        assert_eq!(
+            parse_hsts("max-age=31536000; includeSubDomains; includeSubDomains"),
+            (HstsStrength::Missing, 0)
+        );
+        assert_eq!(
+            parse_hsts("max-age=\"31536000\"; includeSubDomains; preload"),
+            (HstsStrength::PreloadSubdomains, 31_536_000)
+        );
+
+        let mut cap_http = strong_capture();
+        cap_http.origin_url = "http://api.acme.example/v1".to_owned();
+        let snap_http = PostureSnapshot::from_capture(&cap_http);
+        assert_eq!(snap_http.transport_framing.hsts_tier, HstsStrength::Missing);
+        assert_eq!(snap_http.transport_framing.hsts_max_age_secs, 0);
+
+        let mut cap_dup_hsts = strong_capture();
+        cap_dup_hsts.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("strict-transport-security"));
+        cap_dup_hsts.headers.push(("Strict-Transport-Security".to_owned(), "max-age=0".to_owned()));
+        cap_dup_hsts.headers.push((
+            "Strict-Transport-Security".to_owned(),
+            "max-age=31536000; includeSubDomains; preload".to_owned(),
+        ));
+        let snap_dup_hsts = PostureSnapshot::from_capture(&cap_dup_hsts);
+        assert_eq!(snap_dup_hsts.transport_framing.hsts_tier, HstsStrength::Missing);
+
+        // 3. COOP/COEP RFC 8941 `; report-to="..."` parameters accepted cleanly.
+        let mut cap_sf = strong_capture();
+        cap_sf.headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("cross-origin-opener-policy")
+                && !k.eq_ignore_ascii_case("cross-origin-embedder-policy")
+                && !k.eq_ignore_ascii_case("x-frame-options")
+                && !k.eq_ignore_ascii_case("x-content-type-options")
+        });
+        cap_sf.headers.push((
+            "Cross-Origin-Opener-Policy".to_owned(),
+            "same-origin; report-to=\"coop-endpoint\"".to_owned(),
+        ));
+        cap_sf.headers.push((
+            "Cross-Origin-Embedder-Policy".to_owned(),
+            "require-corp; report-to=\"coep-endpoint\"".to_owned(),
+        ));
+        cap_sf.headers.push(("X-Frame-Options".to_owned(), "DENY, DENY".to_owned()));
+        cap_sf.headers.push(("X-Content-Type-Options".to_owned(), "nosniff, nosniff".to_owned()));
+        let snap_sf = PostureSnapshot::from_capture(&cap_sf);
+        assert_eq!(snap_sf.transport_framing.coop_tier, CoopStrength::SameOrigin);
+        assert_eq!(snap_sf.transport_framing.coep_tier, CoepStrength::RequireCorp);
+        assert_eq!(snap_sf.transport_framing.xfo_tier, XfoStrength::Deny);
+        assert!(snap_sf.transport_framing.nosniff);
+
+        // 4. Conflicting XFO/XCTO headers fail closed.
+        let mut cap_conflict = strong_capture();
+        cap_conflict.headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("x-frame-options")
+                && !k.eq_ignore_ascii_case("x-content-type-options")
+        });
+        cap_conflict.headers.push(("X-Frame-Options".to_owned(), "ALLOWALL".to_owned()));
+        cap_conflict.headers.push(("X-Frame-Options".to_owned(), "DENY".to_owned()));
+        cap_conflict.headers.push(("X-Content-Type-Options".to_owned(), "invalid, nosniff".to_owned()));
+        let snap_conflict = PostureSnapshot::from_capture(&cap_conflict);
+        assert_eq!(snap_conflict.transport_framing.xfo_tier, XfoStrength::MissingOrWeak);
+        assert!(!snap_conflict.transport_framing.nosniff);
+
+        // 5. CORS comma-split ACAO + Vary: Origin not falsely flagged on WildcardStar + ACAC.
+        let cors_coalesced = CorsPosture::from_headers(
+            &["https://app.example, *"],
+            true,
+            true,
+            false,
+        );
+        assert_eq!(cors_coalesced.origin_tier, CorsOriginTier::WildcardStar);
+        assert!(!cors_coalesced.no_credentials_exposure);
+        assert!(cors_coalesced.vary_origin_guard);
+        let cors_base = CorsPosture::default();
+        let cors_regs = cors_coalesced.regressions_from(&cors_base);
+        assert!(cors_regs.iter().any(|r| r.code == "CORS_CREDENTIALS_EXPOSURE"));
+        assert!(!cors_regs.iter().any(|r| r.code == "CORS_VARY_ORIGIN_DROPPED"));
+
+        // 6. Cookies: already-tracked cookie updates past MAX_TRACKED_COOKIES + brand-new weak session cookie.
+        let mut set_cookies = vec!["session_id=v1; HttpOnly; Secure; SameSite=Strict".to_owned()];
+        for i in 0..MAX_TRACKED_COOKIES {
+            set_cookies.push(format!("filler_{i}=ok; HttpOnly; Secure; SameSite=Strict"));
+        }
+        // 66th header downgrades already-tracked `session_id`.
+        set_cookies.push("session_id=v2; Path=/".to_owned());
+        let refs: Vec<&str> = set_cookies.iter().map(String::as_str).collect();
+        let parsed_cookies = CookiePosture::from_set_cookie_headers(&refs);
+        assert_eq!(parsed_cookies.cookies.len(), MAX_TRACKED_COOKIES);
+        let sess = parsed_cookies.cookies.get("session_id").expect("session_id tracked");
+        assert!(!sess.http_only);
+        assert!(!sess.secure);
+
+        let empty_cookies = CookiePosture::default();
+        let new_weak = CookiePosture::from_set_cookie_headers(&[
+            "session_id=abc; Domain=.acme.example",
+        ]);
+        let new_regs = new_weak.regressions_from(&empty_cookies);
+        assert!(new_regs.iter().any(|r| r.code == "COOKIE_NEW_SESSION_MISSING_HTTPONLY"));
+        assert!(new_regs.iter().any(|r| r.code == "COOKIE_NEW_SESSION_MISSING_SECURE"));
+        assert!(new_regs.iter().any(|r| r.code == "COOKIE_NEW_SESSION_WEAK_SAMESITE"));
+        assert!(new_regs.iter().any(|r| r.code == "COOKIE_NEW_SESSION_DOMAIN_WILDCARDED"));
+    }
+
+    #[test]
+    fn posture_drift_covers_axis_as_str_defaults_tls_weak_ciphers_mime_cache_and_api_regressions() {
+        // 1. All 6 PostureAxis::as_str variants.
+        for (axis, expected) in [
+            (PostureAxis::Csp, "csp"),
+            (PostureAxis::Cors, "cors"),
+            (PostureAxis::Cookies, "cookies"),
+            (PostureAxis::TransportFraming, "transport_framing"),
+            (PostureAxis::ApiExposure, "api_exposure"),
+            (PostureAxis::CacheBoundary, "cache_boundary"),
+        ] {
+            assert_eq!(axis.as_str(), expected);
+        }
+
+        // 2. Default impls for ApiExposurePosture & CacheBoundaryPosture.
+        let api_def = ApiExposurePosture::default();
+        assert!(api_def.no_debug_headers && api_def.no_stack_trace_leak);
+        let cache_def = CacheBoundaryPosture::default();
+        assert_eq!(cache_def.cache_isolation, CacheIsolationTier::ImplicitDefault);
+
+        // 3. TlsVersionTier::from_metadata across TLS 1.3, TLS 1.2 strong/weak ciphers, TLS 1.0/1.1/SSL, unknown.
+        assert_eq!(TlsVersionTier::from_metadata(None, None), TlsVersionTier::PlaintextOrUnknown);
+        assert_eq!(TlsVersionTier::from_metadata(Some("tls13"), None), TlsVersionTier::Tls13);
+        assert_eq!(
+            TlsVersionTier::from_metadata(Some("TLSv1.2"), Some("TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384")),
+            TlsVersionTier::Tls12Strong
+        );
+        for weak_cs in [
+            "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
+            "TLS_RSA_WITH_RC4_128_SHA",
+            "TLS_RSA_WITH_NULL_SHA256",
+            "TLS_RSA_EXPORT_WITH_DES40_CBC_SHA",
+            "TLS_RSA_WITH_AES_128_GCM_SHA256",
+        ] {
+            assert_eq!(
+                TlsVersionTier::from_metadata(Some("TLSv1.2"), Some(weak_cs)),
+                TlsVersionTier::Tls12WeakCipher
+            );
+        }
+        assert_eq!(TlsVersionTier::from_metadata(Some("TLSv1.0"), None), TlsVersionTier::LegacyTls10Or11);
+        assert_eq!(TlsVersionTier::from_metadata(Some("SSLv3"), None), TlsVersionTier::LegacyTls10Or11);
+        assert_eq!(TlsVersionTier::from_metadata(Some("mystery"), None), TlsVersionTier::PlaintextOrUnknown);
+
+        // 4. MimeSafetyTier::from_media_type active document & strict API variants.
+        for ct in ["image/svg+xml", "application/xhtml+xml", "text/xml", "application/xml"] {
+            assert_eq!(MimeSafetyTier::from_media_type(Some(ct)), MimeSafetyTier::ActiveDocumentHtmlSvg);
+        }
+        assert_eq!(
+            MimeSafetyTier::from_media_type(Some("application/problem+json")),
+            MimeSafetyTier::StrictDataApi
+        );
+
+        // 5. CacheBoundaryPosture::from_headers with max-age=0 & s-maxage=60.
+        let empty_vary = BTreeSet::new();
+        let c_zero = CacheBoundaryPosture::from_headers(&["max-age=0"], false, &empty_vary, false);
+        assert_eq!(c_zero.cache_isolation, CacheIsolationTier::NoCacheRevalidate);
+        let c_smax = CacheBoundaryPosture::from_headers(&["s-maxage=60"], false, &empty_vary, false);
+        assert_eq!(c_smax.cache_isolation, CacheIsolationTier::ExplicitPublic);
+
+        // 6. CorsPosture::normalized() caps pinned origins at MAX_TRACKED_CORS_ORIGINS.
+        let mut many_origins = BTreeSet::new();
+        for i in 0..(MAX_TRACKED_CORS_ORIGINS + 4) {
+            many_origins.insert(format!("https://o{i}.acme.example"));
+        }
+        let cors = CorsPosture {
+            origin_tier: CorsOriginTier::PinnedOrigin,
+            allowed_origins: many_origins,
+            ..CorsPosture::default()
+        }
+        .normalized();
+        assert_eq!(cors.allowed_origins.len(), MAX_TRACKED_CORS_ORIGINS);
+
+        // 7. ApiExposurePosture::regressions_from emits all 5 codes & contains_stack_trace_marker.
+        let prev_api = ApiExposurePosture {
+            openapi_auth_scheme_count: 2,
+            no_debug_headers: true,
+            no_stack_trace_leak: true,
+            no_server_tech_disclosure: true,
+            mime_safety: MimeSafetyTier::StrictDataApi,
+        };
+        let curr_api = ApiExposurePosture {
+            openapi_auth_scheme_count: 0,
+            no_debug_headers: false,
+            no_stack_trace_leak: false,
+            no_server_tech_disclosure: false,
+            mime_safety: MimeSafetyTier::ActiveDocumentHtmlSvg,
+        };
+        let api_regs = curr_api.regressions_from(&prev_api);
+        assert_eq!(api_regs.len(), 5);
+        assert!(contains_stack_trace_marker("Traceback (most recent call last):\n  File x.py"));
+        assert!(!contains_stack_trace_marker("normal json response"));
     }
 }

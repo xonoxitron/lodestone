@@ -1,6 +1,6 @@
-//! `lodestone-runner` — Defensive Egress Compliance Proxy, Isolated Passive Subprocess
-//! Supervisor, Passive Asset Inventory / Telemetry Normalization Stages, and Offline
-//! Defensive Analyzers.
+//! `lodestone-runner` — Scope-Enforcing Egress Compliance Proxy, Isolated Subprocess
+//! Supervisor, Active & Passive ProjectDiscovery Pipeline Stages, and Offline Security
+//! Analyzers.
 //!
 //! Modules:
 //! - [`proxy`]: Pure-safe-Rust in-process RFC 9110 HTTP + `CONNECT` scope-enforcing egress
@@ -13,15 +13,16 @@
 //! - [`subprocess`]: [`BinaryRegistry`] and [`TokioCommandExecutor`] (`kill_on_drop`,
 //!   `GOMEMLIMIT`/`GOGC`, strict `stdout`/`stderr` isolation, and bounded
 //!   [`read_line_capped`] `MAX_JSONL_LINE_BYTES = 1 MiB`).
-//! - [`stages`]: Passive asset inventory & telemetry normalization stages
-//!   ([`PassiveSubdomainStage`], [`ChaosCliAdapter`], [`DnsGateStage`],
+//! - [`stages`]: Passive & active authorized ProjectDiscovery pipeline stages
+//!   ([`PassiveSubdomainStage`], [`ChaosCliAdapter`], [`DnsGateStage`], [`HttpProbeStage`],
+//!   [`WebCrawlStage`], [`PortDiscoveryStage`], [`ActiveTemplateScanStage`],
 //!   [`TelemetryIngestStage`], and zero-`serde_yaml` [`TemplateMetadataIndex`]).
 //! - [`static_ct`]: Passive C2SP Static CT (`Sunlight`) gzipped tile parser dispatching
 //!   `precert_entry` (`entry_type == 1`) to `TbsCertificate::from_der` and `x509_entry`
 //!   (`entry_type == 0`) to `X509Certificate::from_der` with a suffix-trie scope matcher.
 //! - [`artifact_diff`]: Offline structural diff engine (`ArtifactDiffEngine`) for captured
 //!   OpenAPI JSON, GraphQL SDL, and frontend build manifests (Next.js / Webpack / Vite).
-//! - [`excavator`]: Offline `aho-corasick` prefiltered defensive secret-hygiene & cloud-bucket
+//! - [`excavator`]: Offline `aho-corasick` prefiltered secret-hygiene & cloud-bucket
 //!   reference excavator (`PassiveExcavator`) strictly redacting tokens via `SecretRedactor`.
 //! - [`baseline`]: Offline structural HTTP response fingerprinter & soft-404 baseline
 //!   comparator (`BaselineCalibrator`, SimHash Hamming `<= 3` + JSON structural key hash).
@@ -78,9 +79,10 @@ pub use proxy::{
     ProxyRuntimeOptions, ScopeEgressProxy, SystemDnsResolver, DEFAULT_CONNECT_ALLOWED_PORTS,
 };
 pub use stages::{
-    AsnEnrichment, AsnMapEnricher, ChaosCliAdapter, ChaosKeySource, DnsGateStage,
-    PassiveSubdomainStage, RawDnsRecord, TelemetryIngestBatch, TelemetryIngestStage,
-    TemplateCatalogDiff, TemplateMetadata, TemplateMetadataIndex,
+    ActiveScanPolicy, ActiveTemplateScanStage, AsnEnrichment, AsnMapEnricher, ChaosCliAdapter,
+    ChaosKeySource, DnsGateStage, HttpProbeStage, PassiveSubdomainStage, PortDiscoveryStage,
+    RawDnsRecord, TelemetryIngestBatch, TelemetryIngestStage, TemplateCatalogDiff,
+    TemplateMetadata, TemplateMetadataIndex, WebCrawlStage,
 };
 pub use static_ct::{
     decompress_gzip_capped, encode_c2sp_precert_tile_leaf, encode_c2sp_x509_tile_leaf,

@@ -1,7 +1,7 @@
 //! Smart Target Auth Footprint Classifier ([`TargetFootprintClassifier`]) and
 //! Parallel Batch-Processing Lane Partitioner ([`BatchLanePartitioner`]).
 //!
-//! Strictly defensive, passive/analytical, and offline: classifies already-captured
+//! Passive/analytical and offline classifier: inspects already-captured
 //! HTTP status codes, headers, TLS metadata, OpenAPI/GraphQL observations, HTML snippets,
 //! and [`ProgramPolicy`] rules so LODESTONE can:
 //! - immediately dispatch unauthenticated actionable endpoints (including the public
@@ -42,6 +42,7 @@ const MAX_OBSERVATIONS_PER_VEC: usize = 2048;
 /// Offline bundle of passively captured HTTP, TLS, OpenAPI, GraphQL, HTML, and policy
 /// observations for a single authorized target asset.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TargetFootprintInput {
     /// Canonical owning program identifier (e.g. `"hackerone:acme"`).
     pub program_id: String,
@@ -3959,5 +3960,80 @@ mod tests {
                 prop_assert!(alloc.credentialed_workers >= 1);
             }
         }
+    }
+
+    #[test]
+    fn target_footprint_input_deserializes_minimal_json_via_serde_default() {
+        let minimal: TargetFootprintInput = serde_json::from_str(
+            r#"{"program_id":"h1:acme","asset_canonical":"api.acme.test","base_url":"https://api.acme.test","observed_statuses":[200]}"#,
+        )
+        .expect("minimal JSON must deserialize with #[serde(default)]");
+        assert_eq!(minimal.program_id, "h1:acme");
+        assert_eq!(minimal.observed_statuses, vec![200]);
+        assert!(minimal.openapi_security_schemes.is_empty());
+        assert!(minimal.graphql_errors.is_empty());
+        assert!(!minimal.tls_requires_client_cert);
+        assert!(minimal.program_policy.is_none());
+        assert_eq!(minimal.available_auth_profiles, 0);
+
+        let empty: TargetFootprintInput = serde_json::from_str("{}").expect("empty object");
+        assert_eq!(empty, TargetFootprintInput::default());
+    }
+
+    #[test]
+    fn footprint_covers_cors_headers_tenant_paths_html_links_utf8_cap_and_empty_rationale() {
+        let classifier = TargetFootprintClassifier::new();
+        let input = TargetFootprintInput {
+            program_id: "h1:acme".into(),
+            asset_canonical: "api.acme.test".into(),
+            base_url: "https://api.acme.test/orgs/{orgId}/members".into(),
+            observed_statuses: vec![401],
+            response_headers: vec![
+                ("access-control-allow-headers".into(), "api-key, x-subscription-key, x-csrf-token, x-tenant-id, authorization".into()),
+                ("x-api-key".into(), "required".into()),
+                ("x-tenant-id".into(), "acme".into()),
+                ("x-csrf-token".into(), "1".into()),
+            ],
+            observed_paths: vec![
+                "/api/v1/items/{orgId}/members".into(),
+                "/api/v1/items/:userId/profile".into(),
+                "/api/v1/items/<tenant_id>/settings".into(),
+            ],
+            html_titles_and_snippets: vec![
+                r#"<a href="/saml/sso/login">SSO</a><a href="/cdn-cgi/access/login">CF</a>"#.into(),
+            ],
+            available_auth_profiles: 0,
+            ..TargetFootprintInput::default()
+        };
+        let fp = classifier.classify(&input);
+        assert!(fp.mechanisms.contains(&DetectedAuthMechanism::ApiKeyHeader));
+        assert!(fp.mechanisms.contains(&DetectedAuthMechanism::MultiTenantOrgId));
+        assert!(fp.mechanisms.contains(&DetectedAuthMechanism::CsrfTokenProtected));
+        assert!(fp.mechanisms.contains(&DetectedAuthMechanism::JwtBearer));
+
+        // Exercise apply_to_observables across all mechanism flags.
+        let mut obs = AssetObservables::default();
+        fp.apply_to_observables(&mut obs);
+        assert!(obs.has_auth_or_sso);
+
+        // Exercise empty-rationale fallback in BatchLanePartitioner when a manually built footprint has empty rationale.
+        let mut fp_no_rat = fp;
+        fp_no_rat.account_req.rationale.clear();
+        fp_no_rat.account_req.accounts_needed = 2;
+        fp_no_rat.available_auth_profiles = 0;
+        let plan = BatchLanePartitioner::new().partition(
+            &[fp_no_rat],
+            PodProfile::Standard4Gb,
+            ShardConfig::new(0, 1).expect("shard"),
+        );
+        assert!(plan
+            .provisioned_account_wait_queue
+            .iter()
+            .any(|a| a.rationale.iter().any(|r| r.contains("requires 2 test account"))));
+
+        // Exercise cap_str_bytes on multi-byte UTF-8 boundary.
+        let utf8 = "日本語テスト文字列";
+        let capped = cap_str_bytes(utf8, 7);
+        assert!(capped.len() <= 7 && utf8.starts_with(capped));
     }
 }

@@ -5,6 +5,7 @@
 //! reversed-label wildcard suffix trie (`O(labels)`, zero-alloc lookup), and binary IPv4/IPv6
 //! radix tries (`O(32)` / `O(128)`) so 10,000+-rule catalogs evaluate in microseconds.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
@@ -99,20 +100,35 @@ fn is_fast_path_ascii_label(bytes: &[u8]) -> bool {
         .all(|&b| b.is_ascii_alphabetic() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Canonicalizes a bare DNS domain/FQDN using strict IDNA/UTS-46 ASCII punycode conversion
-/// (with a zero-IDNA-overhead fast path for clean ASCII hostnames).
-///
-/// Enforces:
-/// - Rejects empty input, NUL/control bytes, whitespace, wildcards (`*`), userinfo (`@`),
-///   backslashes (`\`), slashes (`/`), query/fragment (`?`/`#`), colons (`:`), and IPv6 zones (`%`).
-/// - Strips trailing root dot `.` (rejects bare `"."`).
-/// - Converts internationalized labels via strict IDNA to lowercase ASCII `<= 253` bytes.
-/// - Rejects literal IPs and ambiguous decimal/octal/hex IPv4 literals (`0x7f000001`,
-///   `0x7f.0.0.1`, `0177.0.0.1`, `2130706433`, `999.999.999.999`).
+/// Returns `true` if a label is already canonical lowercase ASCII safe for the zero-alloc
+/// IDNA fast path (no uppercase, no `xn--`, no `--` at positions 2..4, no `_`).
+#[inline]
+fn is_fast_path_lowercase_ascii_label(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    if !(last.is_ascii_lowercase() || last.is_ascii_digit()) {
+        return false;
+    }
+    if bytes.len() >= 4 && bytes[2] == b'-' && bytes[3] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Zero-allocation fast-path domain canonicalizer returning `Cow::Borrowed(raw)` whenever
+/// `raw` is already a canonical lowercase ASCII FQDN without a trailing dot.
 ///
 /// # Errors
 /// Returns [`ScopeDenyReason::MalformedCandidate`] on any violation.
-pub fn canonicalize_domain(raw: &str) -> Result<String, ScopeDenyReason> {
+pub fn canonicalize_domain_cow(raw: &str) -> Result<Cow<'_, str>, ScopeDenyReason> {
     reject_control_and_whitespace(raw)?;
     if raw.is_empty() {
         return Err(ScopeDenyReason::MalformedCandidate {
@@ -156,15 +172,37 @@ pub fn canonicalize_domain(raw: &str) -> Result<String, ScopeDenyReason> {
         });
     }
 
-    // ASCII fast-path: skip `idna::domain_to_ascii_strict` when every label is clean ASCII
-    // without R-label `--` or underscores (100% equivalent to strict IDNA).
-    let lower = if stripped.is_ascii()
-        && stripped.len() <= 253
-        && stripped
+    // Zero-alloc ASCII lowercase fast-path (skips both IDNA and String allocation).
+    let lower: Cow<'_, str> = if stripped.is_ascii() && stripped.len() <= 253 {
+        if stripped
+            .split('.')
+            .all(|lbl| is_fast_path_lowercase_ascii_label(lbl.as_bytes()))
+        {
+            Cow::Borrowed(stripped)
+        } else if stripped
             .split('.')
             .all(|lbl| is_fast_path_ascii_label(lbl.as_bytes()))
-    {
-        stripped.to_ascii_lowercase()
+        {
+            Cow::Owned(stripped.to_ascii_lowercase())
+        } else {
+            let ascii = idna::domain_to_ascii_strict(stripped).map_err(|e| {
+                ScopeDenyReason::MalformedCandidate {
+                    detail: format!("IDNA canonicalization failed for `{trimmed}`: {e}"),
+                }
+            })?;
+            let low = ascii.to_ascii_lowercase();
+            if low.is_empty() || low.len() > 253 {
+                return Err(ScopeDenyReason::MalformedCandidate {
+                    detail: format!("domain length out of bounds (1..=253): `{trimmed}`"),
+                });
+            }
+            if low.split('.').any(|l| !is_valid_dns_label(l)) {
+                return Err(ScopeDenyReason::MalformedCandidate {
+                    detail: format!("invalid DNS label in `{trimmed}`"),
+                });
+            }
+            Cow::Owned(low)
+        }
     } else {
         let ascii = idna::domain_to_ascii_strict(stripped).map_err(|e| {
             ScopeDenyReason::MalformedCandidate {
@@ -182,7 +220,7 @@ pub fn canonicalize_domain(raw: &str) -> Result<String, ScopeDenyReason> {
                 detail: format!("invalid DNS label in `{trimmed}`"),
             });
         }
-        low
+        Cow::Owned(low)
     };
 
     if lower.bytes().all(|b| b.is_ascii_digit() || b == b'.')
@@ -194,6 +232,23 @@ pub fn canonicalize_domain(raw: &str) -> Result<String, ScopeDenyReason> {
     }
 
     Ok(lower)
+}
+
+/// Canonicalizes a bare DNS domain/FQDN using strict IDNA/UTS-46 ASCII punycode conversion
+/// (with a zero-IDNA-overhead fast path for clean ASCII hostnames).
+///
+/// Enforces:
+/// - Rejects empty input, NUL/control bytes, whitespace, wildcards (`*`), userinfo (`@`),
+///   backslashes (`\`), slashes (`/`), query/fragment (`?`/`#`), colons (`:`), and IPv6 zones (`%`).
+/// - Strips trailing root dot `.` (rejects bare `"."`).
+/// - Converts internationalized labels via strict IDNA to lowercase ASCII `<= 253` bytes.
+/// - Rejects literal IPs and ambiguous decimal/octal/hex IPv4 literals (`0x7f000001`,
+///   `0x7f.0.0.1`, `0177.0.0.1`, `2130706433`, `999.999.999.999`).
+///
+/// # Errors
+/// Returns [`ScopeDenyReason::MalformedCandidate`] on any violation.
+pub fn canonicalize_domain(raw: &str) -> Result<String, ScopeDenyReason> {
+    canonicalize_domain_cow(raw).map(Cow::into_owned)
 }
 
 /// Shared multi-tenant cloud/SaaS root domains that are NOT themselves a single PSL entry
@@ -309,16 +364,12 @@ fn contains_forbidden_path_encoding(path: &str) -> bool {
     false
 }
 
-/// Normalizes an HTTP/HTTPS URL path into a canonical prefix:
-/// - Ensures leading `/` and strips trailing `/` (except root `"/"`).
-/// - Collapses consecutive slashes (`//` -> `/`).
-/// - Strips RFC 3986 / Servlet `;param=val` matrix parameters per segment.
-/// - Percent-decodes safe ASCII bytes (including `%2e` -> `.` and `%61` -> `a`).
-/// - Resolves `.` and `..` dot segments deterministically.
+/// Zero-allocation fast-path URL path normalizer returning `Cow::Borrowed` when `path` is
+/// already normalized (leading `/`, no `//`, `%`, `;`, `\`, `/.`).
 #[must_use]
-pub fn normalize_url_path(path: &str) -> String {
+pub fn normalize_url_path_cow(path: &str) -> Cow<'_, str> {
     if path.is_empty() || path == "/" {
-        return "/".to_owned();
+        return Cow::Borrowed("/");
     }
 
     // Fast path: already normalized single-slash ASCII path without `.`, `;`, `%`, `\`, `//`.
@@ -332,9 +383,9 @@ pub fn normalize_url_path(path: &str) -> String {
     {
         let trimmed = path.trim_end_matches('/');
         return if trimmed.is_empty() {
-            "/".to_owned()
+            Cow::Borrowed("/")
         } else {
-            trimmed.to_owned()
+            Cow::Borrowed(trimmed)
         };
     }
 
@@ -360,7 +411,7 @@ pub fn normalize_url_path(path: &str) -> String {
     }
 
     if stack.is_empty() {
-        return "/".to_owned();
+        return Cow::Borrowed("/");
     }
     let total_len: usize = stack.iter().map(|s| s.len() + 1).sum();
     let mut out = String::with_capacity(total_len);
@@ -368,7 +419,18 @@ pub fn normalize_url_path(path: &str) -> String {
         out.push('/');
         out.push_str(&seg);
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Normalizes an HTTP/HTTPS URL path into a canonical prefix:
+/// - Ensures leading `/` and strips trailing `/` (except root `"/"`).
+/// - Collapses consecutive slashes (`//` -> `/`).
+/// - Strips RFC 3986 / Servlet `;param=val` matrix parameters per segment.
+/// - Percent-decodes safe ASCII bytes (including `%2e` -> `.` and `%61` -> `a`).
+/// - Resolves `.` and `..` dot segments deterministically.
+#[must_use]
+pub fn normalize_url_path(path: &str) -> String {
+    normalize_url_path_cow(path).into_owned()
 }
 
 /// Zero-allocation strict path-segment prefix matcher operating on already-normalized paths
@@ -856,17 +918,21 @@ fn parse_wildcard_url_or_unsupported(
 
 fn parse_url_prefix(raw_url: &str, hint_lower: &str) -> (AssetKind, String) {
     let pre_query = raw_url.split(['?', '#']).next().unwrap_or(raw_url);
-    if let Some((_, after_scheme)) = pre_query.split_once("://") {
-        let (authority, raw_path) = match after_scheme.find('/') {
-            Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
-            None => (after_scheme, ""),
-        };
-        if authority.contains('%') || authority.contains('@') {
-            return unsupported(raw_url, hint_lower);
-        }
-        if contains_forbidden_path_encoding(raw_path) {
-            return unsupported(raw_url, hint_lower);
-        }
+    let Some((raw_scheme, after_scheme)) = pre_query.split_once("://") else {
+        return unsupported(raw_url, hint_lower);
+    };
+    if !raw_scheme.eq_ignore_ascii_case("http") && !raw_scheme.eq_ignore_ascii_case("https") {
+        return unsupported(raw_url, hint_lower);
+    }
+    let (authority, raw_path) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    if authority.is_empty() || authority.contains('%') || authority.contains('@') {
+        return unsupported(raw_url, hint_lower);
+    }
+    if contains_forbidden_path_encoding(raw_path) {
+        return unsupported(raw_url, hint_lower);
     }
 
     let Ok(parsed) = Url::parse(raw_url) else {
@@ -1111,8 +1177,6 @@ struct UrlPrefixMeta {
 #[derive(Debug, Clone)]
 struct WildcardUrlExclusion {
     rule_id: Box<str>,
-    base_domain: Box<str>,
-    dot_suffix: Box<str>,
     port: Option<u16>,
     path_prefix: Box<str>,
 }
@@ -1123,10 +1187,28 @@ struct HostGlobExclusion {
     pattern_lower: Box<str>,
 }
 
+/// Extracts the longest rightmost wildcard-free DNS suffix of a host glob pattern
+/// (e.g. `"staging-*.example.com"` -> `Some("example.com")`, `"staging-*"` -> `None`).
+fn host_glob_fixed_label_suffix(pattern_lower: &str) -> Option<&str> {
+    let mut suffix_start: Option<usize> = None;
+    let mut pos = pattern_lower.len();
+    for label in pattern_lower.rsplit('.') {
+        let label_start = pos.saturating_sub(label.len());
+        if label.is_empty() || label.contains('*') || label.contains('?') {
+            break;
+        }
+        suffix_start = Some(label_start);
+        pos = label_start.saturating_sub(1);
+    }
+    suffix_start.map(|idx| &pattern_lower[idx..])
+}
+
 #[derive(Debug, Clone, Default)]
 struct WildcardTrieNode<T> {
     children: HashMap<Box<str>, usize>,
     entries: Vec<T>,
+    subtree_has_entry: bool,
+    child_has_entry: bool,
 }
 
 /// Flat arena reversed-label suffix trie for `*.base_domain` rules (`O(labels)` zero-alloc lookup).
@@ -1141,6 +1223,8 @@ impl<T> Default for WildcardTrie<T> {
             nodes: vec![WildcardTrieNode {
                 children: HashMap::new(),
                 entries: Vec::new(),
+                subtree_has_entry: false,
+                child_has_entry: false,
             }],
         }
     }
@@ -1149,7 +1233,9 @@ impl<T> Default for WildcardTrie<T> {
 impl<T> WildcardTrie<T> {
     fn insert(&mut self, base_domain: &str, entry: T) {
         let mut cur = 0_usize;
+        self.nodes[cur].subtree_has_entry = true;
         for label in base_domain.rsplit('.') {
+            self.nodes[cur].child_has_entry = true;
             if let Some(&next) = self.nodes[cur].children.get(label) {
                 cur = next;
             } else {
@@ -1157,10 +1243,13 @@ impl<T> WildcardTrie<T> {
                 self.nodes.push(WildcardTrieNode {
                     children: HashMap::new(),
                     entries: Vec::new(),
+                    subtree_has_entry: false,
+                    child_has_entry: false,
                 });
                 self.nodes[cur].children.insert(label.into(), next_idx);
                 cur = next_idx;
             }
+            self.nodes[cur].subtree_has_entry = true;
         }
         self.nodes[cur].entries.push(entry);
     }
@@ -1191,34 +1280,81 @@ impl<T> WildcardTrie<T> {
         }
     }
 
+    /// Visits all entries whose key equals `canonical_host` OR is a strict domain suffix of
+    /// `canonical_host` (`O(labels)`, zero allocations).
+    fn visit_suffixes_inclusive<F>(&self, canonical_host: &str, mut f: F)
+    where
+        F: FnMut(&T) -> bool,
+    {
+        let mut cur = 0_usize;
+        for label in canonical_host.rsplit('.') {
+            let Some(&next) = self.nodes[cur].children.get(label) else {
+                break;
+            };
+            cur = next;
+            for entry in &self.nodes[cur].entries {
+                if !f(entry) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Returns `true` iff any inserted key equals `base_domain` or is a strict descendant
+    /// (`*.base_domain`) in strictly `O(labels)` time.
+    fn has_exact_or_descendant(&self, base_domain: &str) -> bool {
+        let mut cur = 0_usize;
+        for label in base_domain.rsplit('.') {
+            let Some(&next) = self.nodes[cur].children.get(label) else {
+                return false;
+            };
+            cur = next;
+        }
+        self.nodes[cur].subtree_has_entry
+    }
+
     /// Returns `true` if ANY wildcard entry in this trie overlaps `base_domain` or any
     /// subdomain `*.base_domain` (i.e., an ancestor wildcard `*.parent`, exact `*.base_domain`,
-    /// or descendant wildcard `*.sub.base_domain`).
+    /// or descendant wildcard `*.sub.base_domain`) in strictly `O(labels)` time.
     fn has_any_overlap_with(&self, base_domain: &str) -> bool {
         let mut cur = 0_usize;
         for label in base_domain.rsplit('.') {
-            if let Some(node) = self.nodes.get(cur) {
-                if !node.entries.is_empty() {
-                    return true;
-                }
-                let Some(&next) = node.children.get(label) else {
-                    return false;
-                };
-                cur = next;
-            } else {
+            let Some(node) = self.nodes.get(cur) else {
                 return false;
+            };
+            if !node.entries.is_empty() {
+                return true;
             }
+            let Some(&next) = node.children.get(label) else {
+                return false;
+            };
+            cur = next;
         }
-        // Check exact node `base_domain` and every descendant subtree (`*.sub.base_domain`).
-        let mut stack = vec![cur];
-        while let Some(idx) = stack.pop() {
-            if let Some(node) = self.nodes.get(idx) {
-                if !node.entries.is_empty() {
-                    return true;
-                }
-                for &child in node.children.values() {
-                    stack.push(child);
-                }
+        self.nodes.get(cur).is_some_and(|n| n.subtree_has_entry)
+    }
+
+    /// Returns `true` if any entry stored along ancestors of `base_domain` (or at `base_domain`)
+    /// satisfies `predicate`, OR if any strict descendant beneath `base_domain` exists (`O(labels)`).
+    fn has_glob_overlap_with<F>(&self, base_domain: &str, mut predicate: F) -> bool
+    where
+        F: FnMut(&T) -> bool,
+    {
+        let mut cur = 0_usize;
+        for label in base_domain.rsplit('.') {
+            let Some(node) = self.nodes.get(cur) else {
+                return false;
+            };
+            if node.entries.iter().any(&mut predicate) {
+                return true;
+            }
+            let Some(&next) = node.children.get(label) else {
+                return false;
+            };
+            cur = next;
+        }
+        if let Some(node) = self.nodes.get(cur) {
+            if node.child_has_entry || node.entries.iter().any(&mut predicate) {
+                return true;
             }
         }
         false
@@ -1516,6 +1652,54 @@ fn parse_fallback_exclusion(raw: &str) -> ParsedFallbackExclusion {
 type MobileKey = (Box<str>, Box<str>);
 type RepoKey = (Box<str>, Box<str>, Box<str>);
 
+#[inline]
+const fn scope_action_slot(action: ScopeAction) -> usize {
+    match action {
+        ScopeAction::Passive => 0,
+        ScopeAction::ActiveSafe => 1,
+        ScopeAction::AuthorizedAuthDiff => 2,
+        ScopeAction::WhiteboxRepo => 3,
+    }
+}
+
+fn compute_post_dns_ip_decision(programs: &[CompiledProgramMeta], action: ScopeAction) -> ScopeDecision {
+    let mut policy_denial: Option<String> = None;
+    for prog in programs {
+        let has_non_ip_scope = prog.has_domain_or_url_includes || prog.has_asn_includes;
+        if has_non_ip_scope {
+            if let Some(bad_exc) = &prog.unparseable_network_exclusion_rule_id {
+                return ScopeDecision::Deny {
+                    reason: ScopeDenyReason::ExplicitlyExcluded {
+                        rule_id: bad_exc.to_string(),
+                    },
+                };
+            }
+            match prog.action_permitted(action) {
+                Ok(()) => {
+                    return ScopeDecision::Allow {
+                        program_id: prog.program_id.to_string(),
+                        rule_id: "post_dns_ip_cleared".into(),
+                        eligible_for_bounty: true,
+                    };
+                }
+                Err(detail) => {
+                    policy_denial.get_or_insert(detail);
+                }
+            }
+        }
+    }
+
+    if let Some(detail) = policy_denial {
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::PolicyDisallowed { detail },
+        }
+    } else {
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::NotInScope,
+        }
+    }
+}
+
 /// Authoritative, fail-closed compiled scope AST enforcing:
 /// `MalformedCheck -> HardBlockInfra -> Program Exclusions -> Program Policy -> Includes -> Deny`.
 #[derive(Debug, Clone)]
@@ -1527,8 +1711,15 @@ pub struct CompiledScopeAst {
     exclude_fallback_wildcards: WildcardTrie<Box<str>>,
     exclude_fallback_wildcard_bases: BTreeSet<Box<str>>,
     exclude_url_by_host: HashMap<Box<str>, Vec<UrlPrefixMeta>>,
-    exclude_wildcard_urls: Vec<WildcardUrlExclusion>,
-    exclude_host_globs: Vec<HostGlobExclusion>,
+    /// Reversed-label index over `exclude_exact_hosts` and `exclude_url_by_host` keys for `O(L)`
+    /// `wildcard_has_overlapping_exclusion` checks.
+    exclude_exact_and_url_hosts_trie: WildcardTrie<()>,
+    /// Reversed-label trie for `https://*.base/path` wildcard-URL exclusions (`O(L)` lookup).
+    exclude_wildcard_urls_trie: WildcardTrie<WildcardUrlExclusion>,
+    /// Reversed-label trie for suffix-anchored host globs (`staging-*.example.com`, `O(L)` lookup).
+    exclude_host_globs_trie: WildcardTrie<HostGlobExclusion>,
+    /// Fallback list for trailing-wildcard host globs lacking any fixed rightmost label.
+    exclude_host_globs_unanchored: Vec<HostGlobExclusion>,
     exclude_v4: BitRadixTrie<Box<str>>,
     exclude_v6: BitRadixTrie<Box<str>>,
     exclude_asns: HashSet<u32>,
@@ -1543,6 +1734,8 @@ pub struct CompiledScopeAst {
     include_asns: HashMap<u32, Vec<RuleMeta>>,
     include_mobile: HashMap<MobileKey, Vec<RuleMeta>>,
     include_repos: HashMap<RepoKey, Vec<RuleMeta>>,
+    has_any_unparseable_network_excl: bool,
+    post_dns_ip_decisions: [ScopeDecision; 4],
     bounty_only: bool,
     allow_loopback_sim: bool,
 }
@@ -1561,6 +1754,9 @@ impl CompiledScopeAst {
     /// rule so an excluded asset in one program is never accidentally targeted via another.
     #[must_use]
     pub fn from_programs(programs: &[ProgramRecord]) -> Self {
+        let deny_not_in_scope = ScopeDecision::Deny {
+            reason: ScopeDenyReason::NotInScope,
+        };
         let mut ast = Self {
             programs: Vec::with_capacity(programs.len()),
             exclude_exact_hosts: HashMap::new(),
@@ -1568,8 +1764,10 @@ impl CompiledScopeAst {
             exclude_fallback_wildcards: WildcardTrie::default(),
             exclude_fallback_wildcard_bases: BTreeSet::new(),
             exclude_url_by_host: HashMap::new(),
-            exclude_wildcard_urls: Vec::new(),
-            exclude_host_globs: Vec::new(),
+            exclude_exact_and_url_hosts_trie: WildcardTrie::default(),
+            exclude_wildcard_urls_trie: WildcardTrie::default(),
+            exclude_host_globs_trie: WildcardTrie::default(),
+            exclude_host_globs_unanchored: Vec::new(),
             exclude_v4: BitRadixTrie::default(),
             exclude_v6: BitRadixTrie::default(),
             exclude_asns: HashSet::new(),
@@ -1583,6 +1781,13 @@ impl CompiledScopeAst {
             include_asns: HashMap::new(),
             include_mobile: HashMap::new(),
             include_repos: HashMap::new(),
+            has_any_unparseable_network_excl: false,
+            post_dns_ip_decisions: [
+                deny_not_in_scope.clone(),
+                deny_not_in_scope.clone(),
+                deny_not_in_scope.clone(),
+                deny_not_in_scope,
+            ],
             bounty_only: false,
             allow_loopback_sim: false,
         };
@@ -1596,7 +1801,9 @@ impl CompiledScopeAst {
                 let rid: Box<str> = rule.rule_id.as_str().into();
                 match &rule.kind {
                     AssetKind::ApexDomain { domain } => {
-                        let d: Box<str> = domain.to_ascii_lowercase().into();
+                        let d_low = domain.to_ascii_lowercase();
+                        ast.exclude_exact_and_url_hosts_trie.insert(&d_low, ());
+                        let d: Box<str> = d_low.into();
                         ast.exclude_exact_hosts.entry(d).or_insert(rid);
                     }
                     AssetKind::WildcardDomain {
@@ -1605,6 +1812,7 @@ impl CompiledScopeAst {
                     } => {
                         let base = base_domain.to_ascii_lowercase();
                         if *include_apex {
+                            ast.exclude_exact_and_url_hosts_trie.insert(&base, ());
                             ast.exclude_exact_hosts
                                 .entry(base.as_str().into())
                                 .or_insert_with(|| rid.clone());
@@ -1617,7 +1825,9 @@ impl CompiledScopeAst {
                         port,
                         path_prefix,
                     } => {
-                        let h: Box<str> = host.to_ascii_lowercase().into();
+                        let h_low = host.to_ascii_lowercase();
+                        ast.exclude_exact_and_url_hosts_trie.insert(&h_low, ());
+                        let h: Box<str> = h_low.into();
                         let norm_p: Box<str> = normalize_url_path(path_prefix).into();
                         ast.exclude_url_by_host
                             .entry(h)
@@ -1679,6 +1889,7 @@ impl CompiledScopeAst {
                     AssetKind::UnsupportedManual { .. } => {
                         match parse_fallback_exclusion(&rule.raw_identifier) {
                             ParsedFallbackExclusion::WildcardDomain(base) => {
+                                ast.exclude_exact_and_url_hosts_trie.insert(&base, ());
                                 ast.exclude_exact_hosts
                                     .entry(base.as_str().into())
                                     .or_insert_with(|| rid.clone());
@@ -1692,20 +1903,27 @@ impl CompiledScopeAst {
                                 port,
                                 path_prefix,
                             } => {
-                                let dot_suffix = format!(".{base_domain}");
-                                ast.exclude_wildcard_urls.push(WildcardUrlExclusion {
-                                    rule_id: rid,
-                                    base_domain: base_domain.into(),
-                                    dot_suffix: dot_suffix.into(),
-                                    port,
-                                    path_prefix: path_prefix.into(),
-                                });
+                                ast.exclude_wildcard_urls_trie.insert(
+                                    &base_domain,
+                                    WildcardUrlExclusion {
+                                        rule_id: rid,
+                                        port,
+                                        path_prefix: path_prefix.into(),
+                                    },
+                                );
                             }
                             ParsedFallbackExclusion::HostGlob(pattern_lower) => {
-                                ast.exclude_host_globs.push(HostGlobExclusion {
+                                let glob = HostGlobExclusion {
                                     rule_id: rid,
-                                    pattern_lower: pattern_lower.into(),
-                                });
+                                    pattern_lower: pattern_lower.as_str().into(),
+                                };
+                                if let Some(fixed_suffix) =
+                                    host_glob_fixed_label_suffix(&pattern_lower)
+                                {
+                                    ast.exclude_host_globs_trie.insert(fixed_suffix, glob);
+                                } else {
+                                    ast.exclude_host_globs_unanchored.push(glob);
+                                }
                             }
                             ParsedFallbackExclusion::UnparseableNetwork => {
                                 unparseable_network_exclusion_rule_id.get_or_insert(rid);
@@ -1820,6 +2038,9 @@ impl CompiledScopeAst {
                 }
             }
 
+            if unparseable_network_exclusion_rule_id.is_some() {
+                ast.has_any_unparseable_network_excl = true;
+            }
             ast.programs.push(CompiledProgramMeta {
                 program_id: record.program_id.as_str().into(),
                 active: record.active,
@@ -1830,6 +2051,13 @@ impl CompiledScopeAst {
                 unparseable_network_exclusion_rule_id,
             });
         }
+
+        ast.post_dns_ip_decisions = [
+            compute_post_dns_ip_decision(&ast.programs, ScopeAction::Passive),
+            compute_post_dns_ip_decision(&ast.programs, ScopeAction::ActiveSafe),
+            compute_post_dns_ip_decision(&ast.programs, ScopeAction::AuthorizedAuthDiff),
+            compute_post_dns_ip_decision(&ast.programs, ScopeAction::WhiteboxRepo),
+        ];
 
         ast
     }
@@ -1933,76 +2161,74 @@ impl CompiledScopeAst {
         raw_host: &str,
         port: Option<u16>,
     ) -> Option<String> {
-        let canonical = self.canonicalize_host_or_ip_str(raw_host)?;
-        if let Some(urls) = self.exclude_url_by_host.get(canonical.as_str()) {
+        let canonical = self.canonicalize_host_or_ip_cow(raw_host)?;
+        if let Some(urls) = self.exclude_url_by_host.get(canonical.as_ref()) {
             for u in urls {
                 if u.path_prefix.as_ref() != "/" && exclusion_port_matches(u.port, port) {
                     return Some(u.meta.rule_id.to_string());
                 }
             }
         }
-        for wu in &self.exclude_wildcard_urls {
-            if (canonical == wu.base_domain.as_ref() || canonical.ends_with(wu.dot_suffix.as_ref()))
-                && wu.path_prefix.as_ref() != "/"
-                && exclusion_port_matches(wu.port, port)
-            {
-                return Some(wu.rule_id.to_string());
-            }
-        }
-        None
+        let mut found: Option<String> = None;
+        self.exclude_wildcard_urls_trie
+            .visit_suffixes_inclusive(canonical.as_ref(), |wu| {
+                if wu.path_prefix.as_ref() != "/" && exclusion_port_matches(wu.port, port) {
+                    found = Some(wu.rule_id.to_string());
+                    return false;
+                }
+                true
+            });
+        found
     }
 
     /// Returns `true` if ANY compiled program contains an unparseable network/CIDR/IP exclusion
     /// rule, requiring fail-closed exporters to withhold all positive scope entries.
     #[must_use]
-    pub fn has_unparseable_network_exclusion(&self) -> bool {
-        self.programs
-            .iter()
-            .any(|p| p.unparseable_network_exclusion_rule_id.is_some())
+    pub const fn has_unparseable_network_exclusion(&self) -> bool {
+        self.has_any_unparseable_network_excl
     }
 
     /// Returns `true` if `base_domain` or ANY subdomain `*.base_domain` overlaps an exclusion
     /// that coarse allowlists lacking negation syntax (e.g. `caplock.toml`) cannot enforce.
     ///
-    /// Covers `unparseable_network_exclusion_rule_id`, `exclude_exact_hosts`,
-    /// `exclude_wildcards`, `exclude_url_by_host`, `exclude_wildcard_urls`, and
-    /// `exclude_host_globs` fail-closed.
+    /// Evaluates in `O(labels)` via reversed-label suffix tries across `exclude_exact_hosts`,
+    /// `exclude_wildcards`, `exclude_url_by_host`, `exclude_wildcard_urls_trie`, and
+    /// `exclude_host_globs_trie`.
     #[must_use]
     pub fn wildcard_has_overlapping_exclusion(&self, base_domain: &str) -> bool {
         if self.has_unparseable_network_exclusion() {
             return true;
         }
-        let Ok(base) = canonicalize_domain(base_domain) else {
+        let Ok(base) = canonicalize_domain_cow(base_domain) else {
             return true;
         };
+        if self
+            .exclude_exact_and_url_hosts_trie
+            .has_exact_or_descendant(base.as_ref())
+        {
+            return true;
+        }
+        if self.exclude_wildcards.has_any_overlap_with(base.as_ref()) {
+            return true;
+        }
+        if self
+            .exclude_wildcard_urls_trie
+            .has_any_overlap_with(base.as_ref())
+        {
+            return true;
+        }
         let dot_base = format!(".{base}");
         if self
-            .exclude_exact_hosts
-            .keys()
-            .any(|h| h.as_ref() == base.as_str() || h.ends_with(&dot_base))
+            .exclude_host_globs_trie
+            .has_glob_overlap_with(base.as_ref(), |g| {
+                host_glob_can_overlap_domain(&g.pattern_lower, base.as_ref(), &dot_base)
+            })
         {
             return true;
         }
-        if self.exclude_wildcards.has_any_overlap_with(&base) {
-            return true;
-        }
-        if self
-            .exclude_url_by_host
-            .keys()
-            .any(|h| h.as_ref() == base.as_str() || h.ends_with(&dot_base))
-        {
-            return true;
-        }
-        if self.exclude_wildcard_urls.iter().any(|wu| {
-            wu.base_domain.as_ref() == base.as_str()
-                || wu.base_domain.ends_with(&dot_base)
-                || base.ends_with(wu.dot_suffix.as_ref())
-        }) {
-            return true;
-        }
-        self.exclude_host_globs
+        self.exclude_host_globs_unanchored
             .iter()
-            .any(|g| host_glob_can_overlap_domain(&g.pattern_lower, &base, &dot_base))
+            .any(|g| host_glob_can_overlap_domain(&g.pattern_lower, base.as_ref(), &dot_base))
     }
 
     /// Iterates deterministically over canonical base domains extracted from fallback
@@ -2022,23 +2248,33 @@ impl CompiledScopeAst {
         if self.has_unparseable_network_exclusion() {
             return true;
         }
-        let Ok(base) = canonicalize_domain(base_domain) else {
+        let Ok(base) = canonicalize_domain_cow(base_domain) else {
             return true;
         };
-        if self.exclude_fallback_wildcards.has_any_overlap_with(&base) {
+        if self
+            .exclude_fallback_wildcards
+            .has_any_overlap_with(base.as_ref())
+        {
+            return true;
+        }
+        if self
+            .exclude_wildcard_urls_trie
+            .has_any_overlap_with(base.as_ref())
+        {
             return true;
         }
         let dot_base = format!(".{base}");
-        if self.exclude_wildcard_urls.iter().any(|wu| {
-            wu.base_domain.as_ref() == base.as_str()
-                || wu.base_domain.ends_with(&dot_base)
-                || base.ends_with(wu.dot_suffix.as_ref())
-        }) {
+        if self
+            .exclude_host_globs_trie
+            .has_glob_overlap_with(base.as_ref(), |g| {
+                host_glob_can_overlap_domain(&g.pattern_lower, base.as_ref(), &dot_base)
+            })
+        {
             return true;
         }
-        self.exclude_host_globs
+        self.exclude_host_globs_unanchored
             .iter()
-            .any(|g| host_glob_can_overlap_domain(&g.pattern_lower, &base, &dot_base))
+            .any(|g| host_glob_can_overlap_domain(&g.pattern_lower, base.as_ref(), &dot_base))
     }
 
     /// Returns `true` if `raw_host` has path-restricted `UrlPrefix` include rules (`path_prefix != "/"`)
@@ -2046,14 +2282,14 @@ impl CompiledScopeAst {
     /// `UrlPrefix`) include covering that host/port.
     #[must_use]
     pub fn is_host_only_path_restricted(&self, raw_host: &str, port: Option<u16>) -> bool {
-        let Some(canonical) = self.canonicalize_host_or_ip_str(raw_host) else {
+        let Some(canonical) = self.canonicalize_host_or_ip_cow(raw_host) else {
             return false;
         };
-        if self.has_host_wide_include(&canonical, port) {
+        if self.has_host_wide_include(canonical.as_ref(), port) {
             return false;
         }
         self.include_url_by_host
-            .get(canonical.as_str())
+            .get(canonical.as_ref())
             .is_some_and(|urls| {
                 urls.iter().any(|u| {
                     self.meta_eligible(&u.meta)
@@ -2064,11 +2300,12 @@ impl CompiledScopeAst {
     }
 
     /// Evaluates a `CONNECT host:port` tunnel target against full port/path-exclusion and
-    /// path-restriction invariants (`#96 #2`).
+    /// path-restriction invariants (`#96 #2`, `#273 #2`).
     ///
     /// Denies `CONNECT` when:
     /// - `port == 0` or host is malformed / hard-blocked / excluded;
-    /// - the host carries ANY path-specific exclusion on `port` (because TLS hides HTTP paths);
+    /// - the host/IP carries ANY root or path-specific URL exclusion (including wildcard-URL
+    ///   exclusions across active and inactive programs) matching `port`;
     /// - the host is authorized SOLELY via a path-restricted `UrlPrefix` (`path_prefix != "/"`)
     ///   or a `UrlPrefix` pinned to a different port.
     #[must_use]
@@ -2115,10 +2352,16 @@ impl CompiledScopeAst {
                     reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
                 };
             }
-            if let Some(rule_id) = self.host_has_path_specific_exclusion(&ip_str, Some(port)) {
-                return ScopeDecision::Deny {
-                    reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
-                };
+            if let Some(urls) = self.exclude_url_by_host.get(ip_str.as_str()) {
+                for u in urls {
+                    if exclusion_port_matches(u.port, Some(port)) {
+                        return ScopeDecision::Deny {
+                            reason: ScopeDenyReason::ExplicitlyExcluded {
+                                rule_id: u.meta.rule_id.to_string(),
+                            },
+                        };
+                    }
+                }
             }
             // Check direct IP/CIDR include or root UrlPrefix include on matching port.
             let direct = self.evaluate_direct_ip(ip, action);
@@ -2128,25 +2371,26 @@ impl CompiledScopeAst {
             return self.evaluate_connect_url_prefix_includes(&ip_str, port, action, direct);
         }
 
-        let canonical = match canonicalize_domain(raw_host) {
+        let canonical = match canonicalize_domain_cow(raw_host) {
             Ok(c) => c,
             Err(reason) => return ScopeDecision::Deny { reason },
         };
-        if is_hard_blocked_hostname(&canonical, self.allow_loopback_sim) {
+        if is_hard_blocked_hostname(canonical.as_ref(), self.allow_loopback_sim) {
             return ScopeDecision::Deny {
                 reason: ScopeDenyReason::HardBlockedInfra {
                     category: "blocked_hostname".into(),
-                    value: canonical,
+                    value: canonical.into_owned(),
                 },
             };
         }
-        if let Some(rule_id) = self.find_host_exclusion(&canonical) {
+        if let Some(rule_id) = self.find_host_exclusion(canonical.as_ref()) {
             return ScopeDecision::Deny {
                 reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
             };
         }
         // Fail closed on any path-specific exclusion for this host/port (CONNECT cannot see paths).
-        if let Some(rule_id) = self.host_has_path_specific_exclusion(&canonical, Some(port)) {
+        if let Some(rule_id) = self.host_has_path_specific_exclusion(canonical.as_ref(), Some(port))
+        {
             return ScopeDecision::Deny {
                 reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
             };
@@ -2154,14 +2398,14 @@ impl CompiledScopeAst {
 
         // Check host-wide includes (`ApexDomain`, `WildcardDomain`) first.
         let mut policy_denial: Option<String> = None;
-        if let Some(rules) = self.include_exact_hosts.get(canonical.as_str()) {
+        if let Some(rules) = self.include_exact_hosts.get(canonical.as_ref()) {
             if let Some(dec) = self.try_allow_rules(rules, action, &mut policy_denial) {
                 return dec;
             }
         }
         let mut wild_decision: Option<ScopeDecision> = None;
         self.include_wildcards
-            .visit_strict_suffixes(&canonical, |meta| {
+            .visit_strict_suffixes(canonical.as_ref(), |meta| {
                 if let Some(dec) = self.try_allow_rule(meta, action, &mut policy_denial) {
                     wild_decision = Some(dec);
                     return false;
@@ -2182,7 +2426,7 @@ impl CompiledScopeAst {
                 reason: ScopeDenyReason::NotInScope,
             }
         };
-        self.evaluate_connect_url_prefix_includes(&canonical, port, action, fallback)
+        self.evaluate_connect_url_prefix_includes(canonical.as_ref(), port, action, fallback)
     }
 
     fn evaluate_connect_url_prefix_includes(
@@ -2238,40 +2482,43 @@ impl CompiledScopeAst {
         port: Option<u16>,
         include_path_prefix: &str,
     ) -> Option<String> {
-        let canonical = self.canonicalize_host_or_ip_str(raw_host)?;
-        let norm_inc = normalize_url_path(include_path_prefix);
-        if let Some(urls) = self.exclude_url_by_host.get(canonical.as_str()) {
+        let canonical = self.canonicalize_host_or_ip_cow(raw_host)?;
+        let norm_inc = normalize_url_path_cow(include_path_prefix);
+        if let Some(urls) = self.exclude_url_by_host.get(canonical.as_ref()) {
             for u in urls {
                 if exclusion_port_matches(u.port, port)
-                    && (url_path_matches_prefix_norm(&u.path_prefix, &norm_inc, true)
-                        || url_path_matches_prefix_norm(&norm_inc, &u.path_prefix, true))
+                    && (url_path_matches_prefix_norm(&u.path_prefix, norm_inc.as_ref(), true)
+                        || url_path_matches_prefix_norm(norm_inc.as_ref(), &u.path_prefix, true))
                 {
                     return Some(u.meta.rule_id.to_string());
                 }
             }
         }
-        for wu in &self.exclude_wildcard_urls {
-            if (canonical == wu.base_domain.as_ref() || canonical.ends_with(wu.dot_suffix.as_ref()))
-                && exclusion_port_matches(wu.port, port)
-                && (url_path_matches_prefix_norm(&wu.path_prefix, &norm_inc, true)
-                    || url_path_matches_prefix_norm(&norm_inc, &wu.path_prefix, true))
-            {
-                return Some(wu.rule_id.to_string());
-            }
-        }
-        None
+        let mut found: Option<String> = None;
+        self.exclude_wildcard_urls_trie
+            .visit_suffixes_inclusive(canonical.as_ref(), |wu| {
+                if exclusion_port_matches(wu.port, port)
+                    && (url_path_matches_prefix_norm(&wu.path_prefix, norm_inc.as_ref(), true)
+                        || url_path_matches_prefix_norm(norm_inc.as_ref(), &wu.path_prefix, true))
+                {
+                    found = Some(wu.rule_id.to_string());
+                    return false;
+                }
+                true
+            });
+        found
     }
 
-    fn canonicalize_host_or_ip_str(&self, raw_host: &str) -> Option<String> {
-        let unbracketed = raw_host
-            .trim()
+    fn canonicalize_host_or_ip_cow<'a>(&self, raw_host: &'a str) -> Option<Cow<'a, str>> {
+        let trimmed = raw_host.trim();
+        let unbracketed = trimmed
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(raw_host.trim());
+            .unwrap_or(trimmed);
         if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-            return Some(ip.to_string());
+            return Some(Cow::Owned(ip.to_string()));
         }
-        canonicalize_domain(unbracketed).ok()
+        canonicalize_domain_cow(unbracketed).ok()
     }
 
     fn has_host_wide_include(&self, canonical_host: &str, port: Option<u16>) -> bool {
@@ -2360,7 +2607,7 @@ impl CompiledScopeAst {
     }
 
     /// Evaluates host-level exclusions across exact hosts, wildcard trie, root-wide `UrlPrefix`
-    /// exclusions, and host-glob exclusions (`staging-*.example.com`).
+    /// exclusions, wildcard-URL trie, and suffix-indexed host-glob exclusions (`O(labels)`).
     fn find_host_exclusion(&self, canonical_host: &str) -> Option<String> {
         if let Some(rid) = self.exclude_exact_hosts.get(canonical_host) {
             return Some(rid.to_string());
@@ -2381,15 +2628,35 @@ impl CompiledScopeAst {
                 }
             }
         }
-        for wu in &self.exclude_wildcard_urls {
-            if wu.path_prefix.as_ref() == "/"
-                && (canonical_host == wu.base_domain.as_ref()
-                    || canonical_host.ends_with(wu.dot_suffix.as_ref()))
-            {
-                return Some(wu.rule_id.to_string());
-            }
+        let mut wurl_rid: Option<String> = None;
+        self.exclude_wildcard_urls_trie
+            .visit_suffixes_inclusive(canonical_host, |wu| {
+                if wu.path_prefix.as_ref() == "/" {
+                    wurl_rid = Some(wu.rule_id.to_string());
+                    return false;
+                }
+                true
+            });
+        if wurl_rid.is_some() {
+            return wurl_rid;
         }
-        for glob in &self.exclude_host_globs {
+        self.find_host_glob_exclusion(canonical_host)
+    }
+
+    fn find_host_glob_exclusion(&self, canonical_host: &str) -> Option<String> {
+        let mut glob_rid: Option<String> = None;
+        self.exclude_host_globs_trie
+            .visit_suffixes_inclusive(canonical_host, |glob| {
+                if glob_matches_ascii(&glob.pattern_lower, canonical_host) {
+                    glob_rid = Some(glob.rule_id.to_string());
+                    return false;
+                }
+                true
+            });
+        if glob_rid.is_some() {
+            return glob_rid;
+        }
+        for glob in &self.exclude_host_globs_unanchored {
             if glob_matches_ascii(&glob.pattern_lower, canonical_host) {
                 return Some(glob.rule_id.to_string());
             }
@@ -2419,23 +2686,23 @@ impl CompiledScopeAst {
             return self.evaluate_direct_ip(ip, action);
         }
 
-        let canonical = match canonicalize_domain(trimmed) {
+        let canonical = match canonicalize_domain_cow(trimmed) {
             Ok(c) => c,
             Err(reason) => return ScopeDecision::Deny { reason },
         };
 
         // Step 2: Unconditional hard-blocked metadata/loopback hostnames.
-        if is_hard_blocked_hostname(&canonical, self.allow_loopback_sim) {
+        if is_hard_blocked_hostname(canonical.as_ref(), self.allow_loopback_sim) {
             return ScopeDecision::Deny {
                 reason: ScopeDenyReason::HardBlockedInfra {
                     category: "blocked_hostname".into(),
-                    value: canonical,
+                    value: canonical.into_owned(),
                 },
             };
         }
 
         // Step 3: Program exclusions ALWAYS win before includes.
-        if let Some(rule_id) = self.find_host_exclusion(&canonical) {
+        if let Some(rule_id) = self.find_host_exclusion(canonical.as_ref()) {
             return ScopeDecision::Deny {
                 reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
             };
@@ -2443,14 +2710,14 @@ impl CompiledScopeAst {
 
         // Step 4: Positive includes + program activity/automation policy.
         let mut policy_denial: Option<String> = None;
-        if let Some(rules) = self.include_exact_hosts.get(canonical.as_str()) {
+        if let Some(rules) = self.include_exact_hosts.get(canonical.as_ref()) {
             if let Some(dec) = self.try_allow_rules(rules, action, &mut policy_denial) {
                 return dec;
             }
         }
         let mut wild_decision: Option<ScopeDecision> = None;
         self.include_wildcards
-            .visit_strict_suffixes(&canonical, |meta| {
+            .visit_strict_suffixes(canonical.as_ref(), |meta| {
                 if let Some(dec) = self.try_allow_rule(meta, action, &mut policy_denial) {
                     wild_decision = Some(dec);
                     return false;
@@ -2460,12 +2727,24 @@ impl CompiledScopeAst {
         if let Some(dec) = wild_decision {
             return dec;
         }
-        if let Some(urls) = self.include_url_by_host.get(canonical.as_str()) {
+        let mut saw_path_restricted_active = false;
+        if let Some(urls) = self.include_url_by_host.get(canonical.as_ref()) {
             for u in urls {
+                if u.path_prefix.as_ref() != "/" && action.is_active() {
+                    if self.meta_eligible(&u.meta) {
+                        saw_path_restricted_active = true;
+                    }
+                    continue;
+                }
                 if let Some(dec) = self.try_allow_rule(&u.meta, action, &mut policy_denial) {
                     return dec;
                 }
             }
+        }
+        if saw_path_restricted_active && policy_denial.is_none() {
+            policy_denial = Some(format!(
+                "host `{canonical}` is only authorized via path-restricted UrlPrefix; active host-level action denied (evaluate full URL instead)"
+            ));
         }
 
         if let Some(detail) = policy_denial {
@@ -2492,34 +2771,55 @@ impl CompiledScopeAst {
                 },
             };
         }
-        if let Some((_, after_scheme)) = pre_query.split_once("://") {
-            let (authority, raw_path) = match after_scheme.find('/') {
-                Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
-                None => (after_scheme, ""),
+        let Some((raw_scheme, after_scheme)) = pre_query.split_once("://") else {
+            return ScopeDecision::Deny {
+                reason: ScopeDenyReason::MalformedCandidate {
+                    detail: format!(
+                        "URL `{trimmed}` must contain strict `scheme://authority` separator"
+                    ),
+                },
             };
-            if authority.contains('@') {
-                return ScopeDecision::Deny {
-                    reason: ScopeDenyReason::MalformedCandidate {
-                        detail: "URL userinfo (`@`) is forbidden".into(),
-                    },
-                };
-            }
-            if authority.contains('%') {
-                return ScopeDecision::Deny {
-                    reason: ScopeDenyReason::MalformedCandidate {
-                        detail: "URL authority contains percent-encoding or IPv6 zone-ID".into(),
-                    },
-                };
-            }
-            if contains_forbidden_path_encoding(raw_path) {
-                return ScopeDecision::Deny {
-                    reason: ScopeDenyReason::MalformedCandidate {
-                        detail: format!(
-                            "URL path `{raw_path}` contains forbidden encoded slash/backslash/NUL"
-                        ),
-                    },
-                };
-            }
+        };
+        if !raw_scheme.eq_ignore_ascii_case("http") && !raw_scheme.eq_ignore_ascii_case("https") {
+            return ScopeDecision::Deny {
+                reason: ScopeDenyReason::MalformedCandidate {
+                    detail: format!("unsupported URL scheme `{raw_scheme}`"),
+                },
+            };
+        }
+        let (authority, raw_path) = match after_scheme.find('/') {
+            Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+            None => (after_scheme, ""),
+        };
+        if authority.is_empty() {
+            return ScopeDecision::Deny {
+                reason: ScopeDenyReason::MalformedCandidate {
+                    detail: format!("URL `{trimmed}` has empty authority (missing host or triple-slash)"),
+                },
+            };
+        }
+        if authority.contains('@') {
+            return ScopeDecision::Deny {
+                reason: ScopeDenyReason::MalformedCandidate {
+                    detail: "URL userinfo (`@`) is forbidden".into(),
+                },
+            };
+        }
+        if authority.contains('%') {
+            return ScopeDecision::Deny {
+                reason: ScopeDenyReason::MalformedCandidate {
+                    detail: "URL authority contains percent-encoding or IPv6 zone-ID".into(),
+                },
+            };
+        }
+        if contains_forbidden_path_encoding(raw_path) {
+            return ScopeDecision::Deny {
+                reason: ScopeDenyReason::MalformedCandidate {
+                    detail: format!(
+                        "URL path `{raw_path}` contains forbidden encoded slash/backslash/NUL"
+                    ),
+                },
+            };
         }
 
         let parsed = match Url::parse(trimmed) {
@@ -2532,7 +2832,7 @@ impl CompiledScopeAst {
                 };
             }
         };
-        let scheme = parsed.scheme().to_ascii_lowercase();
+        let scheme = parsed.scheme();
         if scheme != "http" && scheme != "https" {
             return ScopeDecision::Deny {
                 reason: ScopeDenyReason::MalformedCandidate {
@@ -2554,7 +2854,7 @@ impl CompiledScopeAst {
                 },
             };
         }
-        if contains_forbidden_path_encoding(parsed.path()) {
+        if parsed.path() != raw_path && contains_forbidden_path_encoding(parsed.path()) {
             return ScopeDecision::Deny {
                 reason: ScopeDenyReason::MalformedCandidate {
                     detail: "URL path contains forbidden encoded slash/backslash/NUL".into(),
@@ -2562,7 +2862,7 @@ impl CompiledScopeAst {
             };
         }
 
-        let (canonical_host, host_ip) = match parsed.host() {
+        let (canonical_host, host_ip): (Cow<'_, str>, Option<IpAddr>) = match parsed.host() {
             Some(Host::Domain(d)) => {
                 if d.contains('%') {
                     return ScopeDecision::Deny {
@@ -2571,13 +2871,13 @@ impl CompiledScopeAst {
                         },
                     };
                 }
-                match canonicalize_domain(d) {
+                match canonicalize_domain_cow(d) {
                     Ok(c) => {
-                        if is_hard_blocked_hostname(&c, self.allow_loopback_sim) {
+                        if is_hard_blocked_hostname(c.as_ref(), self.allow_loopback_sim) {
                             return ScopeDecision::Deny {
                                 reason: ScopeDenyReason::HardBlockedInfra {
                                     category: "blocked_hostname".into(),
-                                    value: c,
+                                    value: c.into_owned(),
                                 },
                             };
                         }
@@ -2596,7 +2896,7 @@ impl CompiledScopeAst {
                         },
                     };
                 }
-                (ip.to_string(), Some(ip))
+                (Cow::Owned(ip.to_string()), Some(ip))
             }
             Some(Host::Ipv6(v6)) => {
                 let ip = IpAddr::V6(v6);
@@ -2608,7 +2908,7 @@ impl CompiledScopeAst {
                         },
                     };
                 }
-                (ip.to_string(), Some(ip))
+                (Cow::Owned(ip.to_string()), Some(ip))
             }
             None => {
                 return ScopeDecision::Deny {
@@ -2620,10 +2920,10 @@ impl CompiledScopeAst {
         };
 
         let effective_port = parsed.port_or_known_default();
-        let norm_path = normalize_url_path(parsed.path());
+        let norm_path = normalize_url_path_cow(parsed.path());
 
-        // Step 3: Exclusions ALWAYS win (case-insensitive & scheme-agnostic across http/https
-        // default ports so protocol downgrade or `/ADMIN` casing never bypasses an exclusion).
+        // Step 3: Exclusions ALWAYS win (case-insensitive & scheme-agnostic across all ports
+        // when port-unspecified so protocol downgrade or `/ADMIN` casing never bypasses exclusions).
         if let Some(ip) = host_ip {
             if let Some(rule_id) = self.find_excluding_cidr_or_ip(ip) {
                 return ScopeDecision::Deny {
@@ -2631,7 +2931,7 @@ impl CompiledScopeAst {
                 };
             }
         } else {
-            if let Some(rid) = self.exclude_exact_hosts.get(canonical_host.as_str()) {
+            if let Some(rid) = self.exclude_exact_hosts.get(canonical_host.as_ref()) {
                 return ScopeDecision::Deny {
                     reason: ScopeDenyReason::ExplicitlyExcluded {
                         rule_id: rid.to_string(),
@@ -2640,7 +2940,7 @@ impl CompiledScopeAst {
             }
             let mut wild_rid: Option<String> = None;
             self.exclude_wildcards
-                .visit_strict_suffixes(&canonical_host, |rid| {
+                .visit_strict_suffixes(canonical_host.as_ref(), |rid| {
                     wild_rid = Some(rid.to_string());
                     false
                 });
@@ -2649,20 +2949,16 @@ impl CompiledScopeAst {
                     reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
                 };
             }
-            for glob in &self.exclude_host_globs {
-                if glob_matches_ascii(&glob.pattern_lower, &canonical_host) {
-                    return ScopeDecision::Deny {
-                        reason: ScopeDenyReason::ExplicitlyExcluded {
-                            rule_id: glob.rule_id.to_string(),
-                        },
-                    };
-                }
+            if let Some(rule_id) = self.find_host_glob_exclusion(canonical_host.as_ref()) {
+                return ScopeDecision::Deny {
+                    reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
+                };
             }
         }
 
-        if let Some(urls) = self.exclude_url_by_host.get(canonical_host.as_str()) {
+        if let Some(urls) = self.exclude_url_by_host.get(canonical_host.as_ref()) {
             for u in urls {
-                if exclusion_url_matches(u, effective_port, &norm_path) {
+                if exclusion_url_matches(u, effective_port, norm_path.as_ref()) {
                     return ScopeDecision::Deny {
                         reason: ScopeDenyReason::ExplicitlyExcluded {
                             rule_id: u.meta.rule_id.to_string(),
@@ -2671,18 +2967,21 @@ impl CompiledScopeAst {
                 }
             }
         }
-        for wu in &self.exclude_wildcard_urls {
-            if (canonical_host == wu.base_domain.as_ref()
-                || canonical_host.ends_with(wu.dot_suffix.as_ref()))
-                && exclusion_port_matches(wu.port, effective_port)
-                && url_path_matches_prefix_norm(&norm_path, &wu.path_prefix, true)
-            {
-                return ScopeDecision::Deny {
-                    reason: ScopeDenyReason::ExplicitlyExcluded {
-                        rule_id: wu.rule_id.to_string(),
-                    },
-                };
-            }
+        let mut wurl_deny: Option<String> = None;
+        self.exclude_wildcard_urls_trie
+            .visit_suffixes_inclusive(canonical_host.as_ref(), |wu| {
+                if exclusion_port_matches(wu.port, effective_port)
+                    && url_path_matches_prefix_norm(norm_path.as_ref(), &wu.path_prefix, true)
+                {
+                    wurl_deny = Some(wu.rule_id.to_string());
+                    return false;
+                }
+                true
+            });
+        if let Some(rule_id) = wurl_deny {
+            return ScopeDecision::Deny {
+                reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
+            };
         }
 
         // Step 4: Positive includes + policy checks (includes remain strict on scheme/port/case).
@@ -2717,14 +3016,14 @@ impl CompiledScopeAst {
                 return dec;
             }
         } else {
-            if let Some(rules) = self.include_exact_hosts.get(canonical_host.as_str()) {
+            if let Some(rules) = self.include_exact_hosts.get(canonical_host.as_ref()) {
                 if let Some(dec) = self.try_allow_rules(rules, action, &mut policy_denial) {
                     return dec;
                 }
             }
             let mut wild_decision: Option<ScopeDecision> = None;
             self.include_wildcards
-                .visit_strict_suffixes(&canonical_host, |meta| {
+                .visit_strict_suffixes(canonical_host.as_ref(), |meta| {
                     if let Some(dec) = self.try_allow_rule(meta, action, &mut policy_denial) {
                         wild_decision = Some(dec);
                         return false;
@@ -2736,9 +3035,9 @@ impl CompiledScopeAst {
             }
         }
 
-        if let Some(urls) = self.include_url_by_host.get(canonical_host.as_str()) {
+        if let Some(urls) = self.include_url_by_host.get(canonical_host.as_ref()) {
             for u in urls {
-                if include_url_matches(u, &scheme, effective_port, &norm_path) {
+                if include_url_matches(u, scheme, effective_port, norm_path.as_ref()) {
                     if let Some(dec) = self.try_allow_rule(&u.meta, action, &mut policy_denial) {
                         return dec;
                     }
@@ -2858,10 +3157,9 @@ impl CompiledScopeAst {
 fn exclusion_port_matches(rule_port: Option<u16>, candidate_port: Option<u16>) -> bool {
     match (rule_port, candidate_port) {
         (Some(rp), Some(cp)) => rp == cp,
-        // A default-port URL exclusion (`port == None`) matches both HTTP (80) and HTTPS (443)
-        // so protocol downgrade never escapes an exclusion.
-        (None, Some(cp)) => cp == 80 || cp == 443,
-        (_, None) => true,
+        // Port-unspecified URL exclusions fail closed across ALL ports so non-default ports
+        // (e.g. `:8443`, `:8080`) and protocol downgrades never bypass an exclusion.
+        (None, _) | (_, None) => true,
     }
 }
 
@@ -2984,42 +3282,9 @@ impl ScopeEvaluator for CompiledScopeAst {
             };
         }
 
-        // 2. For domain/URL/ASN-authorized active programs, allow non-blocked, non-excluded resolved IPs.
-        let mut policy_denial: Option<String> = None;
-        for prog in &self.programs {
-            let has_non_ip_scope = prog.has_domain_or_url_includes || prog.has_asn_includes;
-            if has_non_ip_scope {
-                if let Some(bad_exc) = &prog.unparseable_network_exclusion_rule_id {
-                    return ScopeDecision::Deny {
-                        reason: ScopeDenyReason::ExplicitlyExcluded {
-                            rule_id: bad_exc.to_string(),
-                        },
-                    };
-                }
-                match prog.action_permitted(action) {
-                    Ok(()) => {
-                        return ScopeDecision::Allow {
-                            program_id: prog.program_id.to_string(),
-                            rule_id: "post_dns_ip_cleared".into(),
-                            eligible_for_bounty: true,
-                        };
-                    }
-                    Err(detail) => {
-                        policy_denial.get_or_insert(detail);
-                    }
-                }
-            }
-        }
-
-        if let Some(detail) = policy_denial {
-            ScopeDecision::Deny {
-                reason: ScopeDenyReason::PolicyDisallowed { detail },
-            }
-        } else {
-            ScopeDecision::Deny {
-                reason: ScopeDenyReason::NotInScope,
-            }
-        }
+        // 2. For domain/URL/ASN-authorized active programs, allow non-blocked, non-excluded
+        //    resolved IPs in O(1) via precomputed per-action decision table.
+        self.post_dns_ip_decisions[scope_action_slot(action)].clone()
     }
 
     /// Evaluates every CNAME hop in a DNS resolution chain against hard-blocked metadata
@@ -3038,19 +3303,19 @@ impl ScopeEvaluator for CompiledScopeAst {
         };
 
         for hop in cnames {
-            let canonical = match canonicalize_domain(hop) {
+            let canonical = match canonicalize_domain_cow(hop) {
                 Ok(c) => c,
                 Err(reason) => return ScopeDecision::Deny { reason },
             };
-            if is_hard_blocked_hostname(&canonical, self.allow_loopback_sim) {
+            if is_hard_blocked_hostname(canonical.as_ref(), self.allow_loopback_sim) {
                 return ScopeDecision::Deny {
                     reason: ScopeDenyReason::HardBlockedInfra {
                         category: "blocked_cname_hostname".into(),
-                        value: canonical,
+                        value: canonical.into_owned(),
                     },
                 };
             }
-            if let Some(rule_id) = self.find_host_exclusion(&canonical) {
+            if let Some(rule_id) = self.find_host_exclusion(canonical.as_ref()) {
                 return ScopeDecision::Deny {
                     reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
                 };
@@ -3062,6 +3327,10 @@ impl ScopeEvaluator for CompiledScopeAst {
             rule_id: "cname_chain_cleared".into(),
             eligible_for_bounty: true,
         }
+    }
+
+    fn evaluate_connect_target(&self, host: &str, port: u16, action: ScopeAction) -> ScopeDecision {
+        CompiledScopeAst::evaluate_connect_target(self, host, port, action)
     }
 
     fn allow_loopback_sim(&self) -> bool {
@@ -3197,4 +3466,39 @@ pub fn extract_policy_from_text(prose: &str, base: ProgramPolicy) -> ProgramPoli
     policy.prohibited_classes.dedup();
 
     policy
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn host_glob_fixed_suffix_and_cow_fast_paths() {
+        assert_eq!(
+            host_glob_fixed_label_suffix("staging-*.example.com"),
+            Some("example.com")
+        );
+        assert_eq!(host_glob_fixed_label_suffix("*-dev.a.b.co.uk"), Some("a.b.co.uk"));
+        assert_eq!(host_glob_fixed_label_suffix("staging-*example.com"), Some("com"));
+        assert_eq!(host_glob_fixed_label_suffix("staging-*"), None);
+        assert_eq!(host_glob_fixed_label_suffix("*.internal.*"), None);
+
+        // Zero-alloc Cow fast-paths on canonical lowercase ASCII inputs.
+        assert!(matches!(
+            canonicalize_domain_cow("api.example.com").expect("canon"),
+            Cow::Borrowed("api.example.com")
+        ));
+        assert!(matches!(
+            canonicalize_domain_cow("API.EXAMPLE.COM").expect("canon"),
+            Cow::Owned(ref s) if s == "api.example.com"
+        ));
+        assert!(matches!(
+            normalize_url_path_cow("/v2/items"),
+            Cow::Borrowed("/v2/items")
+        ));
+        assert!(matches!(
+            normalize_url_path_cow("/v2/a/../items"),
+            Cow::Owned(ref s) if s == "/v2/items"
+        ));
+    }
 }

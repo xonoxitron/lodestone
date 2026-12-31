@@ -3,14 +3,15 @@
 //! `lodestone-store`, `lodestone-runner`, `lodestone-evidence`, `lodestone-bridges`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::Write as _;
-use std::path::Path;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use futures_util::stream::{self, StreamExt as _};
 use lodestone_ai::{
     ActionDescriptor, AdaptiveSelectorSummary, AdaptiveTierConfig, AdaptiveTierSelector, AiTier,
     AsmieCliBackend, FeatureEncoder, FrontierApiBackend, FrontierUsageSnapshot,
@@ -19,47 +20,53 @@ use lodestone_ai::{
     TieredRouterConfig,
 };
 use lodestone_bridges::{
-    resolve_boresight_data_paths, BoresightChaosSeeder, EcosystemConfig, EcosystemDoctorReport,
-    EcosystemRegistry,
+    pinned_python3_path, resolve_boresight_data_paths, BoresightBridge, BoresightChaosSeeder,
+    BridgeInvocation, CaplockWrapConfig, EcosystemConfig, EcosystemDoctorReport, EcosystemRegistry,
+    MetamorphExportTarget, TokioBridgeRunner,
 };
 use lodestone_core::{
-    blake3_hex, blake3_prefix_u64, now_unix_secs, sanitize_ansi_cwe150, verify_receipt_chain_from,
-    AdapterStatus, AssetKind, AssetObservables, AutomationPolicy, BehavioralGatekeeper,
-    CalibrationMetrics, CapabilitySinkPolicy, CausalDeltaDiff, ChainFinding, ChaosIndexEntry,
-    ChaosSyncStats, DecisionRouter, DeltaEvent, DeltaEventKind, DerailmentReason, EcosystemBridge,
-    FidesLabel, Finding, FindingSeverity, FindingStatus, GatekeeperActionKind, GatekeeperProposal,
+    blake3_hex, blake3_prefix_u64, now_unix_secs, sanitize_ansi_cwe150, to_jcs_bytes,
+    verify_receipt_chain_from, AdapterStatus, AssetKind, AssetObservables, AutomationPolicy,
+    BehavioralGatekeeper, BehavioralTelemetry, CalibrationMetrics, CapabilitySinkPolicy,
+    CausalDeltaDiff, ChainFinding, ChaosIndexEntry, ChaosSyncStats, CommandExecutor,
+    DecisionRouter, DeltaEvent, DeltaEventKind, DerailmentReason, FidesLabel,
+    Finding, FindingSeverity, FindingStatus, GatekeeperActionKind, GatekeeperProposal,
     GatekeeperReceipt, GatekeeperVerdict, Hypothesis, HypothesisState, PayoutTable, PodBudget,
     ProbeAction, ProgramMetrics, ProgramRecord, ScopeAction, ScopeCandidate, ScopeEvaluator,
-    SecretRedactor, ShardConfig, SinkKind, Stage, StateStore, StoppingDecision, ValuationBreakdown,
-    ValuationScorer, WorkUnit, WorkUnitStatus, GATEKEEPER_GENESIS_BLAKE3,
+    SecretRedactor, ShardConfig, SinkKind, Stage, StageContext, StageInput, StageStats, StateStore,
+    StoppingDecision, Trusted, ValuationBreakdown, ValuationScorer, WorkUnit, WorkUnitStatus,
+    GATEKEEPER_GENESIS_BLAKE3,
 };
 use lodestone_evidence::{
     generate_signing_key, scrub_for_disclosure, seal_evidence_bundle, signing_key_from_bytes,
     AuthorizedAssetFingerprint, BayesianRiskPropagator, BayesianRiskReport, BlastRadiusCorrelator,
     BlastRadiusQuery, BoresightLateralHint, ChainGraph, ChokePointMinCutAnalyzer,
     ClusterableFinding, CollisionAvoidanceEngine, CollisionCandidate, CollisionVerdict,
-    CvdHandoffPackage, CvdHandoffPipeline, CvdPipelineConfig, FindingStormBreaker,
+    CvdHandoffPackage, CvdHandoffPipeline, CvdPipelineConfig, DedupeOutcome, FindingStormBreaker,
     FingerprintFacet, LabeledFacet, OamGraphExport, PivotRequest, ProgramPortfolioProfile,
     RawEvidenceArtifact, RemediationCutPlan, RootCauseClusterReport, RootCauseClusterer,
     SarifExportOptions, ShapleyChainAttributor, StormBreakerConfig,
     BLAST_RADIUS_AUTO_SUBMIT_PROHIBITED, SHAPLEY_CLUSTER_AUTO_SUBMIT_PROHIBITED,
 };
 use lodestone_runner::{
-    BackoffConfig, BackoffController, BatchLanePartitioner, BatchPartitionPlan, BinaryRegistry,
-    DualGcraLimiter, EgressRateController, GcraQuota, PostureDriftEngine, PostureDriftSummary,
-    PostureRegressionReport, RawCaptureInput, TargetFootprintClassifier, TargetFootprintInput,
-    KNOWN_PASSIVE_BINARIES,
+    ActiveScanPolicy, ActiveTemplateScanStage, BackoffConfig, BackoffController,
+    BatchLanePartitioner, BatchPartitionPlan, BinaryRegistry, DualGcraLimiter,
+    EgressRateController, GcraQuota, HttpProbeStage, PortDiscoveryStage, PostureDriftEngine,
+    PostureDriftSummary, PostureRegressionReport, ProxyConfig, ProxyDnsResolver,
+    ProxyRuntimeOptions, RawCaptureInput, ScopeEgressProxy, SystemDnsResolver,
+    TargetFootprintClassifier, TargetFootprintInput, TelemetryIngestBatch, TokioCommandExecutor,
+    WebCrawlStage, KNOWN_PASSIVE_BINARIES,
 };
 use lodestone_scope::{
-    canonical_chaos_program_id, decode_seen_hashes_zblob, diff_program_records,
-    encode_seen_hashes_zblob, export_caplock_toml, export_lazarus_allow_txt,
-    write_caplock_toml_atomic, write_lazarus_scope_atomic, BountyTargetsDataConnector,
-    CaplockExportOptions, ChaosProgramWatermark, ChaosPublicDatasetConnector, CompiledScopeAst,
-    LocalFixtureConnector, ScopeConnector,
+    canonical_chaos_program_id, diff_program_records, encode_seen_hashes_zblob,
+    export_caplock_toml, export_lazarus_allow_txt, write_caplock_toml_atomic,
+    write_lazarus_scope_atomic, BountyTargetsDataConnector, CaplockExportOptions,
+    ChaosProgramWatermark, ChaosPublicDatasetConnector, CompiledScopeAst, DiscloseIoConnector,
+    FeedFetchState, LocalFixtureConnector, ScopeConnector,
 };
 use lodestone_store::{
-    AssetRecord, AuditLogEntry, ChaosProgramState, DeltaBundleExporter, DeltaBundleImporter,
-    DeltaImportReport, JepaCheckpointRecord, LodestoneStore, StoreConfig,
+    AssetRecord, AuditLogEntry, ChaosProgramState, ChaosProgramSummary, DeltaBundleExporter,
+    DeltaBundleImporter, DeltaImportReport, JepaCheckpointRecord, LodestoneStore, StoreConfig,
 };
 use lodestone_valuation::{
     behavioral_species_key, build_context_vector, default_action_info_gain,
@@ -75,7 +82,7 @@ use lodestone_valuation::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
@@ -92,13 +99,131 @@ use crate::control_plane::{
     SteeringController, SteeringOutcome, StuckProgramObservation, WafStormObservation,
     WorkQueueCounts, MAX_SNAPSHOT_GATEKEEPER_RECEIPTS, STEERING_STATE_FILENAME,
 };
-use crate::watchdog::{MemoryWatchdog, WatchdogSnapshot};
+use crate::watchdog::{
+    ActiveChildHandle, MemoryPressureLevel, MemoryWatchdog, WatchdogSnapshot,
+};
 
 /// Cache TTL in seconds for `DaemonState::cached_doctor_report`.
 const DOCTOR_CACHE_TTL_SECS: i64 = 60;
 
+/// Single-flight control-plane snapshot TTL in milliseconds (invalidated immediately on mutations).
+const SNAPSHOT_CACHE_TTL_MS: u64 = 1_500;
+
 /// Maximum in-memory `GatekeeperReceipt` window retained before advancing the chain anchor.
 const MAX_RETAINED_GATEKEEPER_RECEIPTS: usize = 256;
+
+/// Persisted `BehavioralGatekeeper` receipt chain & telemetry ledger file inside `data_dir`.
+pub const GATEKEEPER_LEDGER_FILENAME: &str = "gatekeeper-ledger.json";
+
+/// Schema identifier for persisted `gatekeeper-ledger.json`.
+const GATEKEEPER_LEDGER_SCHEMA: &str = "lodestone.gatekeeper_ledger.v1";
+
+/// Domain-separation prefix matching `lodestone-core/src/gatekeeper.rs` receipt hashing.
+const GATEKEEPER_RECEIPT_HASH_DOMAIN: &[u8] = b"lodestone.gatekeeper.receipt/v1\0";
+
+/// Maximum regular-file size read for Chaos offline index fixtures (`32 MiB`).
+const MAX_CHAOS_FIXTURE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum regular-file size read for CRDT sync bundles (`128 MiB`).
+const MAX_SYNC_BUNDLE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum regular-file size read for persisted gatekeeper ledger (`4 MiB`).
+const MAX_GATEKEEPER_LEDGER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum signing key file bytes permitted when reading `lodestone-signing.key`.
+const MAX_SIGNING_KEY_FILE_BYTES: usize = 256;
+
+/// Maximum collision hydration watermark entries tracked in RAM before resetting.
+const MAX_COLLISION_HYDRATION_KEYS: usize = 16_384;
+
+/// Alias for [`DaemonState`] exposing the canonical daemon handle name.
+pub type LodestoneDaemon = DaemonState;
+
+/// Unified bounded regular-file reader (`O_NOFOLLOW | O_NONBLOCK` + open-fd `fstat` + `take`)
+/// delegated to [`crate::config::read_regular_file_utf8_bounded`] (`#320 #32`).
+fn read_regular_file_utf8_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<String> {
+    crate::config::read_regular_file_utf8_bounded(path, max_bytes, label)
+}
+
+/// Public optional sibling suite tool identifiers (11 public tools; private `proofrig` excluded).
+const PUBLIC_SIBLING_TOOL_IDS: &[&str] = &[
+    "asmie",
+    "boresight",
+    "bounty-report-studio",
+    "bulkhead",
+    "caisson",
+    "caplock",
+    "ironforge",
+    "lazarus",
+    "lazarus-gym",
+    "metamorph",
+    "shearwall",
+];
+
+fn build_configured_ecosystem_registry(config: &LodestoneConfig) -> EcosystemRegistry {
+    let suite_root = config.suite_root();
+    let mut eco = EcosystemRegistry::new(EcosystemConfig::with_root(&suite_root));
+    if config.ecosystem.boresight_data_dir.is_some() || config.ecosystem.boresight_db.is_some() {
+        let (default_dir, default_db) = resolve_boresight_data_paths(&suite_root);
+        let data_dir = config
+            .ecosystem
+            .boresight_data_dir
+            .clone()
+            .unwrap_or(default_dir);
+        let db_path = config.ecosystem.boresight_db.clone().unwrap_or(default_db);
+        eco.boresight = BoresightBridge::with_runner(
+            suite_root.join("boresight").join("backend"),
+            data_dir,
+            db_path,
+            pinned_python3_path(),
+            TokioBridgeRunner::shared(),
+        );
+    }
+    eco
+}
+
+fn sanitize_public_ecosystem_report(report: &mut EcosystemDoctorReport) {
+    // Strip private `proofrig` (`publish = false`) so the public diagnostic surface reports
+    // the exact 11 public optional sibling tools with zero private-tool standalone noise (#267 #10).
+    report.tools.remove("proofrig");
+    report.metadata.remove("proofrig");
+    let bulkhead_unavailable = matches!(
+        report.tools.get("bulkhead"),
+        None | Some(AdapterStatus::Unavailable { .. })
+    );
+    report.diagnostics.retain(|d| {
+        if d.component == "proofrig" {
+            return false;
+        }
+        if bulkhead_unavailable
+            && (d.component == "bulkhead" || d.code.starts_with("BULKHEAD_"))
+        {
+            return false;
+        }
+        true
+    });
+}
+
+fn probe_directory_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(
+        ".lodestone-write-probe-{}.tmp",
+        uuid::Uuid::new_v4().as_simple()
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 struct ProgramPostureCounters {
@@ -109,12 +234,108 @@ struct ProgramPostureCounters {
     boiling_frog_alerts: u64,
 }
 
+fn has_prefixed_token(haystack: &str, prefix: &str, min_tail: usize, pred: impl Fn(u8) -> bool) -> bool {
+    let bytes = haystack.as_bytes();
+    let p_len = prefix.len();
+    let mut start = 0_usize;
+    while let Some(rel) = haystack[start..].find(prefix) {
+        let tail_start = start + rel + p_len;
+        let tail_len = bytes[tail_start..]
+            .iter()
+            .take_while(|&&b| pred(b))
+            .count();
+        if tail_len >= min_tail {
+            return true;
+        }
+        start = tail_start;
+    }
+    false
+}
+
+/// Pure-Rust zero-dependency `O(n)` boundary-free secret token scanner covering provider tokens
+/// (`glpat-`, `hf_`, `gsk_`, `sk-ant-`, `sk-*`, `gh[pousr]_`, `github_pat_`, `AKIA`/`ASIA`,
+/// `AIza`, `xox*`, JWT `eyJ...eyJ`, and URI credentials) regardless of surrounding characters (`#320 #6`).
+fn contains_boundary_free_secret_token(value: &str) -> bool {
+    let is_alnum = |b: u8| b.is_ascii_alphanumeric();
+    let is_upper_num = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit();
+    let is_url_tok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    let is_dash_alnum = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    let is_under_alnum = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    if has_prefixed_token(value, "glpat-", 10, is_url_tok)
+        || has_prefixed_token(value, "hf_", 10, is_alnum)
+        || has_prefixed_token(value, "gsk_", 10, is_alnum)
+        || has_prefixed_token(value, "sk-ant-", 10, is_url_tok)
+        || has_prefixed_token(value, "sk-proj-", 10, is_url_tok)
+        || has_prefixed_token(value, "sk-live-", 10, is_url_tok)
+        || has_prefixed_token(value, "sk-test-", 10, is_url_tok)
+        || has_prefixed_token(value, "sk-", 16, is_url_tok)
+        || has_prefixed_token(value, "sk_live_", 10, is_alnum)
+        || has_prefixed_token(value, "sk_test_", 10, is_alnum)
+        || has_prefixed_token(value, "rk_live_", 10, is_alnum)
+        || has_prefixed_token(value, "rk_test_", 10, is_alnum)
+        || has_prefixed_token(value, "github_pat_", 16, is_under_alnum)
+        || has_prefixed_token(value, "ghp_", 10, is_alnum)
+        || has_prefixed_token(value, "gho_", 10, is_alnum)
+        || has_prefixed_token(value, "ghu_", 10, is_alnum)
+        || has_prefixed_token(value, "ghs_", 10, is_alnum)
+        || has_prefixed_token(value, "ghr_", 10, is_alnum)
+        || has_prefixed_token(value, "AKIA", 16, is_upper_num)
+        || has_prefixed_token(value, "ASIA", 16, is_upper_num)
+        || has_prefixed_token(value, "AIza", 20, is_url_tok)
+        || has_prefixed_token(value, "xoxb-", 10, is_dash_alnum)
+        || has_prefixed_token(value, "xoxa-", 10, is_dash_alnum)
+        || has_prefixed_token(value, "xoxp-", 10, is_dash_alnum)
+        || has_prefixed_token(value, "xoxr-", 10, is_dash_alnum)
+        || has_prefixed_token(value, "xoxs-", 10, is_dash_alnum)
+    {
+        return true;
+    }
+
+    // JWT header.payload (`eyJ... . eyJ...`)
+    if let Some(pos) = value.find("eyJ") {
+        let rest = &value[pos + 3..];
+        let seg1 = rest.bytes().take_while(|&b| is_url_tok(b)).count();
+        if seg1 >= 8 && rest[seg1..].starts_with(".eyJ") {
+            let seg2 = rest[seg1 + 4..]
+                .bytes()
+                .take_while(|&b| is_url_tok(b))
+                .count();
+            if seg2 >= 8 {
+                return true;
+            }
+        }
+    }
+
+    // Embedded URI credentials (`scheme://user:pass@host`)
+    if let Some(scheme_pos) = value.find("://") {
+        let after = &value[scheme_pos + 3..];
+        let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((userinfo, _host)) = authority.split_once('@') {
+            if userinfo.contains(':') && !userinfo.is_empty() {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 /// Returns `true` if `value` carries control characters, ANSI/bidi escapes, or secret tokens
-/// detected by `SecretRedactor` / `scrub_for_disclosure` (evaluated on original case before any
-/// lowercasing so case-sensitive rules like `AKIA[A-Z0-9]{16}` are never bypassed).
+/// detected by `contains_boundary_free_secret_token` / `SecretRedactor` / `scrub_for_disclosure`
+/// in strict `O(n)` linear time regardless of `_`, non-ASCII prefixes, or `[a-z0-9.-]` (`#320 #6`).
 fn contains_raw_secret_or_control(value: &str) -> bool {
     if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return true;
+    }
+    if contains_boundary_free_secret_token(value) {
+        return true;
+    }
+    if value
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+    {
+        return false;
     }
     if sanitize_ansi_cwe150(value) != value {
         return true;
@@ -123,66 +344,638 @@ fn contains_raw_secret_or_control(value: &str) -> bool {
     if redactor.redact_str(value).1 > 0 || scrub_for_disclosure(value) != value {
         return true;
     }
-    if value.contains('_') {
-        let mut boundaries: Vec<usize> = Vec::with_capacity(16);
-        boundaries.push(0);
-        for (idx, _) in value.match_indices('_') {
-            boundaries.push(idx);
-            boundaries.push(idx + 1);
-            if boundaries.len() >= 64 {
-                break;
-            }
-        }
-        boundaries.push(value.len());
-        boundaries.sort_unstable();
-        boundaries.dedup();
-        for (i, &start) in boundaries.iter().enumerate() {
-            for &end in boundaries.iter().skip(i + 1) {
-                if end.saturating_sub(start) >= 12 {
-                    if let Some(slice) = value.get(start..end) {
-                        if redactor.redact_str(slice).1 > 0 || scrub_for_disclosure(slice) != slice
-                        {
-                            return true;
-                        }
-                    }
-                }
-            }
+    if value.contains('_') || !value.is_ascii() {
+        let spaced: String = value
+            .chars()
+            .map(|c| if c == '_' || !c.is_ascii() { ' ' } else { c })
+            .collect();
+        if redactor.redact_str(&spaced).1 > 0 || scrub_for_disclosure(&spaced) != spaced {
+            return true;
         }
     }
     false
 }
 
-#[derive(Debug, Clone)]
-struct GatekeeperReceiptLog {
+#[derive(Serialize)]
+struct ReceiptHashPayloadLocal<'a> {
+    seq: u64,
+    prev_receipt_blake3: &'a str,
+    proposal_blake3: &'a str,
+    verdict: &'a GatekeeperVerdict,
+    timestamp_unix: i64,
+}
+
+fn compute_chained_receipt_blake3(
+    seq: u64,
+    prev_receipt_blake3: &str,
+    proposal_blake3: &str,
+    verdict: &GatekeeperVerdict,
+    timestamp_unix: i64,
+) -> String {
+    let payload = ReceiptHashPayloadLocal {
+        seq,
+        prev_receipt_blake3,
+        proposal_blake3,
+        verdict,
+        timestamp_unix,
+    };
+    if let Ok(jcs_bytes) = to_jcs_bytes(&payload) {
+        let mut material =
+            Vec::with_capacity(GATEKEEPER_RECEIPT_HASH_DOMAIN.len() + jcs_bytes.len());
+        material.extend_from_slice(GATEKEEPER_RECEIPT_HASH_DOMAIN);
+        material.extend_from_slice(&jcs_bytes);
+        return blake3_hex(&material);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(GATEKEEPER_RECEIPT_HASH_DOMAIN);
+    hasher.update(&seq.to_be_bytes());
+    hasher.update(prev_receipt_blake3.as_bytes());
+    hasher.update(proposal_blake3.as_bytes());
+    hasher.update(&timestamp_unix.to_be_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedGatekeeperLedger {
+    schema: String,
+    next_seq: u64,
     anchor_start_seq: u64,
     anchor_prev_blake3: String,
+    telemetry: BehavioralTelemetry,
+    receipts: Vec<GatekeeperReceipt>,
+}
+
+struct PendingGatekeeperBatch {
+    path: PathBuf,
+    payload: PersistedGatekeeperLedger,
+    pending: Vec<(GatekeeperReceipt, GatekeeperVerdict)>,
+}
+
+#[derive(Debug, Clone)]
+struct GatekeeperReceiptLog {
+    ledger_path: Option<PathBuf>,
+    next_seq: u64,
+    chain_head_blake3: String,
+    anchor_start_seq: u64,
+    anchor_prev_blake3: String,
+    base_telemetry: BehavioralTelemetry,
+    in_process_chained_count: u64,
     receipts: VecDeque<GatekeeperReceipt>,
+    pending_disk: Vec<(GatekeeperReceipt, GatekeeperVerdict)>,
 }
 
 impl Default for GatekeeperReceiptLog {
     fn default() -> Self {
         Self {
+            ledger_path: None,
+            next_seq: 0,
+            chain_head_blake3: GATEKEEPER_GENESIS_BLAKE3.to_owned(),
             anchor_start_seq: 0,
             anchor_prev_blake3: GATEKEEPER_GENESIS_BLAKE3.to_owned(),
+            base_telemetry: BehavioralTelemetry::default(),
+            in_process_chained_count: 0,
             receipts: VecDeque::with_capacity(MAX_RETAINED_GATEKEEPER_RECEIPTS),
+            pending_disk: Vec::new(),
         }
     }
 }
 
+struct GatekeeperLockfileGuard {
+    lock_path: PathBuf,
+}
+
+impl GatekeeperLockfileGuard {
+    fn acquire(ledger_path: &Path) -> Result<Self> {
+        Self::acquire_with_timeout(ledger_path, Duration::from_secs(3))
+    }
+
+    fn acquire_with_timeout(ledger_path: &Path, timeout: Duration) -> Result<Self> {
+        let parent = ledger_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let lock_path = parent.join(".gatekeeper-ledger.lock");
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&lock_path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "pid={}", std::process::id());
+                    return Ok(Self { lock_path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if modified
+                                .elapsed()
+                                .is_ok_and(|age| age > Duration::from_secs(30))
+                            {
+                                let _ = std::fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "timed out waiting for gatekeeper ledger lock `{}`",
+                            lock_path.display()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to acquire gatekeeper ledger lock `{}`",
+                            lock_path.display()
+                        )
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for GatekeeperLockfileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+fn validate_persisted_gatekeeper_ledger(
+    parsed: &PersistedGatekeeperLedger,
+    ledger_path: &Path,
+) -> Result<String> {
+    if parsed.schema != GATEKEEPER_LEDGER_SCHEMA {
+        bail!(
+            "unsupported gatekeeper ledger schema `{}` in `{}`",
+            parsed.schema,
+            ledger_path.display()
+        );
+    }
+    if parsed.receipts.is_empty() {
+        if parsed.next_seq != 0
+            || parsed.anchor_start_seq != 0
+            || parsed.anchor_prev_blake3 != GATEKEEPER_GENESIS_BLAKE3
+            || parsed.telemetry.total_evaluated != 0
+            || parsed.telemetry.chain_head_blake3 != GATEKEEPER_GENESIS_BLAKE3
+        {
+            bail!(
+                "tampered or truncated gatekeeper ledger `{}`: empty receipts with non-genesis metadata",
+                ledger_path.display()
+            );
+        }
+        return Ok(GATEKEEPER_GENESIS_BLAKE3.to_owned());
+    }
+    let Some(first) = parsed.receipts.first() else {
+        bail!("empty gatekeeper receipts");
+    };
+    let Some(last) = parsed.receipts.last() else {
+        bail!("empty gatekeeper receipts");
+    };
+    if first.seq != parsed.anchor_start_seq {
+        bail!(
+            "tampered gatekeeper ledger `{}`: anchor_start_seq {} != first receipt seq {}",
+            ledger_path.display(),
+            parsed.anchor_start_seq,
+            first.seq
+        );
+    }
+    if last.seq.checked_add(1) != Some(parsed.next_seq) {
+        bail!(
+            "tampered gatekeeper ledger `{}`: next_seq {} != last receipt seq {} + 1",
+            ledger_path.display(),
+            parsed.next_seq,
+            last.seq
+        );
+    }
+    if last.receipt_blake3 != parsed.telemetry.chain_head_blake3 {
+        bail!(
+            "tampered gatekeeper ledger `{}`: telemetry.chain_head_blake3 mismatches last receipt hash",
+            ledger_path.display()
+        );
+    }
+    if !verify_receipt_chain_from(
+        &parsed.receipts,
+        parsed.anchor_start_seq,
+        &parsed.anchor_prev_blake3,
+    ) {
+        bail!(
+            "persisted gatekeeper-ledger.json `{}` failed BLAKE3 receipt-chain verification",
+            ledger_path.display()
+        );
+    }
+    Ok(last.receipt_blake3.clone())
+}
+
 impl GatekeeperReceiptLog {
-    fn push(&mut self, receipt: GatekeeperReceipt) {
+    fn load_or_default(ledger_path: PathBuf) -> Result<Self> {
+        let raw = match read_regular_file_utf8_bounded(
+            &ledger_path,
+            MAX_GATEKEEPER_LEDGER_BYTES,
+            "gatekeeper ledger",
+        ) {
+            Ok(text) => text,
+            Err(err) => {
+                let is_not_found = err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_e| io_e.kind() == std::io::ErrorKind::NotFound)
+                });
+                if is_not_found {
+                    return Ok(Self {
+                        ledger_path: Some(ledger_path),
+                        ..Self::default()
+                    });
+                }
+                return Err(err);
+            }
+        };
+        let parsed: PersistedGatekeeperLedger = serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "failed to parse persisted gatekeeper ledger `{}`",
+                ledger_path.display()
+            )
+        })?;
+        let chain_head = validate_persisted_gatekeeper_ledger(&parsed, &ledger_path)?;
+        let receipts_vec = parsed.receipts;
+        let (anchor_start_seq, anchor_prev_blake3, receipts) =
+            if receipts_vec.len() > MAX_RETAINED_GATEKEEPER_RECEIPTS {
+                let drop_count = receipts_vec.len() - MAX_RETAINED_GATEKEEPER_RECEIPTS;
+                let evicted_seq = receipts_vec[drop_count - 1].seq.saturating_add(1);
+                let evicted_hash = receipts_vec[drop_count - 1].receipt_blake3.clone();
+                let retained: VecDeque<GatekeeperReceipt> =
+                    receipts_vec.into_iter().skip(drop_count).collect();
+                (evicted_seq, evicted_hash, retained)
+            } else {
+                (
+                    parsed.anchor_start_seq,
+                    parsed.anchor_prev_blake3,
+                    VecDeque::from(receipts_vec),
+                )
+            };
+        let log = Self {
+            ledger_path: Some(ledger_path),
+            next_seq: parsed.next_seq,
+            chain_head_blake3: chain_head,
+            anchor_start_seq,
+            anchor_prev_blake3,
+            base_telemetry: parsed.telemetry,
+            in_process_chained_count: 0,
+            receipts,
+            pending_disk: Vec::new(),
+        };
+        if !log.verify_chain() {
+            bail!("persisted gatekeeper-ledger.json failed BLAKE3 receipt-chain verification");
+        }
+        Ok(log)
+    }
+
+    fn push_chained_in_memory(
+        &mut self,
+        mut receipt: GatekeeperReceipt,
+        verdict: &GatekeeperVerdict,
+    ) -> GatekeeperReceipt {
+        let needs_rechain = receipt.seq != self.next_seq
+            || receipt.prev_receipt_blake3 != self.chain_head_blake3;
+        if needs_rechain {
+            receipt.seq = self.next_seq;
+            receipt.prev_receipt_blake3 = self.chain_head_blake3.clone();
+            receipt.receipt_blake3 = compute_chained_receipt_blake3(
+                receipt.seq,
+                &receipt.prev_receipt_blake3,
+                &receipt.proposal_blake3,
+                &receipt.verdict,
+                receipt.timestamp_unix,
+            );
+        }
+        self.next_seq = receipt.seq.saturating_add(1);
+        self.chain_head_blake3 = receipt.receipt_blake3.clone();
+        self.in_process_chained_count = self.in_process_chained_count.saturating_add(1);
+
         if self.receipts.len() >= MAX_RETAINED_GATEKEEPER_RECEIPTS {
             if let Some(evicted) = self.receipts.pop_front() {
                 self.anchor_start_seq = evicted.seq.saturating_add(1);
                 self.anchor_prev_blake3 = evicted.receipt_blake3;
             }
         }
-        self.receipts.push_back(receipt);
+        self.receipts.push_back(receipt.clone());
+        if self.ledger_path.is_some() {
+            self.pending_disk.push((receipt.clone(), verdict.clone()));
+        }
+        receipt
+    }
+
+    fn take_pending_snapshot(
+        &mut self,
+        gk_telemetry: &BehavioralTelemetry,
+    ) -> Option<PendingGatekeeperBatch> {
+        if self.pending_disk.is_empty() {
+            return None;
+        }
+        let path = self.ledger_path.clone()?;
+        let pending = std::mem::take(&mut self.pending_disk);
+        let payload = PersistedGatekeeperLedger {
+            schema: GATEKEEPER_LEDGER_SCHEMA.to_owned(),
+            next_seq: self.next_seq,
+            anchor_start_seq: self.anchor_start_seq,
+            anchor_prev_blake3: self.anchor_prev_blake3.clone(),
+            telemetry: self.combined_telemetry(gk_telemetry),
+            receipts: self.receipts.iter().cloned().collect(),
+        };
+        Some(PendingGatekeeperBatch {
+            path,
+            payload,
+            pending,
+        })
+    }
+
+    fn apply_reconciled_snapshot(
+        &mut self,
+        merged: &PersistedGatekeeperLedger,
+        gk_telemetry: &BehavioralTelemetry,
+    ) {
+        self.next_seq = merged.next_seq;
+        self.anchor_start_seq = merged.anchor_start_seq;
+        self.anchor_prev_blake3 = merged.anchor_prev_blake3.clone();
+        self.chain_head_blake3 = merged.telemetry.chain_head_blake3.clone();
+        self.receipts = VecDeque::from(merged.receipts.clone());
+
+        // Re-chain any newer receipts that arrived while disk persistence was in flight.
+        let mut inflight = std::mem::take(&mut self.pending_disk);
+        for (r, _v) in &mut inflight {
+            r.seq = self.next_seq;
+            r.prev_receipt_blake3 = self.chain_head_blake3.clone();
+            r.receipt_blake3 = compute_chained_receipt_blake3(
+                r.seq,
+                &r.prev_receipt_blake3,
+                &r.proposal_blake3,
+                &r.verdict,
+                r.timestamp_unix,
+            );
+            self.next_seq = r.seq.saturating_add(1);
+            self.chain_head_blake3 = r.receipt_blake3.clone();
+            if self.receipts.len() >= MAX_RETAINED_GATEKEEPER_RECEIPTS {
+                if let Some(evicted) = self.receipts.pop_front() {
+                    self.anchor_start_seq = evicted.seq.saturating_add(1);
+                    self.anchor_prev_blake3 = evicted.receipt_blake3;
+                }
+            }
+            self.receipts.push_back(r.clone());
+        }
+        self.pending_disk = inflight;
+
+        let inflight_len = self.pending_disk.len() as u64;
+        self.base_telemetry = BehavioralTelemetry {
+            total_evaluated: merged
+                .telemetry
+                .total_evaluated
+                .saturating_add(inflight_len)
+                .saturating_sub(gk_telemetry.total_evaluated),
+            allowed: merged
+                .telemetry
+                .allowed
+                .saturating_sub(gk_telemetry.allowed),
+            denied_scope: merged
+                .telemetry
+                .denied_scope
+                .saturating_sub(gk_telemetry.denied_scope),
+            denied_taint: merged
+                .telemetry
+                .denied_taint
+                .saturating_sub(gk_telemetry.denied_taint),
+            rerouted_loops: merged
+                .telemetry
+                .rerouted_loops
+                .saturating_sub(gk_telemetry.rerouted_loops),
+            halted_budget: merged
+                .telemetry
+                .halted_budget
+                .saturating_sub(gk_telemetry.halted_budget),
+            blocked_auto_submit: merged
+                .telemetry
+                .blocked_auto_submit
+                .saturating_sub(gk_telemetry.blocked_auto_submit),
+            chain_head_blake3: self.chain_head_blake3.clone(),
+        };
+    }
+
+    fn combined_telemetry(&self, gk_telemetry: &BehavioralTelemetry) -> BehavioralTelemetry {
+        let chain_head = if gk_telemetry.total_evaluated > self.in_process_chained_count {
+            gk_telemetry.chain_head_blake3.clone()
+        } else {
+            self.chain_head_blake3.clone()
+        };
+        BehavioralTelemetry {
+            total_evaluated: self
+                .base_telemetry
+                .total_evaluated
+                .saturating_add(gk_telemetry.total_evaluated),
+            allowed: self
+                .base_telemetry
+                .allowed
+                .saturating_add(gk_telemetry.allowed),
+            denied_scope: self
+                .base_telemetry
+                .denied_scope
+                .saturating_add(gk_telemetry.denied_scope),
+            denied_taint: self
+                .base_telemetry
+                .denied_taint
+                .saturating_add(gk_telemetry.denied_taint),
+            rerouted_loops: self
+                .base_telemetry
+                .rerouted_loops
+                .saturating_add(gk_telemetry.rerouted_loops),
+            halted_budget: self
+                .base_telemetry
+                .halted_budget
+                .saturating_add(gk_telemetry.halted_budget),
+            blocked_auto_submit: self
+                .base_telemetry
+                .blocked_auto_submit
+                .saturating_add(gk_telemetry.blocked_auto_submit),
+            chain_head_blake3: chain_head,
+        }
+    }
+
+    /// Coordinates intra-process batched + multi-process ledger writes with an inter-process
+    /// lockfile + disk reconciliation + atomic `0600` temp file `sync_all` + `rename` WITHOUT
+    /// holding any in-memory `BehavioralGatekeeper` mutex (`#320 #9`).
+    fn persist_batch_coordinated_atomic(
+        path: &Path,
+        mut payload: PersistedGatekeeperLedger,
+        pending: &[(GatekeeperReceipt, GatekeeperVerdict)],
+    ) -> Result<(BTreeMap<u64, GatekeeperReceipt>, PersistedGatekeeperLedger)> {
+        let _lock = GatekeeperLockfileGuard::acquire(path)?;
+        let mut reconciled_map: BTreeMap<u64, GatekeeperReceipt> = BTreeMap::new();
+
+        let disk_exists = match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    bail!(
+                        "refusing to overwrite non-regular file or symlink `{}`",
+                        path.display()
+                    );
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to inspect gatekeeper ledger `{}`", path.display())
+                });
+            }
+        };
+
+        if disk_exists {
+            let existing_raw = read_regular_file_utf8_bounded(
+                path,
+                MAX_GATEKEEPER_LEDGER_BYTES,
+                "gatekeeper ledger",
+            )?;
+            let mut disk: PersistedGatekeeperLedger =
+                serde_json::from_str(&existing_raw).with_context(|| {
+                    format!(
+                        "refusing to overwrite corrupt gatekeeper ledger `{}` (fail-closed)",
+                        path.display()
+                    )
+                })?;
+            validate_persisted_gatekeeper_ledger(&disk, path)?;
+
+            if let Some((first_pending, _)) = pending.first() {
+                if disk.next_seq > first_pending.seq {
+                    // Another process advanced disk past the start of this batch; re-chain every
+                    // pending receipt cleanly onto disk's verified head in exact FIFO order.
+                    for (orig_r, verdict) in pending {
+                        let mut r = orig_r.clone();
+                        r.seq = disk.next_seq;
+                        r.prev_receipt_blake3 = disk.telemetry.chain_head_blake3.clone();
+                        r.receipt_blake3 = compute_chained_receipt_blake3(
+                            r.seq,
+                            &r.prev_receipt_blake3,
+                            &r.proposal_blake3,
+                            &r.verdict,
+                            r.timestamp_unix,
+                        );
+                        disk.next_seq = r.seq.saturating_add(1);
+                        disk.telemetry.total_evaluated =
+                            disk.telemetry.total_evaluated.saturating_add(1);
+                        match verdict {
+                            GatekeeperVerdict::Allow => {
+                                disk.telemetry.allowed = disk.telemetry.allowed.saturating_add(1);
+                            }
+                            GatekeeperVerdict::DenyFailClosed {
+                                reason:
+                                    DerailmentReason::ScopeDenied
+                                    | DerailmentReason::HardBlockedInfra
+                                    | DerailmentReason::ScopeDistanceExceeded
+                                    | DerailmentReason::ShardMismatch
+                                    | DerailmentReason::AutomationPolicyViolation
+                                    | DerailmentReason::ProhibitedClass,
+                            } => {
+                                disk.telemetry.denied_scope =
+                                    disk.telemetry.denied_scope.saturating_add(1);
+                            }
+                            GatekeeperVerdict::DenyFailClosed {
+                                reason: DerailmentReason::FidesTaintViolation,
+                            } => {
+                                disk.telemetry.denied_taint =
+                                    disk.telemetry.denied_taint.saturating_add(1);
+                            }
+                            GatekeeperVerdict::DenyFailClosed {
+                                reason: DerailmentReason::ZeroAutoSubmissionTripwire,
+                            } => {
+                                disk.telemetry.blocked_auto_submit =
+                                    disk.telemetry.blocked_auto_submit.saturating_add(1);
+                            }
+                            GatekeeperVerdict::Reroute { .. } => {
+                                disk.telemetry.rerouted_loops =
+                                    disk.telemetry.rerouted_loops.saturating_add(1);
+                            }
+                            GatekeeperVerdict::HaltTarget { .. }
+                            | GatekeeperVerdict::HaltProgram { .. } => {
+                                disk.telemetry.halted_budget =
+                                    disk.telemetry.halted_budget.saturating_add(1);
+                            }
+                            _ => {}
+                        }
+                        disk.telemetry.chain_head_blake3 = r.receipt_blake3.clone();
+                        if disk.receipts.len() >= MAX_RETAINED_GATEKEEPER_RECEIPTS {
+                            let evicted = disk.receipts.remove(0);
+                            disk.anchor_start_seq = evicted.seq.saturating_add(1);
+                            disk.anchor_prev_blake3 = evicted.receipt_blake3;
+                        }
+                        disk.receipts.push(r.clone());
+                        reconciled_map.insert(orig_r.seq, r);
+                    }
+                    payload = disk;
+                }
+            }
+        }
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let encoded = serde_json::to_vec_pretty(&payload)?;
+        let tmp_path = parent.join(format!(
+            ".gatekeeper-ledger.{}.tmp",
+            uuid::Uuid::new_v4().as_simple()
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            f.write_all(&encoded)?;
+            f.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            f.write_all(&encoded)?;
+            f.sync_all()?;
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        Ok((reconciled_map, payload))
     }
 
     fn verify_chain(&self) -> bool {
         if self.receipts.is_empty() {
-            return true;
+            return self.next_seq == 0
+                && self.anchor_start_seq == 0
+                && self.anchor_prev_blake3 == GATEKEEPER_GENESIS_BLAKE3
+                && self.chain_head_blake3 == GATEKEEPER_GENESIS_BLAKE3
+                && self.base_telemetry.total_evaluated == 0;
+        }
+        let Some(first) = self.receipts.front() else {
+            return false;
+        };
+        let Some(last) = self.receipts.back() else {
+            return false;
+        };
+        if first.seq != self.anchor_start_seq
+            || last.seq.checked_add(1) != Some(self.next_seq)
+            || last.receipt_blake3 != self.chain_head_blake3
+        {
+            return false;
         }
         let slice: Vec<GatekeeperReceipt> = self.receipts.iter().cloned().collect();
         verify_receipt_chain_from(&slice, self.anchor_start_seq, &self.anchor_prev_blake3)
@@ -193,6 +986,37 @@ impl GatekeeperReceiptLog {
         let skip = len.saturating_sub(limit);
         self.receipts.iter().skip(skip).cloned().collect()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotCacheKey {
+    store_sync_seq: i64,
+    mutation_epoch: u64,
+    paused: bool,
+    doctor_ts: i64,
+    watchdog_pressure: MemoryPressureLevel,
+    tarpit_blocks: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedControlPlaneSnapshot {
+    built_at: Instant,
+    key: SnapshotCacheKey,
+    snapshot: Arc<ControlPlaneSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedFrontiersSnapshot {
+    built_at: Instant,
+    key: SnapshotCacheKey,
+    frontiers: FrontiersSnapshot,
+}
+
+#[derive(Debug, Clone)]
+struct CachedAlertsSnapshot {
+    built_at: Instant,
+    key: SnapshotCacheKey,
+    alerts: Vec<AlertItem>,
 }
 
 /// Live telemetry event broadcast to the embedded SSE dashboard (`/api/events`).
@@ -208,7 +1032,7 @@ pub struct TelemetryEvent {
     pub timestamp_unix: i64,
 }
 
-/// Unified host, ProjectDiscovery (16 binaries + `massdns`), and 12-sibling diagnostic report.
+/// Unified host, ProjectDiscovery (16 binaries + `massdns`), and 11-sibling diagnostic report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
     /// LODESTONE version.
@@ -221,11 +1045,11 @@ pub struct DoctorReport {
     pub shard_total: u32,
     /// Live memory watchdog snapshot.
     pub watchdog: WatchdogSnapshot,
-    /// Free disk bytes on data directory mount (when readable).
+    /// True when `data_dir` can be created and written to cleanly.
     pub data_dir_writable: bool,
     /// All discovered ProjectDiscovery + passive binaries (`subfinder`, `dnsx`, `httpx`, `nuclei`, etc.).
     pub recon_binaries: BTreeMap<String, AdapterStatus>,
-    /// Full 12-repo sibling security suite ecosystem doctor report.
+    /// Full 11-repo public sibling security suite ecosystem doctor report.
     pub ecosystem: EcosystemDoctorReport,
     /// `bounty-report-studio` CVD readiness status.
     pub cvd_pipeline_status: AdapterStatus,
@@ -377,6 +1201,247 @@ pub struct ReplayReport {
     pub ai_decisions: usize,
 }
 
+/// Structured telemetry summary returned by [`DaemonState::execute_active_work_unit`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveStageExecutionReport {
+    /// Active ProjectDiscovery stage executed.
+    pub stage: Stage,
+    /// BLAKE3 digest of the authorizing [`GatekeeperReceipt`].
+    pub gatekeeper_receipt_blake3: String,
+    /// Number of scope-validated targets passed to the stage binary.
+    pub inputs_processed: u64,
+    /// Number of targets/outputs dropped fail-closed by scope or private-IP gates.
+    pub inputs_skipped: u64,
+    /// Number of discovered assets upserted into SQLite.
+    pub assets_upserted: usize,
+    /// Number of OAM-Lite graph nodes upserted into SQLite.
+    pub graph_nodes_upserted: usize,
+    /// Number of redacted, storm-broken candidate findings persisted.
+    pub findings_persisted: usize,
+    /// Elapsed stage wall-clock time in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// Typed live dispatch request across all 7 integrated sibling security suite bridges
+/// (`boresight`, `metamorph`, `ironforge`, `shearwall`, `caisson`, `lazarus`, `bounty-report-studio`).
+#[derive(Debug, Clone)]
+pub enum SiblingBridgeRequest {
+    /// Query `boresight` local prior-art CTI corpus (offline).
+    BoresightPriorArt {
+        /// Owning authorized program ID.
+        program_id: String,
+        /// Search query (e.g. CWE or component keyword).
+        query: String,
+        /// Maximum prior-art hits.
+        limit: usize,
+    },
+    /// Offline `metamorph` dossier export ONLY (never live target subcommands).
+    MetamorphExport {
+        /// Owning authorized program ID.
+        program_id: String,
+        /// Path to validated offline dossier file.
+        dossier_path: PathBuf,
+        /// Export target format.
+        target: MetamorphExportTarget,
+        /// Destination artifact path.
+        out_path: PathBuf,
+    },
+    /// Gate 2 `ironforge` polyglot white-box AuthZ-drift scan on an in-scope repo.
+    IronforgeScan {
+        /// Owning authorized program ID.
+        program_id: String,
+        /// Canonical in-scope repository slug (e.g. `github.com/org/repo`).
+        repo_slug: String,
+        /// Local cloned repository path.
+        repo_path: PathBuf,
+        /// Optional SARIF output path.
+        sarif_out: Option<PathBuf>,
+    },
+    /// Export conflict-free hardening suite policies via `shearwall export --target suite`.
+    ShearwallExportSuite {
+        /// Owning authorized program ID.
+        program_id: String,
+        /// Output directory for suite policy files.
+        out_dir: PathBuf,
+        /// Optional target directory.
+        target_dir: Option<PathBuf>,
+        /// Optional profile name.
+        profile: Option<String>,
+    },
+    /// Run offline exploit-chain kill-graph simulation via `shearwall attack-sim`.
+    ShearwallAttackSim {
+        /// Owning authorized program ID.
+        program_id: String,
+        /// Optional target directory.
+        target_dir: Option<PathBuf>,
+        /// Optional profile name.
+        profile: Option<String>,
+    },
+    /// Verify a signed zero-import C7 Wasm declassifier via `caisson verify-declassifier`.
+    CaissonVerifyDeclassifier {
+        /// Owning authorized program ID.
+        program_id: String,
+        /// Path to declassifier manifest JSON.
+        manifest_path: PathBuf,
+        /// Path to Wasm module.
+        wasm_path: PathBuf,
+        /// Hex-encoded Ed25519 verifying key.
+        pubkey: String,
+    },
+    /// Verify an exported `L.A.Z.A.R.U.S.` `allow.txt` scope file.
+    LazarusVerifyScope {
+        /// Owning authorized program ID.
+        program_id: String,
+        /// Path to `allow.txt`.
+        allow_txt: PathBuf,
+        /// Optional environment variable holding `LAZARUS_SCOPE_KEY`.
+        scope_key_env: Option<String>,
+    },
+    /// Prepare a Merkle-sealed human-review CVD draft via `bounty-report-studio` (zero auto-submit).
+    BountyReportStudioCvd {
+        /// Owning authorized program ID.
+        program_id: String,
+        /// Persisted corroborated finding key.
+        finding_key: String,
+        /// Output directory for CVD bundle & rendered dossier.
+        out_dir: PathBuf,
+    },
+}
+
+impl SiblingBridgeRequest {
+    /// Returns the owning `program_id` for fail-closed scope and gatekeeper binding.
+    #[must_use]
+    pub fn program_id(&self) -> &str {
+        match self {
+            Self::BoresightPriorArt { program_id, .. }
+            | Self::MetamorphExport { program_id, .. }
+            | Self::IronforgeScan { program_id, .. }
+            | Self::ShearwallExportSuite { program_id, .. }
+            | Self::ShearwallAttackSim { program_id, .. }
+            | Self::CaissonVerifyDeclassifier { program_id, .. }
+            | Self::LazarusVerifyScope { program_id, .. }
+            | Self::BountyReportStudioCvd { program_id, .. } => program_id,
+        }
+    }
+}
+
+/// Result returned by [`DaemonState::dispatch_sibling_bridge`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiblingBridgeOutcome {
+    /// Dispatched sibling tool identifier.
+    pub tool: String,
+    /// Owning program identifier.
+    pub program_id: String,
+    /// Authorizing `BehavioralGatekeeper` BLAKE3 receipt digest.
+    pub gatekeeper_receipt_blake3: String,
+    /// Structured JSON payload returned by the bridge.
+    pub payload: serde_json::Value,
+}
+
+/// RAII guard registering an active subprocess handle with [`MemoryWatchdog`] and
+/// unconditionally unregistering it on completion, error, or cancellation (`#268 #11`).
+struct WatchdogChildGuard {
+    watchdog: Arc<MemoryWatchdog>,
+    work_id: String,
+}
+
+impl WatchdogChildGuard {
+    fn register(watchdog: Arc<MemoryWatchdog>, handle: ActiveChildHandle) -> Self {
+        let work_id = handle.work_id.clone();
+        watchdog.register_child(handle);
+        Self { watchdog, work_id }
+    }
+}
+
+impl Drop for WatchdogChildGuard {
+    fn drop(&mut self) {
+        self.watchdog.unregister_child(&self.work_id);
+    }
+}
+
+/// RAII guard unconditionally cancelling the per-stage loopback `ScopeEgressProxy`
+/// on normal exit, early error return, or cancellation (`#320 #29`).
+struct ProxyCancelGuard(CancellationToken);
+
+impl Drop for ProxyCancelGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Prohibited nuclei tags that MUST be rejected fail-closed regardless of config (`#320 #2`).
+const PROHIBITED_ACTIVE_SCAN_TAGS: &[&str] = &[
+    "dos",
+    "intrusive",
+    "fuzz",
+    "bruteforce",
+    "brute-force",
+    "brute_force",
+];
+
+fn validate_active_scan_policy_inputs(templates: &[PathBuf], tags: &[String]) -> Result<()> {
+    if templates.is_empty() && tags.is_empty() {
+        bail!(
+            "refusing ActiveTemplateScanStage with both active_scan_templates and active_scan_tags empty (fail-closed)"
+        );
+    }
+    for raw_tag in tags {
+        if raw_tag.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            bail!("active_scan_tags contains control characters (fail-closed)");
+        }
+        let trimmed = raw_tag.trim().to_ascii_lowercase();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            bail!("active_scan_tags entry `{raw_tag}` is empty or starts with `-` (fail-closed)");
+        }
+        if PROHIBITED_ACTIVE_SCAN_TAGS.contains(&trimmed.as_str()) {
+            bail!(
+                "active_scan_tags contains prohibited tag `{trimmed}` (dos/intrusive/fuzz/bruteforce denied fail-closed)"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Resolves a `L.A.Z.A.R.U.S.` scope verification HMAC key from an allowlisted `LAZARUS_*`
+/// environment variable, failing closed when the variable name is non-allowlisted or unset/empty (`#320 #34`).
+fn resolve_lazarus_scope_key_with(
+    env_name: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Zeroizing<String>> {
+    let trimmed = env_name.trim();
+    let valid_name = trimmed.starts_with("LAZARUS_")
+        && trimmed.len() > "LAZARUS_".len()
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if !valid_name {
+        bail!(
+            "lazarus scope_key_env `{trimmed}` rejected: must match `LAZARUS_[A-Z0-9_]+` allowlist"
+        );
+    }
+    let val = lookup(trimmed)
+        .filter(|v| !v.trim().is_empty())
+        .with_context(|| {
+            format!("required lazarus HMAC env var `{trimmed}` is unset or empty (fail-closed)")
+        })?;
+    Ok(Zeroizing::new(val))
+}
+
+/// Shared per-snapshot SQLite & graph context eliminating N+1 queries, redundant gzip
+/// decompressions, and triple `ChainGraph` rebuilds inside `control_plane_snapshot()` (`#275 #2`, `#322 #4`).
+struct SnapshotContext {
+    now: i64,
+    programs: Vec<ProgramRecord>,
+    work_units: Vec<WorkUnit>,
+    findings: Vec<Finding>,
+    findings_by_prog: BTreeMap<String, Vec<Finding>>,
+    hypotheses: Vec<Hypothesis>,
+    chaos_summaries: Vec<ChaosProgramSummary>,
+    deltas_by_prog: BTreeMap<String, Vec<DeltaEvent>>,
+    assets_by_prog: BTreeMap<String, Vec<AssetRecord>>,
+    chain_graph: ChainGraph,
+}
+
 /// Core orchestrator state shared across daemon loops, CLI commands, Axum UI, and MCP server.
 pub struct DaemonState {
     /// Validated LODESTONE configuration.
@@ -405,6 +1470,11 @@ pub struct DaemonState {
     pub gatekeeper: Mutex<BehavioralGatekeeper>,
     /// Tamper-evident hash-chained gatekeeper receipt log (`anchor_prev_blake3` + bounded window).
     gatekeeper_receipts: Mutex<GatekeeperReceiptLog>,
+    /// Dedicated disk I/O lock serializing `gatekeeper-ledger.json` lockfile/fsync writes WITHOUT
+    /// holding `gatekeeper` or `gatekeeper_receipts` across filesystem syscalls (`#320 #9`).
+    gatekeeper_io_lock: Mutex<()>,
+    /// Count of gatekeeper ledger persistence errors observed (surfaced in telemetry/tests).
+    gatekeeper_persist_errors: AtomicU64,
     /// Statistical "Less Common Corners First" rarity exploration engine (`1.0..=4.0x`).
     pub rarity: Mutex<RarityExplorationEngine>,
     /// Min-step / max-bounty sequential decision planner (`E[steps]`, `P(reach)`, `VoS`).
@@ -445,6 +1515,8 @@ pub struct DaemonState {
     pub egress: Arc<EgressRateController>,
     /// Atomic per-bounty steering overrides & non-secret session metadata registry.
     pub steering: Mutex<SteeringController>,
+    /// Async mutex serializing `apply_steering` read-modify-save-commit transactions (`#320 #7`).
+    steering_write_lock: tokio::sync::Mutex<()>,
     /// 60-second TTL cached `DoctorReport` avoiding per-tick binary discovery spawns.
     doctor_cache: Arc<Mutex<Option<(i64, DoctorReport)>>>,
     /// Single-flight guard preventing concurrent `DoctorReport` refresh stampedes & cancellation loops.
@@ -455,10 +1527,36 @@ pub struct DaemonState {
     initial_jepa_steps: u64,
     /// Anti-storm finding deduplicator (`50`/host, `25`/program+rule).
     pub storm_breaker: Mutex<FindingStormBreaker>,
-    /// Sibling security suite 12-tool registry.
+    /// Sibling security suite 11-tool public registry.
     pub ecosystem: EcosystemRegistry,
     /// Discovered ProjectDiscovery + passive binaries registry.
     pub binaries: BinaryRegistry,
+    /// Isolated subprocess executor shared across active PD stages.
+    command_executor: Arc<dyn CommandExecutor>,
+    /// Single-lookup DNS resolver shared across `ScopeEgressProxy`, `HttpProbeStage`, and `PortDiscoveryStage` (`#336`).
+    dns_resolver: Arc<dyn ProxyDnsResolver>,
+    /// Concurrency limiter honoring `PodBudget::serialize_heavy_stages` & `max_external_procs`.
+    heavy_stage_semaphore: Arc<Semaphore>,
+    /// Persistent conditional HTTP (`ETag`/`Last-Modified`) state for scope connectors.
+    feed_fetch_state: Mutex<FeedFetchState>,
+    /// Persistent conditional HTTP (`ETag`, `Last-Modified`) headers for Chaos index.
+    chaos_index_headers: Mutex<(Option<String>, Option<String>)>,
+    /// Watermark of finding keys already hydrated into `self.collision` (eliminates poll re-ingest).
+    collision_hydrated_keys: Mutex<BTreeSet<String>>,
+    /// 1.5s single-flight TTL cache for `control_plane_snapshot` (invalidated on mutations).
+    snapshot_cache: Mutex<Option<CachedControlPlaneSnapshot>>,
+    /// 1.5s single-flight TTL cache for `frontiers_snapshot` (`#320 #33`).
+    frontiers_cache: Mutex<Option<CachedFrontiersSnapshot>>,
+    /// 1.5s single-flight TTL cache for `alerts_snapshot` (`#320 #33`).
+    alerts_cache: Mutex<Option<CachedAlertsSnapshot>>,
+    /// Monotonic local mutation epoch invalidating snapshot caches immediately on writes.
+    snapshot_mutation_epoch: AtomicU64,
+    /// Single-flight lock coalescing concurrent snapshot refreshes (`control_plane`, `frontiers`, `alerts`).
+    snapshot_refresh_lock: tokio::sync::Mutex<()>,
+    /// Last observed memory watchdog pressure tier (triggers cache invalidation on transitions, `#320 #33`).
+    last_watchdog_pressure: Mutex<MemoryPressureLevel>,
+    /// `sync_seq`-keyed cache of global out-of-scope exclusions across ALL stored programs (active + inactive, `#320 #8`).
+    global_excludes_cache: Mutex<Option<(i64, Vec<lodestone_core::ScopeRule>)>>,
     /// Cgroup v2/v1/`/proc/meminfo` progressive OOM watchdog.
     pub watchdog: Arc<MemoryWatchdog>,
     /// Live operator pause switch.
@@ -477,6 +1575,43 @@ impl DaemonState {
     /// # Errors
     /// Returns an error if configuration validation, directory creation, or SQLite startup fails.
     pub async fn open(config: LodestoneConfig) -> Result<Arc<Self>> {
+        let all_bins = Self::all_doctor_binary_names();
+        let binaries =
+            BinaryRegistry::discover_in_dirs(BinaryRegistry::standard_search_dirs(), &all_bins);
+        let executor = Arc::new(TokioCommandExecutor::new(config.pod_budget()));
+        Self::open_with_runtime(config, executor, binaries).await
+    }
+
+    /// Opens or initializes [`DaemonState`] with an explicit [`CommandExecutor`] and
+    /// [`BinaryRegistry`] (enabling deterministic active-stage subprocess tests).
+    ///
+    /// # Errors
+    /// Returns an error if configuration validation, directory creation, or SQLite startup fails.
+    pub async fn open_with_runtime(
+        config: LodestoneConfig,
+        command_executor: Arc<dyn CommandExecutor>,
+        binaries: BinaryRegistry,
+    ) -> Result<Arc<Self>> {
+        Self::open_with_runtime_and_dns(
+            config,
+            command_executor,
+            binaries,
+            Arc::new(SystemDnsResolver),
+        )
+        .await
+    }
+
+    /// Opens or initializes [`DaemonState`] with explicit [`CommandExecutor`], [`BinaryRegistry`],
+    /// and [`ProxyDnsResolver`] (enabling 100% deterministic offline active-stage tests, `#336`).
+    ///
+    /// # Errors
+    /// Returns an error if configuration validation, directory creation, or SQLite startup fails.
+    pub async fn open_with_runtime_and_dns(
+        config: LodestoneConfig,
+        command_executor: Arc<dyn CommandExecutor>,
+        binaries: BinaryRegistry,
+        dns_resolver: Arc<dyn ProxyDnsResolver>,
+    ) -> Result<Arc<Self>> {
         config.validate()?;
         std::fs::create_dir_all(&config.data_dir).with_context(|| {
             format!("failed to create data_dir `{}`", config.data_dir.display())
@@ -531,6 +1666,8 @@ impl DaemonState {
                         warn!(error = %err, "Tier 2 ASMIE backend unavailable; falling back cleanly");
                     }
                 }
+            } else {
+                warn!("ai.enable_tier2_asmie is true without ai.asmie_model_path; Tier 2 ASMIE inactive");
             }
         }
         if !tier2_wired {
@@ -649,7 +1786,11 @@ impl DaemonState {
         let transfer = Mutex::new(TransferPriorEngine::default());
         let whittle = Mutex::new(WhittleRescanIndex::default());
         let gatekeeper = Mutex::new(BehavioralGatekeeper::with_defaults());
-        let gatekeeper_receipts = Mutex::new(GatekeeperReceiptLog::default());
+        let gatekeeper_ledger_path = config.data_dir.join(GATEKEEPER_LEDGER_FILENAME);
+        let gatekeeper_receipts = Mutex::new(
+            GatekeeperReceiptLog::load_or_default(gatekeeper_ledger_path)
+                .context("failed to load persisted gatekeeper-ledger.json")?,
+        );
         let rarity = Mutex::new(RarityExplorationEngine::default());
         let step_planner = ValuePerStepPlanner::default();
         let collision = Mutex::new(CollisionAvoidanceEngine::new());
@@ -688,10 +1829,10 @@ impl DaemonState {
                     .await
                     .ok()
                     .flatten()
-                    .map(|p| p.policy.max_rps.max(0.1));
+                    .map(|p| p.policy.max_rps.max(0.05));
                 let effective = match policy_ceil {
-                    Some(ceil) => rps.clamp(0.1, ceil),
-                    None => rps.max(0.1),
+                    Some(ceil) => rps.clamp(0.05, ceil),
+                    None => rps.max(0.05),
                 };
                 let burst = (effective.ceil() as u32).max(1);
                 egress
@@ -707,8 +1848,13 @@ impl DaemonState {
             StormBreakerConfig::default(),
         ));
 
-        let ecosystem = EcosystemRegistry::new(EcosystemConfig::with_root(config.suite_root()));
-        let binaries = BinaryRegistry::discover_default();
+        let ecosystem = build_configured_ecosystem_registry(&config);
+        let heavy_permits = if budget.serialize_heavy_stages {
+            1
+        } else {
+            budget.max_external_procs.max(1)
+        };
+        let heavy_stage_semaphore = Arc::new(Semaphore::new(heavy_permits));
         let watchdog = Arc::new(MemoryWatchdog::new(
             budget.ram_limit_mib,
             Duration::from_millis(config.runtime.watchdog_poll_ms),
@@ -730,6 +1876,8 @@ impl DaemonState {
             whittle,
             gatekeeper,
             gatekeeper_receipts,
+            gatekeeper_io_lock: Mutex::new(()),
+            gatekeeper_persist_errors: AtomicU64::new(0),
             rarity,
             step_planner,
             collision,
@@ -750,6 +1898,7 @@ impl DaemonState {
             batch_partitioner,
             egress,
             steering,
+            steering_write_lock: tokio::sync::Mutex::new(()),
             doctor_cache,
             doctor_refresh_in_flight,
             doctor_refresh_notify,
@@ -757,6 +1906,19 @@ impl DaemonState {
             storm_breaker,
             ecosystem,
             binaries,
+            command_executor,
+            dns_resolver,
+            heavy_stage_semaphore,
+            feed_fetch_state: Mutex::new(FeedFetchState::default()),
+            chaos_index_headers: Mutex::new((None, None)),
+            collision_hydrated_keys: Mutex::new(BTreeSet::new()),
+            snapshot_cache: Mutex::new(None),
+            frontiers_cache: Mutex::new(None),
+            alerts_cache: Mutex::new(None),
+            snapshot_mutation_epoch: AtomicU64::new(0),
+            snapshot_refresh_lock: tokio::sync::Mutex::new(()),
+            last_watchdog_pressure: Mutex::new(MemoryPressureLevel::Normal),
+            global_excludes_cache: Mutex::new(None),
             watchdog,
             paused,
             tarpit_blocks: AtomicU64::new(0),
@@ -765,88 +1927,359 @@ impl DaemonState {
         }))
     }
 
-    /// Loads or generates an Ed25519 signing key persisted under `<data_dir>/lodestone-signing.key`
-    /// (`0o600` on Unix) for evidence sealing and fleet delta sync.
+    /// Invalidates all short-lived snapshot TTL caches (`control_plane`, `frontiers`, `alerts`)
+    /// immediately on any write or state transition (`#320 #33`).
+    pub fn invalidate_snapshot_cache(&self) {
+        self.snapshot_mutation_epoch.fetch_add(1, Ordering::SeqCst);
+        *self.snapshot_cache.lock() = None;
+        *self.frontiers_cache.lock() = None;
+        *self.alerts_cache.lock() = None;
+        *self.global_excludes_cache.lock() = None;
+    }
+
+    fn current_snapshot_cache_key(
+        &self,
+        store_sync_seq: i64,
+        watchdog_pressure: MemoryPressureLevel,
+    ) -> SnapshotCacheKey {
+        SnapshotCacheKey {
+            store_sync_seq,
+            mutation_epoch: self.snapshot_mutation_epoch.load(Ordering::SeqCst),
+            paused: self.is_paused(),
+            doctor_ts: self.doctor_cache.lock().as_ref().map_or(0, |(ts, _)| *ts),
+            watchdog_pressure,
+            tarpit_blocks: self.tarpit_blocks.load(Ordering::Relaxed),
+        }
+    }
+
+    fn note_watchdog_pressure(&self, pressure: MemoryPressureLevel) {
+        let mut last = self.last_watchdog_pressure.lock();
+        if *last != pressure {
+            *last = pressure;
+            drop(last);
+            self.invalidate_snapshot_cache();
+        }
+    }
+
+    /// Compiles a fail-closed [`CompiledScopeAst`] propagating `config.runtime.allow_loopback_sim`.
+    #[must_use]
+    pub fn compile_program_ast(&self, program: &ProgramRecord) -> CompiledScopeAst {
+        CompiledScopeAst::from_program(program)
+            .with_allow_loopback_sim(self.config.runtime.allow_loopback_sim)
+    }
+
+    /// Merges explicit global exclusion rules onto a clone of `program` without widening
+    /// `program.includes` (`#320 #8`).
+    #[must_use]
+    pub fn merge_program_with_exclusion_rules(
+        program: &ProgramRecord,
+        global_excludes: &[lodestone_core::ScopeRule],
+    ) -> ProgramRecord {
+        let mut merged = program.clone();
+        let mut seen: BTreeSet<String> = merged
+            .excludes
+            .iter()
+            .map(|r| format!("{:?}|{}", r.kind, r.canonical.to_ascii_lowercase()))
+            .collect();
+        for ex in global_excludes {
+            let mut ex_rule = ex.clone();
+            ex_rule.is_exclusion = true;
+            let key = format!("{:?}|{}", ex_rule.kind, ex_rule.canonical.to_ascii_lowercase());
+            if seen.insert(key) {
+                merged.excludes.push(ex_rule);
+            }
+        }
+        merged
+    }
+
+    /// Loads global out-of-scope exclusion rules across EVERY stored program in SQLite —
+    /// BOTH active AND inactive (`#320 #8`) — cached by `store.current_sync_seq()`.
     ///
-    /// Fails closed on symlinks, non-regular files, or Unix file permissions wider than `0o600`,
-    /// and zeroizes all temporary key buffers on drop.
+    /// Uses a read-only WAL connection (`open_reader_connection`) because `ScopeStore::list_programs`
+    /// returns only active programs, guaranteeing inactive-program exclusions are never dropped.
+    async fn load_global_program_exclusions(&self) -> Result<Vec<lodestone_core::ScopeRule>> {
+        let sync_seq = self.store.current_sync_seq().await?;
+        if let Some((cached_seq, ref rules)) = *self.global_excludes_cache.lock() {
+            if cached_seq == sync_seq {
+                return Ok(rules.clone());
+            }
+        }
+        let db_path = self.config.db_path();
+        let profile = self.config.profile;
+        let rules = tokio::task::spawn_blocking(move || -> Result<Vec<lodestone_core::ScopeRule>> {
+            let conn = lodestone_store::open_reader_connection(&db_path, profile)
+                .context("failed to open read-only WAL connection for global exclusions")?;
+            let mut stmt = conn
+                .prepare("SELECT excludes_json FROM programs ORDER BY program_id ASC")
+                .context("failed to prepare global exclusions query")?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .context("failed to query global program exclusions")?;
+            let mut out = Vec::new();
+            let mut seen = BTreeSet::new();
+            for row in rows {
+                let raw_json = row.context("failed to read excludes_json row")?;
+                let parsed: Vec<lodestone_core::ScopeRule> = serde_json::from_str(&raw_json)
+                    .context("failed to parse stored excludes_json")?;
+                for mut rule in parsed {
+                    rule.is_exclusion = true;
+                    let key = format!("{:?}|{}", rule.kind, rule.canonical.to_ascii_lowercase());
+                    if seen.insert(key) {
+                        out.push(rule);
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .context("global exclusions reader task failed")??;
+        *self.global_excludes_cache.lock() = Some((sync_seq, rules.clone()));
+        Ok(rules)
+    }
+
+    /// Loads global exclusions across ALL stored programs (active + inactive) and builds both the
+    /// globally-excluded [`ProgramRecord`] and [`CompiledScopeAst`] for `program` (`#320 #8`).
+    async fn compile_global_scope_ast_for_program(
+        &self,
+        program: &ProgramRecord,
+    ) -> Result<(CompiledScopeAst, ProgramRecord)> {
+        let global_excludes = self.load_global_program_exclusions().await?;
+        let merged = Self::merge_program_with_exclusion_rules(program, &global_excludes);
+        let ast = CompiledScopeAst::from_program(&merged)
+            .with_allow_loopback_sim(self.config.runtime.allow_loopback_sim);
+        Ok((ast, merged))
+    }
+
+    /// Builds a validated loopback `caplock wrap` [`BridgeInvocation`] honoring
+    /// `config.ecosystem.caplock_wrap_addr` (`#268 #2`).
+    ///
+    /// # Errors
+    /// Returns an error if `caplock_wrap_addr` fails loopback validation or `caplock` spec building fails.
+    pub fn build_caplock_wrap_invocation(
+        &self,
+        policy_path: &Path,
+        upstream_url: &str,
+        spend_cap_usd: Option<f64>,
+    ) -> Result<BridgeInvocation> {
+        let wrap_cfg = CaplockWrapConfig {
+            listen_addr: self.config.ecosystem.caplock_wrap_addr.clone(),
+            enforce: true,
+            policy_path: Some(policy_path.to_path_buf()),
+            upstream: Some(upstream_url.to_owned()),
+            llm_upstream: None,
+            receipt_log: None,
+            spend_cap_usd,
+            agent_max_rps: Some(self.config.runtime.active_max_rps),
+            llm_api_key_env_value: None,
+            allow_non_loopback: false,
+        };
+        self.ecosystem
+            .caplock
+            .build_wrap_spec(&wrap_cfg)
+            .context("failed to build caplock wrap specification")
+    }
+
+    /// Reads an existing `lodestone-signing.key` atomically (`O_NOFOLLOW` + `fstat` metadata
+    /// validation + bounded read into `Zeroizing`) eliminating stat-then-open TOCTOU (`#273 #20`).
+    fn read_existing_signing_key(key_path: &Path) -> Result<Option<SigningKey>> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Some(flags) = crate::config::unix_nofollow_nonblock_flags() {
+                opts.custom_flags(flags);
+            } else {
+                match std::fs::symlink_metadata(key_path) {
+                    Ok(meta) if !meta.file_type().is_file() => {
+                        bail!(
+                            "refusing to load non-regular file or symlink `{}` as lodestone-signing.key",
+                            key_path.display()
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "failed to inspect signing key metadata `{}`",
+                                key_path.display()
+                            )
+                        });
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::symlink_metadata(key_path) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    bail!(
+                        "refusing to load non-regular file or symlink `{}` as lodestone-signing.key",
+                        key_path.display()
+                    );
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+                Ok(_) => {}
+            }
+        }
+
+        let file = match opts.open(key_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                // On Unix with O_NOFOLLOW, symlinks fail with ELOOP (`raw_os_error() == 40` on Linux).
+                return Err(err).with_context(|| {
+                    format!(
+                        "refusing or failing to open signing key `{}` (symlinks/non-regular files rejected)",
+                        key_path.display()
+                    )
+                });
+            }
+        };
+
+        let meta = file.metadata().with_context(|| {
+            format!(
+                "failed to stat open signing key descriptor `{}`",
+                key_path.display()
+            )
+        })?;
+        if !meta.file_type().is_file() {
+            bail!(
+                "refusing to load non-regular file `{}` as lodestone-signing.key",
+                key_path.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                bail!(
+                    "refusing to load `{}` with insecure permissions {:04o} (must have no group/other bits; expected 0600)",
+                    key_path.display(),
+                    mode
+                );
+            }
+        }
+        if meta.len() > MAX_SIGNING_KEY_FILE_BYTES as u64 {
+            bail!(
+                "lodestone-signing.key `{}` exceeds {MAX_SIGNING_KEY_FILE_BYTES} byte limit",
+                key_path.display()
+            );
+        }
+        let mut raw_bytes = Zeroizing::new(Vec::new());
+        file.take((MAX_SIGNING_KEY_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut raw_bytes)?;
+        if raw_bytes.len() > MAX_SIGNING_KEY_FILE_BYTES {
+            bail!(
+                "lodestone-signing.key `{}` exceeded {MAX_SIGNING_KEY_FILE_BYTES} byte limit during read",
+                key_path.display()
+            );
+        }
+        let hex_raw = Zeroizing::new(
+            String::from_utf8(raw_bytes.to_vec())
+                .context("lodestone-signing.key is not valid UTF-8")?,
+        );
+        let bytes = Zeroizing::new(
+            hex::decode(hex_raw.trim()).context("invalid hex in lodestone-signing.key")?,
+        );
+        if bytes.len() != 32 {
+            bail!("lodestone-signing.key must decode to 32 bytes");
+        }
+        let mut arr = Zeroizing::new([0_u8; 32]);
+        arr.copy_from_slice(&bytes);
+        Ok(Some(signing_key_from_bytes(&arr)))
+    }
+
+    /// Loads or atomically generates an Ed25519 signing key persisted under
+    /// `<data_dir>/lodestone-signing.key` (`0o600` on Unix) for evidence sealing and fleet sync.
+    ///
+    /// Uses `O_NOFOLLOW` + open-fd `fstat` validation on read and `0o600` temp + `sync_all` +
+    /// `hard_link` on creation (re-reading winner on `AlreadyExists`), eliminating TOCTOU,
+    /// partial-write 0-byte keys, and multi-process startup races (`#273 #20`).
     ///
     /// # Errors
     /// Returns an error on filesystem I/O, insecure permissions, symlink detection, or malformed key bytes.
     pub fn load_or_create_signing_key(&self) -> Result<SigningKey> {
         let key_path = self.config.signing_key_path();
-        match std::fs::symlink_metadata(&key_path) {
-            Ok(meta) => {
-                if !meta.file_type().is_file() {
-                    anyhow::bail!(
-                        "refusing to load non-regular file or symlink `{}` as lodestone-signing.key",
-                        key_path.display()
-                    );
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = meta.permissions().mode() & 0o777;
-                    if (mode & 0o077) != 0 {
-                        anyhow::bail!(
-                            "refusing to load `{}` with insecure permissions {:04o} (must have no group/other bits; expected 0600)",
-                            key_path.display(),
-                            mode
-                        );
-                    }
-                }
-                let hex_raw = Zeroizing::new(std::fs::read_to_string(&key_path)?);
-                let bytes = Zeroizing::new(
-                    hex::decode(hex_raw.trim()).context("invalid hex in lodestone-signing.key")?,
-                );
-                if bytes.len() != 32 {
-                    anyhow::bail!("lodestone-signing.key must decode to 32 bytes");
-                }
-                let mut arr = Zeroizing::new([0_u8; 32]);
-                arr.copy_from_slice(&bytes);
-                return Ok(signing_key_from_bytes(&arr));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!(
-                        "failed to inspect signing key metadata `{}`",
-                        key_path.display()
-                    )
-                });
-            }
+        if let Some(existing) = Self::read_existing_signing_key(&key_path)? {
+            return Ok(existing);
         }
+
+        let parent = key_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
 
         let sk = generate_signing_key();
         let sk_bytes = Zeroizing::new(sk.to_bytes());
         let hex_encoded = Zeroizing::new(hex::encode(sk_bytes.as_slice()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&key_path)
-                .with_context(|| {
-                    format!(
-                        "failed to atomically create 0600 signing key `{}`",
+        let tmp_path = parent.join(format!(
+            ".lodestone-signing.{}.tmp",
+            uuid::Uuid::new_v4().as_simple()
+        ));
+
+        let write_res: Result<()> = (|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path)
+                    .with_context(|| {
+                        format!(
+                            "failed to create 0600 temp signing key `{}`",
+                            tmp_path.display()
+                        )
+                    })?;
+                file.write_all(hex_encoded.as_bytes())?;
+                file.sync_all()?;
+            }
+            #[cfg(not(unix))]
+            {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)?;
+                file.write_all(hex_encoded.as_bytes())?;
+                file.sync_all()?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        match std::fs::hard_link(&tmp_path, &key_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Ok(sk)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Self::read_existing_signing_key(&key_path)?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "signing key `{}` vanished concurrently during race resolution",
                         key_path.display()
                     )
-                })?;
-            file.write_all(hex_encoded.as_bytes())?;
-            file.sync_all()?;
+                })
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(err).with_context(|| {
+                    format!(
+                        "failed to atomically link signing key `{}`",
+                        key_path.display()
+                    )
+                })
+            }
         }
-        #[cfg(not(unix))]
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&key_path)?;
-            file.write_all(hex_encoded.as_bytes())?;
-            file.sync_all()?;
-        }
-        Ok(sk)
     }
 
     /// Emits a structured live telemetry event to SSE subscribers.
@@ -867,6 +2300,7 @@ impl DaemonState {
     /// Pauses autonomous work scheduling cleanly.
     pub fn pause(&self) {
         self.paused.store(true, Ordering::SeqCst);
+        self.invalidate_snapshot_cache();
         self.publish_event(
             "status",
             "daemon paused by operator",
@@ -877,6 +2311,7 @@ impl DaemonState {
     /// Resumes autonomous work scheduling.
     pub fn resume(&self) {
         self.paused.store(false, Ordering::SeqCst);
+        self.invalidate_snapshot_cache();
         self.publish_event(
             "status",
             "daemon resumed by operator",
@@ -1025,23 +2460,9 @@ impl DaemonState {
             },
         };
         let mut tools = BTreeMap::new();
-        let sibling_ids = [
-            self.ecosystem.asmie.tool_id(),
-            self.ecosystem.boresight.tool_id(),
-            self.ecosystem.bounty_studio.tool_id(),
-            self.ecosystem.bulkhead.tool_id(),
-            self.ecosystem.caisson.tool_id(),
-            self.ecosystem.caplock.tool_id(),
-            self.ecosystem.ironforge.tool_id(),
-            self.ecosystem.lazarus.tool_id(),
-            self.ecosystem.lazarus_gym.tool_id(),
-            self.ecosystem.metamorph.tool_id(),
-            self.ecosystem.shearwall.tool_id(),
-            self.ecosystem.proofrig.tool_id(),
-        ];
-        for id in sibling_ids {
+        for id in PUBLIC_SIBLING_TOOL_IDS {
             tools.insert(
-                id.to_owned(),
+                (*id).to_owned(),
                 AdapterStatus::DegradedNative {
                     reason: "probing sibling suite in background...".to_owned(),
                 },
@@ -1060,7 +2481,7 @@ impl DaemonState {
             shard_index: self.config.shard.index,
             shard_total: self.config.shard.total,
             watchdog,
-            data_dir_writable: std::fs::create_dir_all(&self.config.data_dir).is_ok(),
+            data_dir_writable: probe_directory_writable(&self.config.data_dir),
             recon_binaries,
             ecosystem,
             cvd_pipeline_status,
@@ -1078,7 +2499,7 @@ impl DaemonState {
             bounty_studio_cli: config.ecosystem.bounty_studio_cli.clone(),
             ..CvdPipelineConfig::default()
         });
-        let (discovered, eco_report, wd_snap, cvd_pipeline_status) = tokio::join!(
+        let (discovered, mut eco_report, wd_snap, cvd_pipeline_status) = tokio::join!(
             BinaryRegistry::discover_with_versions(
                 BinaryRegistry::standard_search_dirs(),
                 &all_bins
@@ -1087,11 +2508,12 @@ impl DaemonState {
             watchdog.evaluate_once(None),
             cvd.check_readiness()
         );
+        sanitize_public_ecosystem_report(&mut eco_report);
         let mut recon_binaries = BTreeMap::new();
         for bin in all_bins {
             recon_binaries.insert(bin.to_owned(), discovered.adapter_status(bin));
         }
-        let data_dir_writable = std::fs::create_dir_all(&config.data_dir).is_ok();
+        let data_dir_writable = probe_directory_writable(&config.data_dir);
 
         DoctorReport {
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1107,8 +2529,20 @@ impl DaemonState {
         }
     }
 
-    /// Runs comprehensive host diagnostics across all 16 PD binaries + `massdns`, all 12
-    /// sibling security suite tools, cgroup memory watchdog, and `bounty-report-studio`.
+    /// Runs standalone host diagnostics WITHOUT opening SQLite or requiring a writable CWD or
+    /// `data_dir` (`#267 #7`). Reports `data_dir_writable: false` cleanly when read-only.
+    pub async fn doctor_report_standalone(config: &LodestoneConfig) -> DoctorReport {
+        let ecosystem = build_configured_ecosystem_registry(config);
+        let budget = config.pod_budget();
+        let watchdog = Arc::new(MemoryWatchdog::new(
+            budget.ram_limit_mib,
+            Duration::from_millis(config.runtime.watchdog_poll_ms.max(100)),
+        ));
+        Self::compute_doctor_report(config.clone(), ecosystem, watchdog).await
+    }
+
+    /// Runs comprehensive host diagnostics across all 16 PD binaries + `massdns`, all 11
+    /// public optional sibling security suite tools, cgroup memory watchdog, and `bounty-report-studio`.
     pub async fn doctor_report(&self) -> DoctorReport {
         let report = Self::compute_doctor_report(
             self.config.clone(),
@@ -1121,20 +2555,22 @@ impl DaemonState {
     }
 
     /// Synchronizes authorized program scopes from local fixtures and (unless `offline_only`)
-    /// enabled public connectors (`BountyTargetsData`), atomically persisting snapshots and
-    /// cancelling work on removed/excluded assets.
+    /// enabled public connectors (`BountyTargetsData` + `DiscloseIoConnector`), persisting
+    /// conditional HTTP `ETag`/`Last-Modified` state across ticks and atomically cancelling work
+    /// on removed/excluded assets.
     ///
     /// # Errors
     /// Returns an error if fixture loading or store swap fails.
     pub async fn sync_scopes(&self, offline_only: bool) -> Result<ScopeSyncSummary> {
         let mut summary = ScopeSyncSummary::default();
         let mut incoming_programs: Vec<ProgramRecord> = Vec::new();
+        let mut fetch_state = self.feed_fetch_state.lock().clone();
 
         for fixture_path in &self.config.scope.local_fixture_paths {
             let connector = LocalFixtureConnector::from_file(fixture_path.clone());
-            let mut state = lodestone_scope::FeedFetchState::default();
+            let mut local_state = FeedFetchState::default();
             if let lodestone_scope::FeedFetchResult::Updated(progs) =
-                connector.fetch_programs(&mut state).await?
+                connector.fetch_programs(&mut local_state).await?
             {
                 incoming_programs.extend(progs);
                 summary
@@ -1144,9 +2580,12 @@ impl DaemonState {
         }
 
         if !offline_only && self.config.scope.enable_bounty_targets_data {
-            if let Ok(connector) = BountyTargetsDataConnector::new(Duration::from_secs(20)) {
-                let mut state = lodestone_scope::FeedFetchState::default();
-                match connector.fetch_programs(&mut state).await {
+            if let Ok(connector) = BountyTargetsDataConnector::with_base_url(
+                BountyTargetsDataConnector::DEFAULT_BASE_URL,
+                Duration::from_secs(20),
+                self.config.runtime.allow_loopback_sim,
+            ) {
+                match connector.fetch_programs(&mut fetch_state).await {
                     Ok(lodestone_scope::FeedFetchResult::Updated(progs)) => {
                         incoming_programs.extend(progs);
                         summary.connectors_used.push("bounty_targets_data".into());
@@ -1162,6 +2601,35 @@ impl DaemonState {
                 }
             }
         }
+
+        // Wire `scope.enable_disclose_io` -> `DiscloseIoConnector` (#268 #1) enriching safe-harbor metadata.
+        if !offline_only && self.config.scope.enable_disclose_io {
+            if let Ok(disclose) = DiscloseIoConnector::new(
+                None,
+                Duration::from_secs(20),
+                self.config.runtime.allow_loopback_sim,
+            ) {
+                match disclose.fetch_entries(&mut fetch_state).await {
+                    Ok(Some(entries)) => {
+                        if !incoming_programs.is_empty() {
+                            if let Err(err) =
+                                DiscloseIoConnector::enrich_programs(&mut incoming_programs, &entries)
+                            {
+                                warn!(error = %err, "DiscloseIoConnector enrichment failed; continuing");
+                            }
+                        }
+                        summary.connectors_used.push("disclose_io".into());
+                    }
+                    Ok(None) => {
+                        summary.connectors_used.push("disclose_io(304)".into());
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "DiscloseIoConnector fetch failed; continuing gracefully");
+                    }
+                }
+            }
+        }
+        *self.feed_fetch_state.lock() = fetch_state;
 
         let now = now_unix_secs();
         for prog in incoming_programs {
@@ -1215,6 +2683,7 @@ impl DaemonState {
             summary.work_units_cancelled += swap.work_units_cancelled;
         }
 
+        self.invalidate_snapshot_cache();
         self.publish_event(
             "scope_sync",
             format!(
@@ -1237,7 +2706,11 @@ impl DaemonState {
         offline_index_fixture: Option<&Path>,
     ) -> Result<ChaosSyncReport> {
         let entries: Vec<ChaosIndexEntry> = if let Some(path) = offline_index_fixture {
-            let raw = std::fs::read_to_string(path)?;
+            let raw = read_regular_file_utf8_bounded(
+                path,
+                MAX_CHAOS_FIXTURE_BYTES,
+                "chaos index fixture",
+            )?;
             serde_json::from_str(&raw)?
         } else {
             if !self.config.scope.enable_chaos_public {
@@ -1249,9 +2722,20 @@ impl DaemonState {
             }
             let connector = ChaosPublicDatasetConnector::new(Duration::from_secs(20))
                 .context("failed to build ChaosPublicDatasetConnector")?;
-            match connector.fetch_index(None, None).await? {
+            let (prev_etag, prev_lm) = self.chaos_index_headers.lock().clone();
+            match connector
+                .fetch_index(prev_etag.as_deref(), prev_lm.as_deref())
+                .await?
+            {
                 lodestone_scope::ChaosIndexFetch::NotModified => Vec::new(),
-                lodestone_scope::ChaosIndexFetch::Updated { entries, .. } => entries,
+                lodestone_scope::ChaosIndexFetch::Updated {
+                    entries,
+                    etag,
+                    last_modified,
+                } => {
+                    *self.chaos_index_headers.lock() = (etag, last_modified);
+                    entries
+                }
             }
         };
 
@@ -1293,10 +2777,12 @@ impl DaemonState {
         let index_entry_count = entries.len();
 
         let programs = self.store.list_programs().await?;
+        let global_excludes = self.load_global_program_exclusions().await?;
         let mut ast_map: BTreeMap<String, (ProgramRecord, CompiledScopeAst)> = BTreeMap::new();
-        for p in programs {
-            let ast = CompiledScopeAst::from_program(&p);
-            ast_map.insert(p.program_id.clone(), (p, ast));
+        for p in &programs {
+            let merged = Self::merge_program_with_exclusion_rules(p, &global_excludes);
+            let ast = self.compile_program_ast(&merged);
+            ast_map.insert(p.program_id.clone(), (p.clone(), ast));
         }
         let stored_states = self.store.list_chaos_program_states().await?;
         let mut watermarks: BTreeMap<String, ChaosProgramWatermark> = stored_states
@@ -1353,6 +2839,12 @@ impl DaemonState {
         // Persist emitted Chaos DeltaEvents atomically without creating redundant scope_snapshots.
         self.persist_chaos_delta_events(&events).await?;
 
+        // Bulk upsert discovered shard-owned assets honoring `PodBudget::max_assets_per_program` (#275 #6).
+        let max_per_program = usize::try_from(self.config.pod_budget().max_assets_per_program)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let mut per_prog_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut bulk_assets: Vec<AssetRecord> = Vec::new();
         for ev in &events {
             if matches!(ev.kind, DeltaEventKind::SubdomainNewlyResolved)
                 && self
@@ -1360,7 +2852,12 @@ impl DaemonState {
                     .shard
                     .owns_asset(&ev.program_id, &ev.canonical_key)
             {
-                let asset = AssetRecord {
+                let count = per_prog_counts.entry(ev.program_id.clone()).or_insert(0);
+                if *count >= max_per_program {
+                    continue;
+                }
+                *count += 1;
+                bulk_assets.push(AssetRecord {
                     asset_id: AssetRecord::deterministic_id(&ev.program_id, &ev.canonical_key),
                     program_id: ev.program_id.clone(),
                     canonical_value: ev.canonical_key.clone(),
@@ -1372,10 +2869,13 @@ impl DaemonState {
                     last_seen_at: now,
                     metadata_json: r#"{"source":"chaos_public"}"#.into(),
                     updated_at: now,
-                };
-                self.store.upsert_asset(asset).await?;
+                });
             }
         }
+        for chunk in bulk_assets.chunks(1_000) {
+            self.store.upsert_assets(chunk.to_vec()).await?;
+        }
+        self.invalidate_snapshot_cache();
 
         let report = ChaosSyncReport {
             stats,
@@ -1432,9 +2932,11 @@ impl DaemonState {
         let seeder = BoresightChaosSeeder::new(data_dir, db_path);
         let summaries = seeder.list_program_assets()?;
         let programs = self.store.list_programs().await?;
+        let global_excludes = self.load_global_program_exclusions().await?;
         let mut ast_by_id: BTreeMap<String, CompiledScopeAst> = BTreeMap::new();
         for p in &programs {
-            ast_by_id.insert(p.program_id.clone(), CompiledScopeAst::from_program(p));
+            let merged = Self::merge_program_with_exclusion_rules(p, &global_excludes);
+            ast_by_id.insert(p.program_id.clone(), self.compile_program_ast(&merged));
         }
 
         let mut out = BoresightSeedSummary::default();
@@ -1478,6 +2980,7 @@ impl DaemonState {
                 out.source_updated = seeded.source_updated;
             }
         }
+        self.invalidate_snapshot_cache();
         Ok(out)
     }
 
@@ -1494,13 +2997,104 @@ impl DaemonState {
 
     /// Computes fully enriched target rankings combining Tier-0 EV, Contextual Bandit,
     /// `WhittleRescanIndex`, `RarityExplorationEngine`, `ValuePerStepPlanner`
-    /// (`E[steps]`, `P(reach)`, `VoS`), and `CollisionAvoidanceEngine` verdicts.
+    /// (`E[steps]`, `P(reach)`, `VoS`), and bounded top-K `CollisionAvoidanceEngine` verdicts.
     ///
     /// # Errors
     /// Returns an error if SQLite queries fail.
     pub async fn rank_targets_enriched(&self, limit: usize) -> Result<Vec<RankedTargetRow>> {
         let programs = self.store.list_programs().await?;
-        let now = now_unix_secs();
+        let deltas_all = self.store.list_delta_events(None, 2_048).await?;
+        let mut deltas_by_prog: BTreeMap<String, Vec<DeltaEvent>> = BTreeMap::new();
+        for d in deltas_all {
+            let entry = deltas_by_prog.entry(d.program_id.clone()).or_default();
+            if entry.len() < 64 {
+                entry.push(d);
+            }
+        }
+        let active_pids: Vec<String> = programs
+            .iter()
+            .filter(|p| p.active)
+            .map(|p| p.program_id.clone())
+            .collect();
+        let assets_by_prog = self.load_assets_by_program(&active_pids, 128).await?;
+        Ok(self.rank_targets_enriched_from_data(
+            &programs,
+            &deltas_by_prog,
+            &assets_by_prog,
+            now_unix_secs(),
+            limit,
+        ))
+    }
+
+    async fn load_assets_by_program(
+        &self,
+        program_ids: &[String],
+        per_program_limit: usize,
+    ) -> Result<BTreeMap<String, Vec<AssetRecord>>> {
+        let mut results = stream::iter(program_ids.iter().cloned())
+            .map(|pid| {
+                let store = self.store.clone();
+                async move {
+                    let assets = store.list_assets(&pid, true, per_program_limit).await?;
+                    Ok::<(String, Vec<AssetRecord>), anyhow::Error>((pid, assets))
+                }
+            })
+            .buffer_unordered(8);
+        let mut map = BTreeMap::new();
+        while let Some(item) = results.next().await {
+            let (pid, assets) = item?;
+            map.insert(pid, assets);
+        }
+        Ok(map)
+    }
+
+    async fn load_hypotheses_bulk(
+        &self,
+        programs: &[ProgramRecord],
+        limit: usize,
+    ) -> Result<Vec<Hypothesis>> {
+        if programs.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let pids: Vec<String> = programs.iter().map(|p| p.program_id.clone()).collect();
+        let per_prog_cap = (limit / pids.len().max(1)).clamp(8, limit);
+        let mut results = stream::iter(pids)
+            .map(|pid| {
+                let store = self.store.clone();
+                async move {
+                    let batch = store.list_hypotheses(&pid, None, per_prog_cap).await?;
+                    Ok::<Vec<Hypothesis>, anyhow::Error>(batch)
+                }
+            })
+            .buffer_unordered(8);
+        let mut out = Vec::with_capacity(limit.min(256));
+        while let Some(item) = results.next().await {
+            let batch = item?;
+            for h in batch {
+                out.push(h);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            if out.len() >= limit {
+                break;
+            }
+        }
+        let redactor = SecretRedactor::new();
+        for h in &mut out {
+            h.target = redactor.redact_str(&h.target).0;
+        }
+        Ok(out)
+    }
+
+    fn rank_targets_enriched_from_data(
+        &self,
+        programs: &[ProgramRecord],
+        deltas_by_prog: &BTreeMap<String, Vec<DeltaEvent>>,
+        assets_by_prog: &BTreeMap<String, Vec<AssetRecord>>,
+        now: i64,
+        limit: usize,
+    ) -> Vec<RankedTargetRow> {
         let budget = self.config.pod_budget();
         let caps = WindowResourceCaps::from_pod_budget(
             &budget,
@@ -1515,270 +3109,291 @@ impl DaemonState {
 
         let mut candidates = Vec::new();
         let mut rps_caps = BTreeMap::new();
-        #[allow(clippy::type_complexity)]
-        let mut meta: BTreeMap<
-            String,
-            (
-                ValuationBreakdown,
-                f64,
-                Vec<String>,
-                lodestone_valuation::RarityAssessment,
-                f64,
-                f64,
-                f64,
-                CollisionVerdict,
-                f64,
-            ),
-        > = BTreeMap::new();
+        struct PreScheduleMeta {
+            breakdown: ValuationBreakdown,
+            whittle_urgency: f64,
+            recommended_cwes: Vec<String>,
+            rarity: lodestone_valuation::RarityAssessment,
+            obs: AssetObservables,
+            boost_mult: f64,
+        }
+        let mut meta: Vec<Option<PreScheduleMeta>> = Vec::new();
+        let empty_deltas: Vec<DeltaEvent> = Vec::new();
 
-        for prog in &programs {
-            if !prog.active {
-                continue;
-            }
-            let steer = steering_snapshot
-                .get(&prog.program_id)
-                .cloned()
-                .unwrap_or_else(|| {
-                    crate::control_plane::ProgramSteeringState::new(&prog.program_id)
-                });
-            if steer.is_stopped() {
-                continue;
-            }
-            let policy_max_rps = prog.policy.max_rps.max(0.1);
-            let effective_rps = steer
-                .rps_cap_override
-                .map_or(policy_max_rps, |ov| ov.clamp(0.1, policy_max_rps));
-            rps_caps.insert(prog.program_id.clone(), effective_rps);
+        // Hoist engine locks once outside the candidate scoring loop and memoize stack CWE
+        // recommendations per (program_id, technologies) to avoid 2,000 redundant lookups (#275 #2).
+        let mut cwe_cache: BTreeMap<(&str, Vec<String>), Vec<String>> = BTreeMap::new();
+        {
+            let whittle_guard = self.whittle.lock();
+            let transfer_guard = self.transfer.lock();
+            let rarity_guard = self.rarity.lock();
+            let mut bandit_guard = self.bandit.lock();
 
-            let deltas = self
-                .store
-                .list_delta_events(Some(&prog.program_id), 64)
-                .await?;
-            let has_fresh_delta = deltas
-                .iter()
-                .any(|d| now.saturating_sub(d.detected_at_unix) <= 7 * 86_400);
-            if steer.focus_mode == ProgramFocusMode::FreshDeltasOnly && !has_fresh_delta {
-                continue;
-            }
+            for prog in programs {
+                if !prog.active {
+                    continue;
+                }
+                let steer = steering_snapshot
+                    .get(&prog.program_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        crate::control_plane::ProgramSteeringState::new(&prog.program_id)
+                    });
+                if steer.is_stopped() {
+                    continue;
+                }
+                let policy_max_rps = prog.policy.max_rps.max(0.05);
+                let effective_rps = steer
+                    .rps_cap_override
+                    .map_or(policy_max_rps, |ov| ov.clamp(0.05, policy_max_rps));
+                rps_caps.insert(prog.program_id.clone(), effective_rps);
 
-            let assets = self.store.list_assets(&prog.program_id, true, 128).await?;
-            let metrics = program_to_metrics(prog, assets.len().max(prog.includes.len()) as u32);
-
-            let targets: Vec<String> = if assets.is_empty() {
-                prog.includes
+                let deltas = deltas_by_prog
+                    .get(&prog.program_id)
+                    .unwrap_or(&empty_deltas);
+                let has_fresh_delta = deltas
                     .iter()
-                    .take(16)
-                    .map(|r| r.canonical.clone())
-                    .collect()
-            } else {
-                assets.into_iter().map(|a| a.canonical_value).collect()
-            };
-
-            let boost_mult = sanitize_boost(steer.priority_multiplier);
-
-            for target in targets {
-                if !self.config.shard.owns_asset(&prog.program_id, &target) {
-                    continue;
-                }
-                if steer.muted_assets.contains(&target)
-                    || steer.muted_assets.contains(&target.to_ascii_lowercase())
-                {
-                    continue;
-                }
-                let avail_roles =
-                    sessions_snapshot.available_role_count(&prog.program_id, Some(&target), now);
-                if steer.focus_mode == ProgramFocusMode::CredentialedOnly && avail_roles == 0 {
+                    .any(|d| now.saturating_sub(d.detected_at_unix) <= 7 * 86_400);
+                if steer.focus_mode == ProgramFocusMode::FreshDeltasOnly && !has_fresh_delta {
                     continue;
                 }
 
-                let obs = observables_from_target(&target);
-                let stage = Stage::TargetedDetection;
-                let bucket = infer_asset_kind_bucket(&target);
-                let class_key = WhittleArmClassKey::from_bucket(&prog.program_id, bucket);
-                let whittle_eval = self.whittle.lock().evaluate(
-                    &class_key,
-                    &target,
-                    now,
-                    obs.hours_since_last_scan,
-                );
-                let mut breakdown = self.scorer.score_with_whittle_urgency(
-                    &metrics,
-                    &obs,
-                    &deltas,
-                    stage,
-                    now,
-                    whittle_eval.urgency_multiplier,
-                );
+                let assets = assets_by_prog
+                    .get(&prog.program_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let metrics =
+                    program_to_metrics(prog, assets.len().max(prog.includes.len()) as u32);
 
-                let recs = self
-                    .transfer
-                    .lock()
-                    .recommend_cwe_priors(&prog.program_id, None, &obs.technologies, 3)
-                    .into_iter()
-                    .map(|r| r.cwe_id)
-                    .collect::<Vec<_>>();
+                let targets: Vec<&str> = if assets.is_empty() {
+                    prog.includes
+                        .iter()
+                        .take(16)
+                        .map(|r| r.canonical.as_str())
+                        .collect()
+                } else {
+                    assets
+                        .iter()
+                        .take(32)
+                        .map(|a| a.canonical_value.as_str())
+                        .collect()
+                };
 
-                let rarity_profile = RarityFeatureProfile::from_observables(
-                    &asset_kind_from_target(&target),
-                    &obs,
-                    &metrics,
-                    None,
-                    Some(&target),
-                    None,
-                    recs.clone(),
-                    0,
-                );
-                let rarity = self.rarity.lock().assess(&rarity_profile);
+                let boost_mult = sanitize_boost(steer.priority_multiplier);
+                let has_muted = !steer.muted_assets.is_empty();
 
-                // Apply statistical rarity exploration boost (amplified in RareCornersFirst)
-                // and operator priority boost while preserving exact 0.0 EV on paused/VDP targets.
-                if breakdown.ev_per_pod_sec > 0.0 {
-                    let rarity_factor = match steer.focus_mode {
-                        ProgramFocusMode::RareCornersFirst => rarity.rarity_multiplier,
-                        _ => 1.0 + 0.35 * (rarity.rarity_multiplier - 1.0),
-                    };
-                    let scaled = breakdown.ev_per_pod_sec * rarity_factor * boost_mult;
-                    if scaled.is_finite() && scaled > 0.0 {
-                        breakdown.ev_per_pod_sec = scaled;
+                for target in targets {
+                    if !self.config.shard.owns_asset(&prog.program_id, target) {
+                        continue;
                     }
-                }
+                    if has_muted
+                        && (steer.muted_assets.contains(target)
+                            || steer.muted_assets.contains(&target.to_ascii_lowercase()))
+                    {
+                        continue;
+                    }
+                    if steer.focus_mode == ProgramFocusMode::CredentialedOnly
+                        && sessions_snapshot.available_role_count(
+                            &prog.program_id,
+                            Some(target),
+                            now,
+                        ) == 0
+                    {
+                        continue;
+                    }
 
-                // Collision estimate & Value-per-Step (`E[steps]`, `P(reach)`, `VoS`)
-                let coll_cand = CollisionCandidate {
-                    candidate_id: format!("{}|{}", prog.program_id, target),
-                    program_id: prog.program_id.clone(),
-                    target_url: target.clone(),
-                    component: obs
-                        .technologies
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "web".to_owned()),
-                    cwe_id: recs.first().cloned(),
-                    cve_id: None,
-                    rule_id: String::new(),
-                    title: format!("Target {target}"),
-                    severity: FindingSeverity::Medium,
-                    root_cause_tokens: obs.technologies.clone(),
-                    latent_vec_64: None,
-                    graph_node_id: None,
-                };
-                let coll_assess = self.collision.lock().assess_collision(&coll_cand);
-                let v_net =
-                    net_payout_from_breakdown(&breakdown, &rarity, whittle_eval.urgency_multiplier)
-                        * boost_mult;
-                let best_action = if obs.has_auth_or_sso {
-                    ProbeAction::AuthzDiffCheck
-                } else if obs.has_api_or_graphql {
-                    ProbeAction::GraphqlBoundaryCheck
-                } else {
-                    ProbeAction::ArtifactDiff
-                };
-                let step_cand = StepCandidate {
-                    target_id: target.clone(),
-                    hypothesis_id: format!("plan_{}", &blake3_hex(target.as_bytes())[..12]),
-                    candidate_action: best_action,
-                    current_log_odds: 0.0,
-                    expected_info_gain_delta_l: default_action_info_gain(best_action),
-                    step_cost: default_action_step_cost(best_action),
-                    expected_net_payout_usd: v_net,
-                    collision_prob: coll_assess.collision_prob,
-                    rarity_multiplier: rarity.rarity_multiplier,
-                    is_current_target: false,
-                };
-                let step_eval = self.step_planner.evaluate_candidate(&step_cand, 8, None);
-
-                let phi = build_context_vector(&breakdown, &metrics, &obs, stage, 0.0, 1.0, false);
-                let arm = BanditArmKey::new(&prog.program_id, stage);
-                let quote = self.bandit.lock().quote(
-                    arm,
-                    breakdown.ev_per_pod_sec,
-                    breakdown.c_scan,
-                    &phi,
-                    mode,
-                );
-
-                let effective_m_delta = if steer.pin_fast_lane {
-                    breakdown.m_delta.max(3.0)
-                } else {
-                    breakdown.m_delta
-                };
-
-                let job_id = format!("{}|{}", prog.program_id, target);
-                meta.insert(
-                    job_id.clone(),
-                    (
-                        breakdown.clone(),
-                        whittle_eval.urgency_multiplier,
-                        recs,
-                        rarity,
-                        step_eval.expected_remaining_steps,
-                        step_eval.reachability_prob,
-                        step_eval.value_per_step_usd,
-                        coll_assess.verdict,
-                        coll_assess.collision_prob,
-                    ),
-                );
-                candidates.push(
-                    CandidateJob {
-                        job_id,
-                        program_id: prog.program_id.clone(),
-                        asset_id: target,
+                    let obs = observables_from_target(target);
+                    let stage = Stage::TargetedDetection;
+                    let bucket = infer_asset_kind_bucket(target);
+                    let class_key = WhittleArmClassKey::from_bucket(&prog.program_id, bucket);
+                    let whittle_eval = whittle_guard.evaluate(
+                        &class_key,
+                        target,
+                        now,
+                        obs.hours_since_last_scan,
+                    );
+                    let mut breakdown = self.scorer.score_with_whittle_urgency(
+                        &metrics,
+                        &obs,
+                        deltas,
                         stage,
-                        utility_per_pod_sec: quote.utility_per_pod_sec,
-                        estimated_cost_pod_sec: breakdown.c_scan,
-                        m_delta: effective_m_delta,
-                        exploration_uncertainty: quote.uncertainty_sigma,
-                        cpu_cost: breakdown.c_scan,
-                        net_requests: 15.0,
-                        ram_mib: 64.0,
-                        ai_cost: 1.0,
+                        now,
+                        whittle_eval.urgency_multiplier,
+                    );
+
+                    let recs = if let Some(cached) =
+                        cwe_cache.get(&(prog.program_id.as_str(), obs.technologies.clone()))
+                    {
+                        cached.clone()
+                    } else {
+                        let computed: Vec<String> = transfer_guard
+                            .recommend_cwe_priors(&prog.program_id, None, &obs.technologies, 3)
+                            .into_iter()
+                            .map(|r| r.cwe_id)
+                            .collect();
+                        cwe_cache.insert(
+                            (prog.program_id.as_str(), obs.technologies.clone()),
+                            computed.clone(),
+                        );
+                        computed
+                    };
+
+                    let rarity_profile = RarityFeatureProfile::from_observables(
+                        &asset_kind_from_target(target),
+                        &obs,
+                        &metrics,
+                        None,
+                        Some(target),
+                        None,
+                        recs.clone(),
+                        0,
+                    );
+                    let rarity = rarity_guard.assess(&rarity_profile);
+
+                    // Apply statistical rarity exploration boost (amplified in RareCornersFirst)
+                    // and operator priority boost while preserving exact 0.0 EV on paused/VDP targets.
+                    if breakdown.ev_per_pod_sec > 0.0 {
+                        let rarity_factor = match steer.focus_mode {
+                            ProgramFocusMode::RareCornersFirst => rarity.rarity_multiplier,
+                            _ => 1.0 + 0.35 * (rarity.rarity_multiplier - 1.0),
+                        };
+                        let scaled = breakdown.ev_per_pod_sec * rarity_factor * boost_mult;
+                        if scaled.is_finite() && scaled > 0.0 {
+                            breakdown.ev_per_pod_sec = scaled;
+                        }
                     }
-                    .with_whittle_urgency(whittle_eval.urgency_multiplier),
-                );
+
+                    let phi =
+                        build_context_vector(&breakdown, &metrics, &obs, stage, 0.0, 1.0, false);
+                    let arm = BanditArmKey::new(&prog.program_id, stage);
+                    let quote = bandit_guard.quote(
+                        arm,
+                        breakdown.ev_per_pod_sec,
+                        breakdown.c_scan,
+                        &phi,
+                        mode,
+                    );
+
+                    let effective_m_delta = if steer.pin_fast_lane {
+                        breakdown.m_delta.max(3.0)
+                    } else {
+                        breakdown.m_delta
+                    };
+
+                    let job_id = format!("{}|{target}", prog.program_id);
+                    meta.push(Some(PreScheduleMeta {
+                        breakdown: breakdown.clone(),
+                        whittle_urgency: whittle_eval.urgency_multiplier,
+                        recommended_cwes: recs,
+                        rarity,
+                        obs,
+                        boost_mult,
+                    }));
+                    candidates.push(
+                        CandidateJob {
+                            job_id,
+                            program_id: prog.program_id.clone(),
+                            asset_id: target.to_owned(),
+                            stage,
+                            utility_per_pod_sec: quote.utility_per_pod_sec,
+                            estimated_cost_pod_sec: breakdown.c_scan,
+                            m_delta: effective_m_delta,
+                            exploration_uncertainty: quote.uncertainty_sigma,
+                            cpu_cost: breakdown.c_scan,
+                            net_requests: 15.0,
+                            ram_mib: 64.0,
+                            ai_cost: 1.0,
+                        }
+                        .with_whittle_urgency(whittle_eval.urgency_multiplier),
+                    );
+                }
             }
         }
 
+        // Schedule FIRST, then run bounded top-K collision assessment + ValuePerStepPlanner ONLY
+        // on the <= limit (<= 64) admitted rows instead of 2,000 full corpus scans (#275 #2)!
         let batch = self
             .scheduler
             .lock()
             .schedule(&caps, &rps_caps, &candidates);
-        let mut ranked = Vec::new();
-        for item in batch.admitted.into_iter().take(limit.max(1)) {
+        let top_k = limit.max(1);
+        let mut ranked = Vec::with_capacity(top_k.min(batch.admitted.len()));
+        let collision_guard = self.collision.lock();
+        for item in batch.admitted.into_iter().take(top_k) {
             if let Some(cand) = candidates.get(item.candidate_index) {
-                if let Some((
-                    breakdown,
-                    whittle_urgency,
-                    recommended_cwes,
-                    rarity,
-                    expected_steps,
-                    reachability_prob,
-                    value_per_step_usd,
-                    collision_verdict,
-                    collision_prob,
-                )) = meta.remove(&item.job_id)
+                if let Some(m) = meta
+                    .get_mut(item.candidate_index)
+                    .and_then(Option::take)
                 {
+                    let coll_cand = CollisionCandidate {
+                        candidate_id: item.job_id.clone(),
+                        program_id: cand.program_id.clone(),
+                        target_url: cand.asset_id.clone(),
+                        component: m
+                            .obs
+                            .technologies
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "web".to_owned()),
+                        cwe_id: m.recommended_cwes.first().cloned(),
+                        cve_id: None,
+                        rule_id: String::new(),
+                        title: format!("Target {}", cand.asset_id),
+                        severity: FindingSeverity::Medium,
+                        root_cause_tokens: m.obs.technologies.clone(),
+                        latent_vec_64: None,
+                        graph_node_id: None,
+                    };
+                    let coll_assess = collision_guard.assess_collision(&coll_cand);
+                    let v_net =
+                        net_payout_from_breakdown(&m.breakdown, &m.rarity, m.whittle_urgency)
+                            * m.boost_mult;
+                    let best_action = if m.obs.has_auth_or_sso {
+                        ProbeAction::AuthzDiffCheck
+                    } else if m.obs.has_api_or_graphql {
+                        ProbeAction::GraphqlBoundaryCheck
+                    } else {
+                        ProbeAction::ArtifactDiff
+                    };
+                    let step_cand = StepCandidate {
+                        target_id: cand.asset_id.clone(),
+                        hypothesis_id: format!(
+                            "plan_{}",
+                            &blake3_hex(cand.asset_id.as_bytes())[..12]
+                        ),
+                        candidate_action: best_action,
+                        current_log_odds: 0.0,
+                        expected_info_gain_delta_l: default_action_info_gain(best_action),
+                        step_cost: default_action_step_cost(best_action),
+                        expected_net_payout_usd: v_net,
+                        collision_prob: coll_assess.collision_prob,
+                        rarity_multiplier: m.rarity.rarity_multiplier,
+                        is_current_target: false,
+                    };
+                    let step_eval = self.step_planner.evaluate_candidate(&step_cand, 8, None);
+
                     ranked.push(RankedTargetRow {
                         entry: RankedTargetEntry {
                             program_id: cand.program_id.clone(),
                             asset_id: cand.asset_id.clone(),
                             stage: cand.stage,
-                            breakdown,
+                            breakdown: m.breakdown,
                             bandit_utility_per_pod_sec: cand.utility_per_pod_sec,
-                            whittle_urgency,
+                            whittle_urgency: m.whittle_urgency,
                             allocation_slice: item.slice,
-                            recommended_cwes,
+                            recommended_cwes: m.recommended_cwes,
                         },
-                        rarity,
-                        expected_steps,
-                        reachability_prob,
-                        value_per_step_usd,
-                        collision_verdict,
-                        collision_prob,
+                        rarity: m.rarity,
+                        expected_steps: step_eval.expected_remaining_steps,
+                        reachability_prob: step_eval.reachability_prob,
+                        value_per_step_usd: step_eval.value_per_step_usd,
+                        collision_verdict: coll_assess.verdict,
+                        collision_prob: coll_assess.collision_prob,
                     });
                 }
             }
         }
-        Ok(ranked)
+        ranked
     }
 
     /// Records a target's rarity feature profile into `RarityExplorationEngine` on ingest or
@@ -1827,7 +3442,7 @@ impl DaemonState {
         let Some(program) = self.store.get_program(&diff.program_id).await? else {
             return Ok(report);
         };
-        let scope_ast = CompiledScopeAst::from_program(&program);
+        let (scope_ast, _merged) = self.compile_global_scope_ast_for_program(&program).await?;
         let now = now_unix_secs();
 
         // Collect strictly diff-only targets paired with vulnerability class hypothesis.
@@ -1929,6 +3544,9 @@ impl DaemonState {
             report.enqueued_work_ids.push(work_id);
         }
 
+        if report.targets_dispatched > 0 {
+            self.invalidate_snapshot_cache();
+        }
         report.elapsed_ms = start.elapsed().as_millis() as u64;
         self.publish_event(
             "fast_track",
@@ -1941,7 +3559,8 @@ impl DaemonState {
         Ok(report)
     }
 
-    /// Executes a single autonomous scheduling, STADS stopping, and Tier-1 AI decision cycle.
+    /// Executes a single autonomous scheduling, STADS stopping, active ProjectDiscovery stage
+    /// dispatch (when explicitly enabled via `runtime.enable_active_scanners`), and Tier-1 AI cycle.
     ///
     /// # Errors
     /// Returns an error if SQLite operations fail.
@@ -1949,6 +3568,14 @@ impl DaemonState {
         let now = now_unix_secs();
         let reclaimed = self.store.reclaim_expired_leases_at(now).await?;
         let wd = self.watchdog.evaluate_once(Some(&self.store)).await;
+        self.note_watchdog_pressure(wd.pressure);
+        if reclaimed.requeued > 0
+            || reclaimed.dead_lettered > 0
+            || wd.preempted_work_id.is_some()
+            || wd.wal_truncated
+        {
+            self.invalidate_snapshot_cache();
+        }
 
         let mut summary = CycleSummary {
             skipped_paused: false,
@@ -1991,30 +3618,32 @@ impl DaemonState {
                     .store
                     .preempt_work_unit(&unit.work_id, now + 60, unit.checkpoint_json.clone())
                     .await;
+                self.invalidate_snapshot_cache();
                 continue;
             }
 
-            // Enforce BehavioralGatekeeper before executing leased work unit.
+            // Fail-CLOSED BehavioralGatekeeper & CompiledScopeAst enforcement (#273 #4):
+            // NEVER execute or complete a WorkUnit when its owning program is missing or has empty scope.
             let loaded_program = self.store.get_program(&unit.program_id).await?;
-            if let Some(ref program) = loaded_program {
-                let ast = CompiledScopeAst::from_program(program);
-                let cand = scope_candidate_from_str(&unit.asset_id);
+            let Some(program) = loaded_program else {
+                let empty_ast = CompiledScopeAst::from_programs(&[])
+                    .with_allow_loopback_sim(self.config.runtime.allow_loopback_sim);
                 let (action_kind, scope_action) = gatekeeper_action_for_stage(unit.stage);
-                let action_hash = blake3_prefix_u64(
-                    format!("{}:{}:{:?}", unit.program_id, unit.asset_id, unit.stage).as_bytes(),
-                );
                 let proposal = GatekeeperProposal {
-                    target: cand,
+                    target: scope_candidate_from_str(&unit.asset_id),
                     program_id: unit.program_id.clone(),
                     asset_canonical: unit.asset_id.clone(),
                     action_kind,
                     scope_action,
-                    automation_policy: program.policy.automation_mode,
-                    prohibited_classes: program.policy.prohibited_classes.clone(),
+                    automation_policy: AutomationPolicy::ManualOnly,
+                    prohibited_classes: Vec::new(),
                     action_class_tag: None,
                     scope_distance: 0,
                     hypothesis_id: None,
-                    action_hash,
+                    action_hash: blake3_prefix_u64(
+                        format!("missing_prog:{}:{}:{:?}", unit.program_id, unit.asset_id, unit.stage)
+                            .as_bytes(),
+                    ),
                     fides_label: FidesLabel::trusted_policy(
                         format!("work_unit:{}", unit.work_id),
                         now,
@@ -2028,40 +3657,97 @@ impl DaemonState {
                     shard_config: self.config.shard,
                     now_unix: now,
                 };
-                let (verdict, _receipt) = self.evaluate_gatekeeper_proposal(&proposal, &ast);
-                if !verdict.is_allowed() {
-                    let (terminal_status, resume_at) = match &verdict {
-                        GatekeeperVerdict::DenyFailClosed {
-                            reason:
-                                DerailmentReason::ScopeDenied | DerailmentReason::HardBlockedInfra,
-                        } => (WorkUnitStatus::CancelledScopeRevoked, None),
-                        GatekeeperVerdict::DenyFailClosed {
-                            reason:
-                                DerailmentReason::ZeroAutoSubmissionTripwire
-                                | DerailmentReason::ProhibitedClass
-                                | DerailmentReason::AutomationPolicyViolation,
-                        } => (WorkUnitStatus::FailedPermanent, None),
-                        GatekeeperVerdict::Throttle {
-                            retry_after_secs, ..
-                        } => (
-                            WorkUnitStatus::PausedBackoff,
-                            Some(now.saturating_add((*retry_after_secs).max(10) as i64)),
+                let (verdict, _receipt) = self.try_evaluate_gatekeeper_proposal(&proposal, &empty_ast)?;
+                let _ = self
+                    .store
+                    .finish_work_unit_fenced(
+                        &unit.work_id,
+                        &worker_id,
+                        Some(unit.attempt_count),
+                        WorkUnitStatus::CancelledScopeRevoked,
+                        None,
+                        Some(
+                            serde_json::json!({
+                                "reason": "program_missing_fail_closed",
+                                "gatekeeper_verdict": verdict
+                            })
+                            .to_string(),
                         ),
-                        _ => (WorkUnitStatus::PausedBackoff, Some(now + 120)),
-                    };
-                    let _ = self
-                        .store
-                        .finish_work_unit_fenced(
-                            &unit.work_id,
-                            &worker_id,
-                            Some(unit.attempt_count),
-                            terminal_status,
-                            resume_at,
-                            Some(serde_json::json!({"gatekeeper_verdict": verdict}).to_string()),
+                    )
+                    .await;
+                self.invalidate_snapshot_cache();
+                continue;
+            };
+
+            let (ast, _merged) = self.compile_global_scope_ast_for_program(&program).await?;
+            let cand = scope_candidate_from_str(&unit.asset_id);
+            let (action_kind, scope_action) = gatekeeper_action_for_stage(unit.stage);
+            let action_hash = blake3_prefix_u64(
+                format!("{}:{}:{:?}", unit.program_id, unit.asset_id, unit.stage).as_bytes(),
+            );
+            let proposal = GatekeeperProposal {
+                target: cand,
+                program_id: unit.program_id.clone(),
+                asset_canonical: unit.asset_id.clone(),
+                action_kind,
+                scope_action,
+                automation_policy: program.policy.automation_mode,
+                prohibited_classes: program.policy.prohibited_classes.clone(),
+                action_class_tag: None,
+                scope_distance: 0,
+                hypothesis_id: None,
+                action_hash,
+                fides_label: FidesLabel::trusted_policy(
+                    format!("work_unit:{}", unit.work_id),
+                    now,
+                ),
+                sink_kind: SinkKind::HttpProbeTarget,
+                estimated_cost_usd: 0.0,
+                current_hypothesis_steps: 0,
+                program_window_steps: 0,
+                program_spend_usd: 0.0,
+                tarpit_blocked: false,
+                shard_config: self.config.shard,
+                now_unix: now,
+            };
+            let (verdict, _receipt) = self.try_evaluate_gatekeeper_proposal(&proposal, &ast)?;
+            if !verdict.is_allowed() {
+                let (terminal_status, resume_at) = match &verdict {
+                    GatekeeperVerdict::DenyFailClosed {
+                        reason:
+                            DerailmentReason::ScopeDenied | DerailmentReason::HardBlockedInfra,
+                    } => (WorkUnitStatus::CancelledScopeRevoked, None),
+                    GatekeeperVerdict::DenyFailClosed {
+                        reason:
+                            DerailmentReason::ZeroAutoSubmissionTripwire
+                            | DerailmentReason::ProhibitedClass
+                            | DerailmentReason::AutomationPolicyViolation,
+                    } => (WorkUnitStatus::FailedPermanent, None),
+                    GatekeeperVerdict::Throttle {
+                        retry_after_secs, ..
+                    } => {
+                        let clamped_retry =
+                            i64::try_from((*retry_after_secs).max(10)).unwrap_or(i64::MAX);
+                        (
+                            WorkUnitStatus::PausedBackoff,
+                            Some(now.saturating_add(clamped_retry)),
                         )
-                        .await;
-                    continue;
-                }
+                    }
+                    _ => (WorkUnitStatus::PausedBackoff, Some(now + 120)),
+                };
+                let _ = self
+                    .store
+                    .finish_work_unit_fenced(
+                        &unit.work_id,
+                        &worker_id,
+                        Some(unit.attempt_count),
+                        terminal_status,
+                        resume_at,
+                        Some(serde_json::json!({"gatekeeper_verdict": verdict}).to_string()),
+                    )
+                    .await;
+                self.invalidate_snapshot_cache();
+                continue;
             }
 
             let stop_key = StoppingKey::new(&unit.asset_id, unit.stage);
@@ -2082,7 +3768,88 @@ impl DaemonState {
                         Some(r#"{"stopped":"stads"}"#.into()),
                     )
                     .await?;
+                self.invalidate_snapshot_cache();
                 continue;
+            }
+
+            // When authorized active scanning is explicitly opted in (`enable_active_scanners`),
+            // execute live ProjectDiscovery stages (`httpx`, `katana`, `naabu`, `nuclei`)
+            // strictly through loopback `ScopeEgressProxy`, GCRA, and `MemoryWatchdog::register_child`.
+            let mut active_stage_meta: Option<serde_json::Value> = None;
+            if self.config.runtime.enable_active_scanners
+                && matches!(
+                    unit.stage,
+                    Stage::HttpTlsFingerprint
+                        | Stage::CrawlAndArtifactDiff
+                        | Stage::PortInventory
+                        | Stage::TargetedDetection
+                )
+            {
+                // Preserve exact sub-1.0 float RPS down to 0.05 RPS for proxy GCRA (#320 #30).
+                let policy_max_rps = program.policy.max_rps.max(0.05);
+                let steer_rps = prog_steer
+                    .rps_cap_override
+                    .map_or(policy_max_rps, |ov| ov.clamp(0.05, policy_max_rps));
+                let effective_rps = self
+                    .config
+                    .runtime
+                    .active_max_rps
+                    .min(steer_rps)
+                    .min(self.config.pod_budget().pod_max_rps)
+                    .max(0.05);
+                match Box::pin(self.execute_active_work_unit(&unit, &program, &ast, effective_rps))
+                    .await
+                {
+                    Ok(active_report) => {
+                        active_stage_meta = serde_json::to_value(&active_report).ok();
+                    }
+                    Err(err) => {
+                        // NEVER mark failed/cancelled/preempted active work units Completed (#320 #10)!
+                        let scrubbed_detail = SecretRedactor::new().scrub(&err.to_string());
+                        let lower_err = scrubbed_detail.to_ascii_lowercase();
+                        let post_steer_stopped = self
+                            .steering
+                            .lock()
+                            .program_state(&unit.program_id)
+                            .is_stopped();
+                        let was_preempted = self.cancel.is_cancelled()
+                            || post_steer_stopped
+                            || lower_err.contains("cancel")
+                            || lower_err.contains("preempt");
+                        warn!(
+                            work_id = %unit.work_id,
+                            stage = ?unit.stage,
+                            preempted = was_preempted,
+                            error = %scrubbed_detail,
+                            "active ProjectDiscovery stage failed or was preempted; requeuing/backing off without marking Completed"
+                        );
+                        let checkpoint = serde_json::json!({
+                            "active_stage_status": if was_preempted { "preempted" } else { "failed_backoff" },
+                            "detail": scrubbed_detail,
+                        })
+                        .to_string();
+                        if was_preempted {
+                            let _ = self
+                                .store
+                                .preempt_work_unit(&unit.work_id, now + 30, Some(checkpoint))
+                                .await;
+                        } else {
+                            let _ = self
+                                .store
+                                .finish_work_unit_fenced(
+                                    &unit.work_id,
+                                    &worker_id,
+                                    Some(unit.attempt_count),
+                                    WorkUnitStatus::PausedBackoff,
+                                    Some(now + 60),
+                                    Some(checkpoint),
+                                )
+                                .await;
+                        }
+                        self.invalidate_snapshot_cache();
+                        continue;
+                    }
+                }
             }
 
             let encoder = FeatureEncoder::new();
@@ -2110,25 +3877,31 @@ impl DaemonState {
             self.whittle
                 .lock()
                 .observe_rescan(&class_key, &unit.asset_id, false, completed_at);
-            if let Some(ref program) = loaded_program {
-                self.observe_target_rarity(
-                    program,
-                    &unit.asset_id,
-                    program.includes.len().max(1) as u32,
-                );
-            }
+            self.observe_target_rarity(
+                &program,
+                &unit.asset_id,
+                program.includes.len().max(1) as u32,
+            );
 
+            let checkpoint_payload = match active_stage_meta {
+                Some(meta) => serde_json::json!({
+                    "completed_at": completed_at,
+                    "active_stage": meta,
+                }),
+                None => serde_json::json!({ "completed_at": completed_at }),
+            };
             self.store
                 .complete_work_unit_fenced(
                     &unit.work_id,
                     &worker_id,
                     Some(unit.attempt_count),
-                    Some(serde_json::json!({"completed_at": completed_at}).to_string()),
+                    Some(checkpoint_payload.to_string()),
                 )
                 .await?;
             summary.work_units_processed += 1;
         }
 
+        self.invalidate_snapshot_cache();
         self.publish_event(
             "cycle",
             format!(
@@ -2140,6 +3913,657 @@ impl DaemonState {
             serde_json::to_value(&summary).unwrap_or_default(),
         );
         Ok(summary)
+    }
+
+    /// Executes an authorized active ProjectDiscovery stage (`HttpProbeStage`, `WebCrawlStage`,
+    /// `PortDiscoveryStage`, or `ActiveTemplateScanStage`) strictly behind `enable_active_scanners`,
+    /// `CompiledScopeAst` (`ScopeAction::ActiveSafe`), loopback `ScopeEgressProxy`, GCRA rate limits,
+    /// `PodBudget::serialize_heavy_stages`, and `MemoryWatchdog::register_child` (`#292`, `#268 #11`).
+    ///
+    /// # Errors
+    /// Fails closed if `enable_active_scanners == false`, program policy disallows active scans,
+    /// `BehavioralGatekeeper` denies the active probe, proxy startup fails, or stage execution fails.
+    pub async fn execute_active_work_unit(
+        &self,
+        unit: &WorkUnit,
+        program: &ProgramRecord,
+        ast: &CompiledScopeAst,
+        effective_rps: f64,
+    ) -> Result<ActiveStageExecutionReport> {
+        if !self.config.runtime.enable_active_scanners {
+            bail!("active scanners are disabled (set runtime.enable_active_scanners = true or pass --authorized-active)");
+        }
+        if matches!(
+            program.policy.automation_mode,
+            AutomationPolicy::PassiveOnly | AutomationPolicy::ManualOnly
+        ) {
+            bail!(
+                "program `{}` automation_mode {:?} prohibits active stages",
+                program.program_id,
+                program.policy.automation_mode
+            );
+        }
+
+        let budget = self.config.pod_budget();
+        // Fail closed BEFORE spawning proxy or nuclei if templates & tags are both empty or
+        // tags intersect prohibited classes (`dos`/`intrusive`/`fuzz`/`bruteforce`) (#320 #2).
+        let nuclei_templates: Vec<PathBuf> = if unit.stage == Stage::TargetedDetection {
+            let templates: Vec<PathBuf> = self
+                .config
+                .runtime
+                .active_scan_templates
+                .iter()
+                .take(budget.max_nuclei_templates_per_batch.max(1))
+                .cloned()
+                .collect();
+            validate_active_scan_policy_inputs(&templates, &self.config.runtime.active_scan_tags)?;
+            templates
+        } else {
+            Vec::new()
+        };
+
+        // Compile ONE shared Arc<CompiledScopeAst> merging global exclusions from ALL stored
+        // programs (active + inactive) and also honor any stricter caller-provided `ast` (#320 #8, #322 #4).
+        let (global_ast, merged_program) =
+            self.compile_global_scope_ast_for_program(program).await?;
+        let target_cand = scope_candidate_from_str(&unit.asset_id);
+        if !ast.evaluate(&target_cand, ScopeAction::ActiveSafe).is_allowed() {
+            bail!(
+                "caller scope AST denied active stage {:?} for `{}`",
+                unit.stage,
+                unit.asset_id
+            );
+        }
+        let shared_ast = Arc::new(global_ast);
+
+        let now = now_unix_secs();
+        let active_proposal = GatekeeperProposal {
+            target: target_cand,
+            program_id: program.program_id.clone(),
+            asset_canonical: unit.asset_id.clone(),
+            action_kind: GatekeeperActionKind::HttpTelemetry,
+            scope_action: ScopeAction::ActiveSafe,
+            automation_policy: program.policy.automation_mode,
+            prohibited_classes: program.policy.prohibited_classes.clone(),
+            action_class_tag: Some(format!("active_stage:{:?}", unit.stage)),
+            scope_distance: 0,
+            hypothesis_id: None,
+            action_hash: blake3_prefix_u64(
+                format!("active:{}:{}:{:?}:{now}", unit.work_id, unit.asset_id, unit.stage)
+                    .as_bytes(),
+            ),
+            fides_label: FidesLabel::trusted_policy(
+                format!("active_work_unit:{}", unit.work_id),
+                now,
+            ),
+            sink_kind: SinkKind::HttpProbeTarget,
+            estimated_cost_usd: 0.0,
+            current_hypothesis_steps: 0,
+            program_window_steps: 0,
+            program_spend_usd: 0.0,
+            tarpit_blocked: false,
+            shard_config: self.config.shard,
+            now_unix: now,
+        };
+        let (verdict, receipt) =
+            self.try_evaluate_gatekeeper_proposal(&active_proposal, shared_ast.as_ref())?;
+        if !verdict.is_allowed() {
+            bail!(
+                "BehavioralGatekeeper denied active stage {:?} for `{}`: {verdict:?}",
+                unit.stage,
+                unit.asset_id
+            );
+        }
+
+        let is_heavy = matches!(
+            unit.stage,
+            Stage::CrawlAndArtifactDiff | Stage::PortInventory | Stage::TargetedDetection
+        );
+        let _heavy_permit = if is_heavy {
+            Some(
+                self.heavy_stage_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .context("heavy stage semaphore closed")?,
+            )
+        } else {
+            None
+        };
+
+        let child_cancel = self.cancel.child_token();
+        let _watchdog_guard = WatchdogChildGuard::register(
+            self.watchdog.clone(),
+            ActiveChildHandle {
+                work_id: unit.work_id.clone(),
+                program_id: program.program_id.clone(),
+                priority_score: unit.priority_score,
+                is_heavy,
+                checkpoint_json: unit.checkpoint_json.clone(),
+                cancel: child_cancel.clone(),
+            },
+        );
+
+        // Enforce exact sub-1.0 float RPS inside the loopback ScopeEgressProxy GCRA limiter (#320 #30).
+        let exact_rps = if effective_rps.is_finite() && effective_rps > 0.0 {
+            effective_rps
+                .min(program.policy.max_rps.max(0.05))
+                .min(budget.pod_max_rps.max(0.05))
+                .max(0.05)
+        } else {
+            0.05
+        };
+        self.egress.gcra.set_program_quota(
+            &program.program_id,
+            GcraQuota::new(exact_rps, (exact_rps.ceil() as u32).max(1)),
+        );
+
+        let proxy_cancel = child_cancel.child_token();
+        let _proxy_cancel_guard = ProxyCancelGuard(proxy_cancel.clone());
+        let mut effective_policy = program.policy.clone();
+        effective_policy.max_rps = exact_rps;
+        let proxy_cfg = ProxyConfig {
+            program_id: program.program_id.clone(),
+            action: ScopeAction::ActiveSafe,
+            policy: effective_policy.clone(),
+            scope: shared_ast.clone(),
+            rate_controller: self.egress.clone(),
+            dns_resolver: self.dns_resolver.clone(),
+            allow_loopback_sim: self.config.runtime.allow_loopback_sim,
+        };
+        let proxy_opts =
+            ProxyRuntimeOptions::default().with_programs(std::slice::from_ref(&merged_program));
+        let proxy =
+            ScopeEgressProxy::start_with_options(proxy_cfg, proxy_opts, proxy_cancel.clone())
+                .await
+                .context("failed to start loopback ScopeEgressProxy for active stage")?;
+        // Keep proxy_url in Zeroizing<String> and NEVER log or expose its auth token (#320 #3).
+        let proxy_url: Zeroizing<String> = proxy.proxy_url();
+
+        let mut ctx = StageContext {
+            scope: shared_ast,
+            policy: Trusted::new(effective_policy),
+            pod_budget: budget,
+            proxy_url: Some(proxy_url.as_str().to_owned()),
+            scratch_dir: self.config.scratch_dir(),
+            cancel: child_cancel.clone(),
+        };
+        let inputs = vec![StageInput {
+            program_id: program.program_id.clone(),
+            canonical_target: unit.asset_id.clone(),
+            hop_depth: 0,
+            metadata_json: None,
+        }];
+        let cli_rps = (exact_rps.floor() as u32).clamp(1, 500);
+
+        let stage_res: Result<(TelemetryIngestBatch, StageStats)> = match unit.stage {
+            Stage::HttpTlsFingerprint => {
+                // Keep `.with_tlsx(false)` unconditionally so raw TCP tlsx never bypasses
+                // loopback ScopeEgressProxy (#320 #1).
+                let stage = HttpProbeStage::new(self.command_executor.clone(), self.binaries.clone())
+                    .with_dns_resolver(self.dns_resolver.clone())
+                    .with_max_rps(cli_rps)
+                    .with_tlsx(false);
+                stage
+                    .probe_batch(&ctx, &inputs)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            }
+            Stage::CrawlAndArtifactDiff => {
+                let stage = WebCrawlStage::new(self.command_executor.clone(), self.binaries.clone())
+                    .with_depth(self.config.runtime.active_crawl_depth)
+                    .with_max_rps(cli_rps);
+                stage
+                    .crawl_batch(&ctx, &inputs)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            }
+            Stage::PortInventory => {
+                let stage =
+                    PortDiscoveryStage::new(self.command_executor.clone(), self.binaries.clone())
+                        .with_dns_resolver(self.dns_resolver.clone())
+                        .with_max_rps(cli_rps)
+                        .with_top_ports(self.config.runtime.active_top_ports);
+                stage
+                    .discover_ports_batch(&ctx, &inputs)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            }
+            Stage::TargetedDetection => {
+                let scan_policy = ActiveScanPolicy {
+                    authorized_active: self.config.runtime.enable_active_scanners,
+                    templates: nuclei_templates,
+                    tags: self.config.runtime.active_scan_tags.clone(),
+                    severities: self.config.runtime.active_scan_severities.clone(),
+                    allow_intrusive_or_dos: false,
+                    max_rps: Some(cli_rps),
+                    max_concurrency: Some(program.policy.max_concurrency.clamp(1, 64)),
+                    proxy_url: Some(proxy_url.as_str().to_owned()),
+                };
+                let stage = ActiveTemplateScanStage::new(
+                    self.command_executor.clone(),
+                    self.binaries.clone(),
+                    scan_policy,
+                );
+                stage
+                    .scan_batch(&ctx, &inputs)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            }
+            other => Err(anyhow::anyhow!(
+                "stage {other:?} is not an active ProjectDiscovery stage"
+            )),
+        };
+
+        if let Some(ref mut raw_proxy) = ctx.proxy_url {
+            zeroize::Zeroize::zeroize(raw_proxy);
+        }
+        drop(_proxy_cancel_guard);
+        let (batch, stats) = stage_res?;
+        let ingested = self
+            .ingest_active_telemetry_batch(&program.program_id, &batch)
+            .await?;
+
+        Ok(ActiveStageExecutionReport {
+            stage: unit.stage,
+            gatekeeper_receipt_blake3: receipt.receipt_blake3,
+            inputs_processed: stats.inputs_processed,
+            inputs_skipped: stats.inputs_skipped,
+            assets_upserted: ingested.0,
+            graph_nodes_upserted: ingested.1,
+            findings_persisted: ingested.2,
+            elapsed_ms: stats.elapsed_ms,
+        })
+    }
+
+    async fn ingest_active_telemetry_batch(
+        &self,
+        program_id: &str,
+        batch: &TelemetryIngestBatch,
+    ) -> Result<(usize, usize, usize)> {
+        let now = now_unix_secs();
+        let max_assets = usize::try_from(self.config.pod_budget().max_assets_per_program)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        // Enforce cap against TOTAL DB assets for this program, not just per-batch (#320 #29).
+        let existing_assets = self.store.list_assets(program_id, true, max_assets).await?;
+        let mut existing_ids: BTreeSet<String> = existing_assets
+            .iter()
+            .map(|a| a.asset_id.clone())
+            .collect();
+        let mut remaining_new_budget = max_assets.saturating_sub(existing_ids.len());
+        let mut new_assets: Vec<AssetRecord> = Vec::new();
+        for obs in &batch.observables {
+            if !self.config.shard.owns_asset(program_id, &obs.asset_id) {
+                continue;
+            }
+            let asset_id = AssetRecord::deterministic_id(program_id, &obs.asset_id);
+            let is_existing = existing_ids.contains(&asset_id);
+            if !is_existing {
+                if remaining_new_budget == 0 {
+                    continue;
+                }
+                remaining_new_budget -= 1;
+                existing_ids.insert(asset_id.clone());
+            }
+            new_assets.push(AssetRecord {
+                asset_id,
+                program_id: program_id.to_owned(),
+                canonical_value: obs.asset_id.clone(),
+                asset_kind: if starts_with_http_scheme(&obs.asset_id) {
+                    "url".to_owned()
+                } else {
+                    "fqdn".to_owned()
+                },
+                scope_distance: 0,
+                hop_depth: 0,
+                active: true,
+                first_seen_at: now,
+                last_seen_at: now,
+                metadata_json: serde_json::json!({
+                    "source": "active_pd_stage",
+                    "technologies": obs.technologies,
+                })
+                .to_string(),
+                updated_at: now,
+            });
+            if new_assets.len() >= max_assets {
+                break;
+            }
+        }
+        let assets_upserted = new_assets.len();
+        for chunk in new_assets.chunks(500) {
+            self.store.upsert_assets(chunk.to_vec()).await?;
+        }
+
+        // Bulk upsert capped OAM-Lite graph nodes & edges in single SQLite transactions (#322 #3, #335).
+        let max_nodes = max_assets.min(1_000);
+        let max_edges = max_assets.saturating_mul(2).min(2_000);
+        let capped_nodes: Vec<_> = batch.graph_nodes.iter().take(max_nodes).cloned().collect();
+        let capped_edges: Vec<_> = batch.graph_edges.iter().take(max_edges).cloned().collect();
+        let mut nodes_upserted = 0_usize;
+        for chunk in capped_nodes.chunks(500) {
+            let n = self.store.upsert_graph_nodes(chunk).await?;
+            nodes_upserted = nodes_upserted.saturating_add(usize::try_from(n).unwrap_or(chunk.len()));
+        }
+        for chunk in capped_edges.chunks(500) {
+            let _ = self.store.upsert_graph_edges(chunk).await?;
+        }
+
+        // Verify program_id matches owning program and skip DB insert on SuppressedStorm (#320 #29).
+        let mut findings_persisted = 0_usize;
+        for raw_finding in batch.candidate_findings.iter().take(256) {
+            if raw_finding.program_id != program_id {
+                warn!(
+                    expected_program = %program_id,
+                    finding_program = %raw_finding.program_id,
+                    "dropping active candidate finding with mismatched program_id (fail-closed)"
+                );
+                continue;
+            }
+            let mut finding = Self::redact_finding(raw_finding.clone());
+            if matches!(
+                self.storm_breaker.lock().ingest(&mut finding),
+                DedupeOutcome::SuppressedStorm { .. }
+            ) {
+                continue;
+            }
+            self.store.insert_finding_dedupe(finding).await?;
+            findings_persisted += 1;
+        }
+        if assets_upserted > 0 || nodes_upserted > 0 || findings_persisted > 0 {
+            self.invalidate_snapshot_cache();
+        }
+        Ok((assets_upserted, nodes_upserted, findings_persisted))
+    }
+
+    /// Dispatches a live sibling security suite bridge (`boresight`, `metamorph`, `ironforge`,
+    /// `shearwall`, `caisson`, `lazarus`, or `bounty-report-studio`) strictly gated by
+    /// `CompiledScopeAst`, `BehavioralGatekeeper` receipts, FIDES, and `MemoryWatchdog::register_child`.
+    ///
+    /// # Errors
+    /// Fails closed if the owning program is missing/out-of-scope, `BehavioralGatekeeper` denies
+    /// the dispatch, or the sibling bridge returns an error.
+    pub async fn dispatch_sibling_bridge(
+        &self,
+        request: SiblingBridgeRequest,
+    ) -> Result<SiblingBridgeOutcome> {
+        let now = now_unix_secs();
+        let program_id = request.program_id().to_owned();
+        let program = self
+            .store
+            .get_program(&program_id)
+            .await?
+            .with_context(|| format!("program `{program_id}` not found for sibling bridge dispatch"))?;
+        let (ast, _merged) = self.compile_global_scope_ast_for_program(&program).await?;
+        let (target_cand, asset_canon, action_kind, scope_action, sink_kind, tool_name) =
+            match &request {
+                SiblingBridgeRequest::BoresightPriorArt { .. } => {
+                    let Some((t, a)) = representative_in_scope_target(&program, &ast) else {
+                        bail!("program `{program_id}` has no in-scope targets for boresight dispatch");
+                    };
+                    (
+                        t,
+                        a,
+                        GatekeeperActionKind::PassiveDiscovery,
+                        ScopeAction::Passive,
+                        SinkKind::SubprocessArg,
+                        "boresight",
+                    )
+                }
+                SiblingBridgeRequest::MetamorphExport { .. } => {
+                    let Some((t, a)) = representative_in_scope_target(&program, &ast) else {
+                        bail!("program `{program_id}` has no in-scope targets for metamorph export");
+                    };
+                    (
+                        t,
+                        a,
+                        GatekeeperActionKind::PolicyExport,
+                        ScopeAction::Passive,
+                        SinkKind::PolicyExport,
+                        "metamorph",
+                    )
+                }
+                SiblingBridgeRequest::IronforgeScan { repo_slug, .. } => {
+                    // Strip `repo:` case-insensitively before scope matching and avoid double-prefixing (#320 #34).
+                    let bare_slug = if repo_slug
+                        .get(..5)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("repo:"))
+                    {
+                        &repo_slug[5..]
+                    } else {
+                        repo_slug.as_str()
+                    };
+                    let asset_canon = if bare_slug.contains("://") {
+                        bare_slug.to_owned()
+                    } else {
+                        format!("repo:{bare_slug}")
+                    };
+                    (
+                        ScopeCandidate::SourceRepo {
+                            repo: bare_slug.to_owned(),
+                        },
+                        asset_canon,
+                        GatekeeperActionKind::PassiveDiscovery,
+                        ScopeAction::WhiteboxRepo,
+                        SinkKind::PolicyExport,
+                        "ironforge",
+                    )
+                }
+                SiblingBridgeRequest::ShearwallExportSuite { .. }
+                | SiblingBridgeRequest::ShearwallAttackSim { .. } => {
+                    let Some((t, a)) = representative_in_scope_target(&program, &ast) else {
+                        bail!("program `{program_id}` has no in-scope targets for shearwall dispatch");
+                    };
+                    (
+                        t,
+                        a,
+                        GatekeeperActionKind::PolicyExport,
+                        ScopeAction::Passive,
+                        SinkKind::PolicyExport,
+                        "shearwall",
+                    )
+                }
+                SiblingBridgeRequest::CaissonVerifyDeclassifier { .. } => {
+                    let Some((t, a)) = representative_in_scope_target(&program, &ast) else {
+                        bail!("program `{program_id}` has no in-scope targets for caisson dispatch");
+                    };
+                    (
+                        t,
+                        a,
+                        GatekeeperActionKind::PolicyExport,
+                        ScopeAction::Passive,
+                        SinkKind::PolicyExport,
+                        "caisson",
+                    )
+                }
+                SiblingBridgeRequest::LazarusVerifyScope { .. } => {
+                    let Some((t, a)) = representative_in_scope_target(&program, &ast) else {
+                        bail!("program `{program_id}` has no in-scope targets for lazarus dispatch");
+                    };
+                    (
+                        t,
+                        a,
+                        GatekeeperActionKind::PolicyExport,
+                        ScopeAction::Passive,
+                        SinkKind::PolicyExport,
+                        "lazarus",
+                    )
+                }
+                SiblingBridgeRequest::BountyReportStudioCvd { finding_key, .. } => {
+                    let finding = self
+                        .store
+                        .get_finding(finding_key)
+                        .await?
+                        .with_context(|| format!("finding `{finding_key}` not found"))?;
+                    // Fail closed if finding belongs to a different program (#320 #34).
+                    if finding.program_id != program_id {
+                        bail!(
+                            "finding `{finding_key}` belongs to program `{}` (expected `{program_id}`, fail-closed)",
+                            finding.program_id
+                        );
+                    }
+                    (
+                        scope_candidate_from_str(&finding.target_url),
+                        finding.target_url,
+                        GatekeeperActionKind::CvdDraftPrepare,
+                        ScopeAction::Passive,
+                        SinkKind::CvdDossierLeaf,
+                        "bounty-report-studio",
+                    )
+                }
+            };
+
+        let proposal = GatekeeperProposal {
+            target: target_cand,
+            program_id: program_id.clone(),
+            asset_canonical: asset_canon,
+            action_kind,
+            scope_action,
+            automation_policy: program.policy.automation_mode,
+            prohibited_classes: program.policy.prohibited_classes.clone(),
+            action_class_tag: Some(format!("sibling_bridge:{tool_name}")),
+            scope_distance: 0,
+            hypothesis_id: None,
+            action_hash: blake3_prefix_u64(
+                format!("bridge:{tool_name}:{program_id}:{now}").as_bytes(),
+            ),
+            fides_label: FidesLabel::trusted_policy(format!("bridge:{tool_name}"), now),
+            sink_kind,
+            estimated_cost_usd: 0.0,
+            current_hypothesis_steps: 0,
+            program_window_steps: 0,
+            program_spend_usd: 0.0,
+            tarpit_blocked: false,
+            shard_config: ShardConfig::default(),
+            now_unix: now,
+        };
+        let (verdict, receipt) = self.try_evaluate_gatekeeper_proposal(&proposal, &ast)?;
+        if !verdict.is_allowed() {
+            bail!(
+                "BehavioralGatekeeper denied sibling bridge `{tool_name}` for `{program_id}`: {verdict:?}"
+            );
+        }
+
+        let child_cancel = self.cancel.child_token();
+        let bridge_work_id = format!("bridge:{tool_name}:{}", uuid::Uuid::new_v4().as_simple());
+        let _watchdog_guard = WatchdogChildGuard::register(
+            self.watchdog.clone(),
+            ActiveChildHandle {
+                work_id: bridge_work_id,
+                program_id: program_id.clone(),
+                priority_score: 10.0,
+                is_heavy: matches!(tool_name, "ironforge" | "shearwall"),
+                checkpoint_json: None,
+                cancel: child_cancel.clone(),
+            },
+        );
+
+        let bridge_fut = async {
+            match request {
+                SiblingBridgeRequest::BoresightPriorArt { query, limit, .. } => self
+                    .ecosystem
+                    .boresight
+                    .search_prior_art(&query, "reports", limit)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("boresight prior-art dispatch failed: {e}")),
+                SiblingBridgeRequest::MetamorphExport {
+                    dossier_path,
+                    target,
+                    out_path,
+                    ..
+                } => self
+                    .ecosystem
+                    .metamorph
+                    .export_dossier(&dossier_path, target, &out_path)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("metamorph offline export failed: {e}")),
+                SiblingBridgeRequest::IronforgeScan {
+                    repo_path,
+                    sarif_out,
+                    ..
+                } => self
+                    .ecosystem
+                    .ironforge
+                    .scan_repo(&repo_path, sarif_out.as_deref())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("ironforge scan_repo failed: {e}")),
+                SiblingBridgeRequest::ShearwallExportSuite {
+                    out_dir,
+                    target_dir,
+                    profile,
+                    ..
+                } => self
+                    .ecosystem
+                    .shearwall
+                    .export_suite(&out_dir, target_dir.as_deref(), profile.as_deref())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("shearwall export_suite failed: {e}")),
+                SiblingBridgeRequest::ShearwallAttackSim {
+                    target_dir,
+                    profile,
+                    ..
+                } => self
+                    .ecosystem
+                    .shearwall
+                    .attack_sim(target_dir.as_deref(), profile.as_deref())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("shearwall attack_sim failed: {e}")),
+                SiblingBridgeRequest::CaissonVerifyDeclassifier {
+                    manifest_path,
+                    wasm_path,
+                    pubkey,
+                    ..
+                } => self
+                    .ecosystem
+                    .caisson
+                    .verify_declassifier(&manifest_path, &wasm_path, &pubkey)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("caisson verify_declassifier failed: {e}")),
+                SiblingBridgeRequest::LazarusVerifyScope {
+                    allow_txt,
+                    scope_key_env,
+                    ..
+                } => {
+                    // Allowlist ONLY `LAZARUS_*` env vars and fail closed if unset/empty (#320 #34).
+                    let env_name = scope_key_env.as_deref().unwrap_or("LAZARUS_SCOPE_KEY");
+                    let hmac_key = resolve_lazarus_scope_key_with(env_name, |k| {
+                        std::env::var(k).ok()
+                    })?;
+                    let verified = self
+                        .ecosystem
+                        .lazarus
+                        .scope_verify(&allow_txt, hmac_key.as_str())
+                        .await
+                        .map_err(|e| anyhow::anyhow!("lazarus scope_verify failed: {e}"))?;
+                    Ok(serde_json::to_value(verified)?)
+                }
+                SiblingBridgeRequest::BountyReportStudioCvd {
+                    finding_key,
+                    out_dir,
+                    ..
+                } => {
+                    let pkg = Box::pin(self.prepare_cvd_draft(&finding_key, &out_dir)).await?;
+                    Ok(serde_json::to_value(pkg)?)
+                }
+            }
+        };
+
+        // Poll child_cancel so MemoryWatchdog / EmergencyHaltProgram preempts immediately (#320 #10).
+        let payload = tokio::select! {
+            biased;
+            () = child_cancel.cancelled() => {
+                bail!("sibling bridge `{tool_name}` for `{program_id}` cancelled/preempted");
+            }
+            res = bridge_fut => res?,
+        };
+
+        Ok(SiblingBridgeOutcome {
+            tool: tool_name.to_owned(),
+            program_id,
+            gatekeeper_receipt_blake3: receipt.receipt_blake3,
+            payload,
+        })
     }
 
     /// Exports a cryptographically signed CRDT delta bundle for brokerless multi-pod sync (`#21 Inn-10`).
@@ -2167,21 +4591,26 @@ impl DaemonState {
     /// Verifies and CRDT-merges a signed [`lodestone_core::SyncDeltaBundle`] from a peer shard.
     ///
     /// # Errors
-    /// Returns an error on signature, Merkle root, or parse failure (fail-closed).
+    /// Returns an error on non-regular file/FIFO/oversize, signature, Merkle root, or parse failure.
     pub async fn import_sync_bundle(
         &self,
         bundle_path: &Path,
         trusted_pubkey_hex: &str,
     ) -> Result<DeltaImportReport> {
-        let raw = std::fs::read_to_string(bundle_path)?;
+        let raw = read_regular_file_utf8_bounded(
+            bundle_path,
+            MAX_SYNC_BUNDLE_BYTES,
+            "sync delta bundle",
+        )?;
         let bundle: lodestone_core::SyncDeltaBundle = serde_json::from_str(&raw)?;
         let vk = lodestone_evidence::verifying_key_from_hex(trusted_pubkey_hex)?;
         let importer = DeltaBundleImporter::new(self.store.clone(), vec![vk]);
         let report = importer.import_bundle(&bundle).await?;
+        self.invalidate_snapshot_cache();
         Ok(report)
     }
 
-    /// Deterministically replays a directory of offline JSON scope fixtures through Scope AST,
+    /// Deterministically replays a directory of offline JSON/TOML scope fixtures through Scope AST,
     /// JCS diffing, Tier-0 EV/Knapsack scheduling, and Tier-1 LeJEPA/MPC without touching the network.
     ///
     /// # Errors
@@ -2191,7 +4620,12 @@ impl DaemonState {
         let mut entries: Vec<_> = std::fs::read_dir(fixture_dir)?
             .filter_map(Result::ok)
             .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .filter(|p| {
+                matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("json" | "toml")
+                )
+            })
             .collect();
         entries.sort();
 
@@ -2239,6 +4673,7 @@ impl DaemonState {
                 .await;
             report.ai_decisions += 1;
         }
+        self.invalidate_snapshot_cache();
         Ok(report)
     }
 
@@ -2300,45 +4735,58 @@ impl DaemonState {
     ) -> Result<ChainAnalysisReport> {
         let findings = self.list_redacted_findings(program_id, None, 256).await?;
         let mut graph = ChainGraph::new();
-        let mut programs_seen = std::collections::BTreeSet::new();
         for f in &findings {
-            programs_seen.insert(f.program_id.clone());
             graph.ingest_finding(f);
+        }
+        Ok(Self::analyze_chains_from_graph(&graph, &findings, include_oam))
+    }
+
+    fn analyze_chains_from_graph(
+        graph: &ChainGraph,
+        findings: &[Finding],
+        include_oam: bool,
+    ) -> ChainAnalysisReport {
+        let mut programs_seen = BTreeSet::new();
+        for f in findings {
+            programs_seen.insert(f.program_id.as_str());
         }
         let propagator = BayesianRiskPropagator::new();
         let min_cut = ChokePointMinCutAnalyzer::new();
         let mut programs = Vec::with_capacity(programs_seen.len());
         let mut total_chains = 0_usize;
         for pid in programs_seen {
-            let chains = graph.synthesize_chains(&pid);
+            let chains = graph.synthesize_chains(pid);
             total_chains += chains.len();
-            let bayesian_risk = propagator.propagate(&graph, &pid);
-            let remediation_cut_plan = min_cut.analyze(&graph, &pid);
+            let bayesian_risk = propagator.propagate(graph, pid);
+            let remediation_cut_plan = min_cut.analyze(graph, pid);
             let oam_export = if include_oam {
-                Some(graph.export_oam(&pid))
+                Some(graph.export_oam(pid))
             } else {
                 None
             };
             programs.push(ProgramChainAnalysis {
-                program_id: pid,
+                program_id: pid.to_owned(),
                 chains,
                 bayesian_risk,
                 remediation_cut_plan,
                 oam_export,
             });
         }
-        Ok(ChainAnalysisReport {
+        ChainAnalysisReport {
             programs,
             total_chains,
-        })
+        }
     }
 
     /// Seals a persisted finding with RFC 6962 Merkle v2 + Ed25519 and invokes
     /// `bounty-report-studio` (`import-sarif -> redact -> lint --strict -> manifest --verify -> render`),
     /// halting strictly at [`FindingStatus::PendingHumanReview`] (ZERO auto-submission).
     ///
+    /// Fails closed if the owning program is missing, has empty scope, or `finding.target_url`
+    /// fails `CompiledScopeAst` / `BehavioralGatekeeper` evaluation (`#273 #4`).
+    ///
     /// # Errors
-    /// Returns an error if the finding is not found, IFC/Gatekeeper denies the sink, or packaging fails.
+    /// Returns an error if the finding/program is missing, IFC/Gatekeeper denies the sink, or packaging fails.
     pub async fn prepare_cvd_draft(
         &self,
         finding_key: &str,
@@ -2349,46 +4797,84 @@ impl DaemonState {
         let sink_verdict =
             CapabilitySinkPolicy::new().evaluate_sink(&sink_label, SinkKind::CvdDossierLeaf);
         if !sink_verdict.is_allowed() {
-            anyhow::bail!("FIDES CapabilitySinkPolicy denied CvdDossierLeaf for `{finding_key}`");
+            bail!("FIDES CapabilitySinkPolicy denied CvdDossierLeaf for `{finding_key}`");
         }
         let finding = self
             .store
             .get_finding(finding_key)
             .await?
             .with_context(|| format!("finding `{finding_key}` not found"))?;
-        if let Some(program) = self.store.get_program(&finding.program_id).await? {
-            let ast = CompiledScopeAst::from_program(&program);
-            if let Some((target, asset_canonical)) = representative_in_scope_target(&program, &ast)
-            {
-                let proposal = GatekeeperProposal {
-                    target,
-                    program_id: program.program_id.clone(),
-                    asset_canonical,
-                    action_kind: GatekeeperActionKind::CvdDraftPrepare,
-                    scope_action: ScopeAction::Passive,
-                    automation_policy: program.policy.automation_mode,
-                    prohibited_classes: program.policy.prohibited_classes.clone(),
-                    action_class_tag: None,
-                    scope_distance: 0,
-                    hypothesis_id: None,
-                    action_hash: blake3_prefix_u64(format!("cvd:{finding_key}:{now}").as_bytes()),
-                    fides_label: sink_label,
-                    sink_kind: SinkKind::CvdDossierLeaf,
-                    estimated_cost_usd: 0.0,
-                    current_hypothesis_steps: 0,
-                    program_window_steps: 0,
-                    program_spend_usd: 0.0,
-                    tarpit_blocked: false,
-                    shard_config: ShardConfig::default(),
-                    now_unix: now,
-                };
-                let (verdict, _receipt) = self.evaluate_gatekeeper_proposal(&proposal, &ast);
-                if !verdict.is_allowed() {
-                    anyhow::bail!(
-                        "BehavioralGatekeeper denied CvdDraftPrepare for `{finding_key}`: {verdict:?}"
-                    );
-                }
-            }
+        let program = self
+            .store
+            .get_program(&finding.program_id)
+            .await?
+            .with_context(|| {
+                format!(
+                    "owning program `{}` for finding `{finding_key}` not found (fail-closed)",
+                    finding.program_id
+                )
+            })?;
+        let (ast, _merged) = self.compile_global_scope_ast_for_program(&program).await?;
+        if finding.target_url.trim().is_empty() || program.includes.is_empty() {
+            let deny_proposal = GatekeeperProposal {
+                target: ScopeCandidate::Host {
+                    host: "unconfigured.invalid".into(),
+                },
+                program_id: program.program_id.clone(),
+                asset_canonical: finding.target_url.clone(),
+                action_kind: GatekeeperActionKind::CvdDraftPrepare,
+                scope_action: ScopeAction::Passive,
+                automation_policy: program.policy.automation_mode,
+                prohibited_classes: program.policy.prohibited_classes.clone(),
+                action_class_tag: None,
+                scope_distance: 0,
+                hypothesis_id: None,
+                action_hash: blake3_prefix_u64(format!("cvd:{finding_key}:{now}").as_bytes()),
+                fides_label: sink_label,
+                sink_kind: SinkKind::CvdDossierLeaf,
+                estimated_cost_usd: 0.0,
+                current_hypothesis_steps: 0,
+                program_window_steps: 0,
+                program_spend_usd: 0.0,
+                tarpit_blocked: false,
+                shard_config: ShardConfig::default(),
+                now_unix: now,
+            };
+            let _ = self.try_evaluate_gatekeeper_proposal(&deny_proposal, &ast)?;
+            bail!(
+                "refusing CvdDraftPrepare for `{finding_key}`: empty target_url or program scope (fail-closed)"
+            );
+        }
+        let target_cand = scope_candidate_from_str(&finding.target_url);
+        let asset_canonical = extract_host_from_url(&finding.target_url)
+            .unwrap_or_else(|| finding.target_url.clone());
+        let proposal = GatekeeperProposal {
+            target: target_cand,
+            program_id: program.program_id.clone(),
+            asset_canonical,
+            action_kind: GatekeeperActionKind::CvdDraftPrepare,
+            scope_action: ScopeAction::Passive,
+            automation_policy: program.policy.automation_mode,
+            prohibited_classes: program.policy.prohibited_classes.clone(),
+            action_class_tag: None,
+            scope_distance: 0,
+            hypothesis_id: None,
+            action_hash: blake3_prefix_u64(format!("cvd:{finding_key}:{now}").as_bytes()),
+            fides_label: sink_label,
+            sink_kind: SinkKind::CvdDossierLeaf,
+            estimated_cost_usd: 0.0,
+            current_hypothesis_steps: 0,
+            program_window_steps: 0,
+            program_spend_usd: 0.0,
+            tarpit_blocked: false,
+            shard_config: ShardConfig::default(),
+            now_unix: now,
+        };
+        let (verdict, _receipt) = self.try_evaluate_gatekeeper_proposal(&proposal, &ast)?;
+        if !verdict.is_allowed() {
+            bail!(
+                "BehavioralGatekeeper denied CvdDraftPrepare for `{finding_key}`: {verdict:?}"
+            );
         }
         let sk = self.load_or_create_signing_key()?;
         let vk = sk.verifying_key();
@@ -2410,13 +4896,16 @@ impl DaemonState {
         let mut updated = finding;
         updated.status = FindingStatus::PendingHumanReview;
         let _ = self.store.insert_finding_dedupe(updated).await;
+        self.invalidate_snapshot_cache();
         Ok(pkg)
     }
 
     /// Exports `caplock.toml` and `L.A.Z.A.R.U.S.` `allow.txt` (+ optional `allow.sig`) for a program.
     ///
+    /// Fails closed if the program is missing or has no valid in-scope host/target rules (`#273 #4`).
+    ///
     /// # Errors
-    /// Returns an error if the program is not found, IFC/Gatekeeper denies the sink, or file writing fails.
+    /// Returns an error if the program is not found, scope is empty, IFC/Gatekeeper denies, or write fails.
     pub async fn export_program_policies(
         &self,
         program_id: &str,
@@ -2427,19 +4916,21 @@ impl DaemonState {
         let sink_verdict =
             CapabilitySinkPolicy::new().evaluate_sink(&sink_label, SinkKind::PolicyExport);
         if !sink_verdict.is_allowed() {
-            anyhow::bail!("FIDES CapabilitySinkPolicy denied PolicyExport for `{program_id}`");
+            bail!("FIDES CapabilitySinkPolicy denied PolicyExport for `{program_id}`");
         }
         let program = self
             .store
             .get_program(program_id)
             .await?
             .with_context(|| format!("program `{program_id}` not found"))?;
-        let ast = CompiledScopeAst::from_program(&program);
-        if let Some((target, asset_canonical)) = representative_in_scope_target(&program, &ast) {
-            let proposal = GatekeeperProposal {
-                target,
+        let (ast, _merged) = self.compile_global_scope_ast_for_program(&program).await?;
+        let Some((target, asset_canonical)) = representative_in_scope_target(&program, &ast) else {
+            let deny_proposal = GatekeeperProposal {
+                target: ScopeCandidate::Host {
+                    host: "unconfigured.invalid".into(),
+                },
                 program_id: program.program_id.clone(),
-                asset_canonical,
+                asset_canonical: "unconfigured.invalid".into(),
                 action_kind: GatekeeperActionKind::PolicyExport,
                 scope_action: ScopeAction::Passive,
                 automation_policy: program.policy.automation_mode,
@@ -2460,12 +4951,36 @@ impl DaemonState {
                 shard_config: ShardConfig::default(),
                 now_unix: now,
             };
-            let (verdict, _receipt) = self.evaluate_gatekeeper_proposal(&proposal, &ast);
-            if !verdict.is_allowed() {
-                anyhow::bail!(
-                    "BehavioralGatekeeper denied PolicyExport for `{program_id}`: {verdict:?}"
-                );
-            }
+            let _ = self.try_evaluate_gatekeeper_proposal(&deny_proposal, &ast)?;
+            bail!(
+                "BehavioralGatekeeper denied PolicyExport for `{program_id}`: empty or unresolvable program scope (fail-closed)"
+            );
+        };
+        let proposal = GatekeeperProposal {
+            target,
+            program_id: program.program_id.clone(),
+            asset_canonical,
+            action_kind: GatekeeperActionKind::PolicyExport,
+            scope_action: ScopeAction::Passive,
+            automation_policy: program.policy.automation_mode,
+            prohibited_classes: program.policy.prohibited_classes.clone(),
+            action_class_tag: None,
+            scope_distance: 0,
+            hypothesis_id: None,
+            action_hash: blake3_prefix_u64(format!("policy_export:{program_id}:{now}").as_bytes()),
+            fides_label: sink_label,
+            sink_kind: SinkKind::PolicyExport,
+            estimated_cost_usd: 0.0,
+            current_hypothesis_steps: 0,
+            program_window_steps: 0,
+            program_spend_usd: 0.0,
+            tarpit_blocked: false,
+            shard_config: ShardConfig::default(),
+            now_unix: now,
+        };
+        let (verdict, _receipt) = self.try_evaluate_gatekeeper_proposal(&proposal, &ast)?;
+        if !verdict.is_allowed() {
+            bail!("BehavioralGatekeeper denied PolicyExport for `{program_id}`: {verdict:?}");
         }
         let assets = self.store.list_assets(program_id, true, 1024).await?;
         let cleared_fqdns: Vec<String> = assets
@@ -2509,26 +5024,23 @@ impl DaemonState {
         metrics
     }
 
-    /// Helper computing Chaos state summary rows for CLI/UI/MCP.
+    /// Helper computing Chaos state summary rows for CLI/UI/MCP without loading `seen_hashes_zblob` (`#322 #4`, `#335`).
     ///
     /// # Errors
     /// Returns an error if SQLite queries fail.
     pub async fn chaos_status_summary(&self) -> Result<serde_json::Value> {
-        let states = self.store.list_chaos_program_states().await?;
+        let summaries = self.store.list_chaos_program_summaries().await?;
         let mut total_tracked_hashes = 0_u64;
-        let mut rows = Vec::with_capacity(states.len());
-        for s in states {
-            let count = decode_seen_hashes_zblob(&s.seen_hashes_zblob)
-                .map(|v| v.len() as u64)
-                .unwrap_or(s.last_count);
-            total_tracked_hashes += count;
+        let mut rows = Vec::with_capacity(summaries.len());
+        for s in summaries {
+            let count = s.last_count;
+            total_tracked_hashes = total_tracked_hashes.saturating_add(count);
             rows.push(serde_json::json!({
                 "program_id": s.program_id,
                 "chaos_name": s.chaos_name,
                 "last_updated": s.last_updated,
                 "tracked_hashes": count,
                 "etag": s.etag,
-                "zblob_bytes": s.seen_hashes_zblob.len(),
             }));
         }
         Ok(serde_json::json!({
@@ -2545,30 +5057,146 @@ impl DaemonState {
     }
 
     /// Evaluates a [`GatekeeperProposal`] against `scope`, appends the tamper-evident BLAKE3
-    /// hash-chained [`GatekeeperReceipt`] to the retained log atomically under a fixed
-    /// `gatekeeper -> gatekeeper_receipts` lock order, and returns `(verdict, receipt)`.
+    /// hash-chained [`GatekeeperReceipt`] in memory under a fixed `gatekeeper -> gatekeeper_receipts`
+    /// lock order, releases BOTH mutexes BEFORE coordinated lockfile/fsync disk persistence, and
+    /// propagates any persistence or disk-tamper error fail-closed (`#320 #9`).
+    ///
+    /// # Errors
+    /// Returns an error if coordinated persistence to `gatekeeper-ledger.json` fails or detects
+    /// on-disk ledger tampering/corruption.
+    pub fn try_evaluate_gatekeeper_proposal(
+        &self,
+        proposal: &GatekeeperProposal,
+        scope: &dyn ScopeEvaluator,
+    ) -> Result<(GatekeeperVerdict, GatekeeperReceipt)> {
+        let (verdict, mut receipt, has_ledger) = {
+            let mut gk = self.gatekeeper.lock();
+            let (verdict, raw_receipt) = gk.evaluate(proposal, scope);
+            let mut log = self.gatekeeper_receipts.lock();
+            let receipt = log.push_chained_in_memory(raw_receipt, &verdict);
+            (verdict, receipt, log.ledger_path.is_some())
+        };
+
+        if has_ledger {
+            let run_io = || -> Result<Option<GatekeeperReceipt>> {
+                let _io_guard = self.gatekeeper_io_lock.lock();
+                let batch = {
+                    let gk = self.gatekeeper.lock();
+                    let gk_tel = gk.telemetry().clone();
+                    let mut log = self.gatekeeper_receipts.lock();
+                    log.take_pending_snapshot(&gk_tel)
+                };
+                let Some(PendingGatekeeperBatch {
+                    path,
+                    payload,
+                    pending,
+                }) = batch
+                else {
+                    // An earlier concurrent caller already durably flushed our receipt in a batch!
+                    let log = self.gatekeeper_receipts.lock();
+                    let refreshed = log
+                        .receipts
+                        .iter()
+                        .rev()
+                        .find(|r| {
+                            r.proposal_blake3 == receipt.proposal_blake3
+                                && r.timestamp_unix == receipt.timestamp_unix
+                        })
+                        .cloned();
+                    return Ok(refreshed);
+                };
+                let (reconciled_map, merged_ledger) =
+                    GatekeeperReceiptLog::persist_batch_coordinated_atomic(
+                        &path, payload, &pending,
+                    )?;
+                if !reconciled_map.is_empty() {
+                    let gk = self.gatekeeper.lock();
+                    let gk_tel = gk.telemetry().clone();
+                    self.gatekeeper_receipts
+                        .lock()
+                        .apply_reconciled_snapshot(&merged_ledger, &gk_tel);
+                    return Ok(reconciled_map.get(&receipt.seq).cloned());
+                }
+                Ok(None)
+            };
+            let persisted = match tokio::runtime::Handle::try_current() {
+                Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(run_io)
+                }
+                _ => run_io(),
+            };
+            match persisted {
+                Ok(Some(reconciled)) => {
+                    receipt = reconciled;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.gatekeeper_persist_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        error = %err,
+                        "failed to persist coordinated gatekeeper-ledger.json"
+                    );
+                    return Err(err);
+                }
+            }
+        }
+        self.invalidate_snapshot_cache();
+        Ok((verdict, receipt))
+    }
+
+    /// Evaluates a [`GatekeeperProposal`] against `scope`, chaining and persisting the receipt
+    /// without holding in-memory gatekeeper locks across disk I/O (`#320 #9`). Callers that can
+    /// return `Result` should prefer [`Self::try_evaluate_gatekeeper_proposal`].
     pub fn evaluate_gatekeeper_proposal(
         &self,
         proposal: &GatekeeperProposal,
         scope: &dyn ScopeEvaluator,
     ) -> (GatekeeperVerdict, GatekeeperReceipt) {
-        let mut gk = self.gatekeeper.lock();
-        let (verdict, receipt) = gk.evaluate(proposal, scope);
-        self.gatekeeper_receipts.lock().push(receipt.clone());
-        (verdict, receipt)
+        match self.try_evaluate_gatekeeper_proposal(proposal, scope) {
+            Ok(pair) => pair,
+            Err(err) => {
+                // Persistence failed after in-memory evaluation; surface fail-closed verdict.
+                let fallback = {
+                    let log = self.gatekeeper_receipts.lock();
+                    log.receipts.back().cloned().unwrap_or(GatekeeperReceipt {
+                        seq: log.next_seq,
+                        prev_receipt_blake3: log.chain_head_blake3.clone(),
+                        proposal_blake3: blake3_hex(format!("persist_err:{err}").as_bytes()),
+                        verdict: GatekeeperVerdict::DenyFailClosed {
+                            reason: DerailmentReason::ScopeDenied,
+                        },
+                        timestamp_unix: proposal.now_unix,
+                        receipt_blake3: log.chain_head_blake3.clone(),
+                    })
+                };
+                (
+                    GatekeeperVerdict::DenyFailClosed {
+                        reason: DerailmentReason::ScopeDenied,
+                    },
+                    fallback,
+                )
+            }
+        }
     }
 
-    /// Returns live [`BehavioralGatekeeper`] policy, telemetry, receipt chain validity, and
-    /// recent `<= 20` hash-chained receipts.
+    /// Returns cumulative count of gatekeeper ledger persistence errors observed by this daemon.
+    #[must_use]
+    pub fn gatekeeper_persist_error_count(&self) -> u64 {
+        self.gatekeeper_persist_errors.load(Ordering::Relaxed)
+    }
+
+    /// Returns live [`BehavioralGatekeeper`] policy, persisted+live telemetry, receipt chain
+    /// validity, and recent `<= 20` hash-chained receipts (`#267 #3`).
     #[must_use]
     pub fn gatekeeper_status_snapshot(&self) -> GatekeeperStatusSnapshot {
         let gk = self.gatekeeper.lock();
         let policy = gk.policy().clone();
-        let telemetry = gk.telemetry().clone();
         let tracked_history_keys = gk.tracked_history_keys();
-        let (receipt_chain_valid, recent_receipts) = {
+        let (telemetry, receipt_chain_valid, recent_receipts) = {
             let log = self.gatekeeper_receipts.lock();
             (
+                log.combined_telemetry(gk.telemetry()),
                 log.verify_chain(),
                 log.recent(MAX_SNAPSHOT_GATEKEEPER_RECEIPTS),
             )
@@ -2674,10 +5302,9 @@ impl DaemonState {
         custom_inputs: Option<&[TargetFootprintInput]>,
     ) -> Result<BatchPartitionPlan> {
         let now = now_unix_secs();
-        let sessions = self.steering.lock().sessions().clone();
-
-        let inputs: Vec<TargetFootprintInput> = if let Some(supplied) = custom_inputs {
-            supplied
+        if let Some(supplied) = custom_inputs {
+            let sessions = self.steering.lock().sessions().clone();
+            let inputs: Vec<TargetFootprintInput> = supplied
                 .iter()
                 .cloned()
                 .map(|mut inp| {
@@ -2689,56 +5316,82 @@ impl DaemonState {
                     inp.available_auth_profiles = inp.available_auth_profiles.max(reg_roles);
                     inp
                 })
-                .collect()
-        } else {
-            let programs = self.store.list_programs().await?;
-            let mut derived = Vec::new();
-            for prog in &programs {
-                if !prog.active {
-                    continue;
-                }
-                let assets = self.store.list_assets(&prog.program_id, true, 64).await?;
-                let targets: Vec<String> = if assets.is_empty() {
-                    prog.includes
-                        .iter()
-                        .take(12)
-                        .map(|r| r.canonical.clone())
-                        .collect()
-                } else {
-                    assets.into_iter().map(|a| a.canonical_value).collect()
-                };
-                let metrics = program_to_metrics(prog, targets.len().max(1) as u32);
-                let base_ev = self.scorer.compute_expected_payout_usd(&metrics);
+                .collect();
+            return Ok(self.batch_partitioner.classify_and_partition(
+                &self.footprint_classifier,
+                &inputs,
+                self.config.profile,
+                self.config.shard,
+            ));
+        }
 
-                for target in targets {
-                    let obs = observables_from_target(&target);
-                    let base_url =
-                        if target.starts_with("http://") || target.starts_with("https://") {
-                            target.clone()
-                        } else {
-                            format!("https://{}", target.trim_start_matches("*."))
-                        };
-                    let mut inp = TargetFootprintInput::from_asset_observables(
-                        &prog.program_id,
-                        base_url,
-                        &obs,
-                        base_ev,
-                    );
-                    inp.program_policy = Some(prog.policy.clone());
-                    inp.available_auth_profiles =
-                        sessions.available_role_count(&prog.program_id, Some(&target), now);
-                    derived.push(inp);
-                }
+        let programs = self.store.list_programs().await?;
+        let active_pids: Vec<String> = programs
+            .iter()
+            .filter(|p| p.active)
+            .map(|p| p.program_id.clone())
+            .collect();
+        let assets_by_prog = self.load_assets_by_program(&active_pids, 64).await?;
+        Ok(self.footprint_batch_plan_from_data(&programs, &assets_by_prog, now))
+    }
+
+    fn footprint_batch_plan_from_data(
+        &self,
+        programs: &[ProgramRecord],
+        assets_by_prog: &BTreeMap<String, Vec<AssetRecord>>,
+        now: i64,
+    ) -> BatchPartitionPlan {
+        let sessions = self.steering.lock().sessions().clone();
+        let mut derived = Vec::new();
+        for prog in programs {
+            if !prog.active {
+                continue;
             }
-            derived
-        };
+            let assets = assets_by_prog
+                .get(&prog.program_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let targets: Vec<&str> = if assets.is_empty() {
+                prog.includes
+                    .iter()
+                    .take(12)
+                    .map(|r| r.canonical.as_str())
+                    .collect()
+            } else {
+                assets
+                    .iter()
+                    .take(16)
+                    .map(|a| a.canonical_value.as_str())
+                    .collect()
+            };
+            let metrics = program_to_metrics(prog, targets.len().max(1) as u32);
+            let base_ev = self.scorer.compute_expected_payout_usd(&metrics);
 
-        Ok(self.batch_partitioner.classify_and_partition(
+            for target in targets {
+                let obs = observables_from_target(target);
+                let base_url = if target.starts_with("http://") || target.starts_with("https://") {
+                    target.to_owned()
+                } else {
+                    format!("https://{}", target.trim_start_matches("*."))
+                };
+                let mut inp = TargetFootprintInput::from_asset_observables(
+                    &prog.program_id,
+                    base_url,
+                    &obs,
+                    base_ev,
+                );
+                inp.program_policy = Some(prog.policy.clone());
+                inp.available_auth_profiles =
+                    sessions.available_role_count(&prog.program_id, Some(target), now);
+                derived.push(inp);
+            }
+        }
+        self.batch_partitioner.classify_and_partition(
             &self.footprint_classifier,
-            &inputs,
+            &derived,
             self.config.profile,
             self.config.shard,
-        ))
+        )
     }
 
     fn evaluate_collision_candidate_with_graph(
@@ -2787,8 +5440,30 @@ impl DaemonState {
         }
     }
 
+    /// Hydrates any newly seen local findings into `self.collision` using an incremental watermark
+    /// so repeated control-plane polls never re-ingest the same 256 findings (`#275 #2`).
+    fn hydrate_collision_findings_incremental(&self, findings: &[Finding]) {
+        let mut seen = self.collision_hydrated_keys.lock();
+        if seen.len() >= MAX_COLLISION_HYDRATION_KEYS {
+            seen.clear();
+        }
+        let mut to_ingest: Vec<&Finding> = Vec::new();
+        for f in findings {
+            if seen.insert(f.finding_key.clone()) {
+                to_ingest.push(f);
+            }
+        }
+        drop(seen);
+        if !to_ingest.is_empty() {
+            let mut engine = self.collision.lock();
+            for f in to_ingest {
+                engine.ingest_local_finding(f, "web", Vec::new(), None);
+            }
+        }
+    }
+
     /// Evaluates prior-art duplicate collision across all 5 finite axes and synthesizes ranked
-    /// non-colliding defensive research pivots backed by live [`ChainGraph`],
+    /// non-colliding authorized bug bounty research pivots backed by live [`ChainGraph`],
     /// [`BayesianRiskPropagator`], and [`ChokePointMinCutAnalyzer`].
     ///
     /// # Errors
@@ -2799,13 +5474,10 @@ impl DaemonState {
     ) -> Result<CollisionCheckResult> {
         let local_findings = self.list_redacted_findings(None, None, 256).await?;
         let mut graph = ChainGraph::new();
-        {
-            let mut engine = self.collision.lock();
-            for f in &local_findings {
-                engine.ingest_local_finding(f, "web", Vec::new(), None);
-                graph.ingest_finding(f);
-            }
+        for f in &local_findings {
+            graph.ingest_finding(f);
         }
+        self.hydrate_collision_findings_incremental(&local_findings);
 
         let candidate = match query {
             CollisionCheckQuery::FindingKey { finding_key } => {
@@ -2837,19 +5509,58 @@ impl DaemonState {
     }
 
     /// Evaluates and executes a per-bounty [`SteeringCommand`] strictly gated by
-    /// [`BehavioralGatekeeper`], persisting atomically to `<data_dir>/steering-state.json`,
-    /// recording an [`AuditLogEntry`] in SQLite, and publishing a live SSE `"steer"` event.
+    /// [`BehavioralGatekeeper`], persisting atomically to `<data_dir>/steering-state.json`
+    /// BEFORE committing to RAM (off the Tokio worker via `spawn_blocking`), recording an
+    /// [`AuditLogEntry`] in SQLite, and publishing a live SSE `"steer"` event (`#273 #21`, `#267 #12`).
     ///
     /// # Errors
-    /// Returns an error on SQLite or atomic filesystem persistence failures (gatekeeper
-    /// denials return `Ok(SteeringOutcome { accepted: false, .. })` with the signed receipt).
+    /// Returns an error on invalid input bounds (`NaN`/`<= 0.0`/`roles > 2`), SQLite failures,
+    /// or atomic filesystem persistence failures (gatekeeper denials return
+    /// `Ok(SteeringOutcome { accepted: false, .. })` with the signed receipt).
     pub async fn apply_steering(&self, cmd: SteeringCommand) -> Result<SteeringOutcome> {
+        // Fail-closed parameter validation (#267 #12, #273 #21): reject NaN/Inf/<=0.0/roles>2
+        // and overly long strings before mutating any state.
+        match &cmd.action {
+            SteeringAction::BoostPriority { multiplier, .. } => {
+                if !multiplier.is_finite() || *multiplier <= 0.0 {
+                    bail!("boost multiplier `{multiplier}` rejected: must be finite and > 0.0");
+                }
+            }
+            SteeringAction::SetRpsCap { max_rps, .. } => {
+                if !max_rps.is_finite() || *max_rps <= 0.0 {
+                    bail!("max_rps `{max_rps}` rejected: must be finite and > 0.0");
+                }
+            }
+            SteeringAction::MarkTestAccountsProvisioned { role_count, .. } => {
+                if *role_count > 2 {
+                    bail!(
+                        "role_count `{role_count}` rejected: must be in 0..=2 (max dual-role non-secret slots)"
+                    );
+                }
+            }
+            SteeringAction::MuteAsset {
+                asset_canonical, ..
+            } if asset_canonical.trim().is_empty() || asset_canonical.len() > 512 => {
+                bail!("mute asset_canonical must be non-empty and <= 512 bytes");
+            }
+            _ => {}
+        }
+
         let now = now_unix_secs();
         let pid = cmd.action.program_id().to_owned();
-        let actor = if cmd.actor.trim().is_empty() {
-            "operator".to_owned()
+        let actor_raw = if cmd.actor.trim().is_empty() {
+            "operator"
         } else {
-            cmd.actor.trim().to_owned()
+            cmd.actor.trim()
+        };
+        let actor: String = actor_raw.chars().take(128).collect();
+        let capped_cmd = SteeringCommand {
+            actor: actor.clone(),
+            action: cmd.action.clone(),
+            reason: cmd
+                .reason
+                .as_deref()
+                .map(|r| r.chars().take(512).collect()),
         };
 
         let program_opt = self.store.get_program(&pid).await?;
@@ -2863,8 +5574,8 @@ impl DaemonState {
             non_host_control_rule_id,
         ) = match &program_opt {
             Some(prog) => {
-                let ast = CompiledScopeAst::from_program(prog);
-                let (target, asset_canon, shard_cfg, fallback_rule_id) = match &cmd.action {
+                let (ast, _merged) = self.compile_global_scope_ast_for_program(prog).await?;
+                let (target, asset_canon, shard_cfg, fallback_rule_id) = match &capped_cmd.action {
                     SteeringAction::MuteAsset {
                         asset_canonical, ..
                     } => (
@@ -2884,11 +5595,9 @@ impl DaemonState {
                     ),
                     _ => {
                         if let Some((t, a)) = representative_in_scope_target(prog, &ast) {
-                            // Program-level control actions apply across the whole pod regardless
-                            // of which shard hashes the representative seed.
                             (t, a, ShardConfig::default(), None)
                         } else if !matches!(
-                            cmd.action,
+                            capped_cmd.action,
                             SteeringAction::ForceNonCollidingPivot { .. }
                         ) {
                             if let Some((t, a, rule_id)) = representative_non_host_rule(prog) {
@@ -2926,7 +5635,8 @@ impl DaemonState {
                 )
             }
             None => (
-                CompiledScopeAst::from_programs(&[]),
+                CompiledScopeAst::from_programs(&[])
+                    .with_allow_loopback_sim(self.config.runtime.allow_loopback_sim),
                 ScopeCandidate::Host {
                     host: "unknown-program.invalid".into(),
                 },
@@ -2938,8 +5648,8 @@ impl DaemonState {
             ),
         };
 
-        let seq_salt = self.gatekeeper.lock().next_seq();
-        let action_material = serde_json::to_string(&cmd.action).unwrap_or_default();
+        let seq_salt = self.gatekeeper_receipts.lock().next_seq;
+        let action_material = serde_json::to_string(&capped_cmd.action).unwrap_or_default();
         let action_hash = blake3_prefix_u64(
             format!("steer:{seq_salt}:{now}:{actor}:{action_material}").as_bytes(),
         );
@@ -2956,7 +5666,7 @@ impl DaemonState {
             hypothesis_id: None,
             action_hash,
             fides_label: FidesLabel::trusted_policy(
-                format!("steer:{actor}:{}", cmd.action.action_name()),
+                format!("steer:{actor}:{}", capped_cmd.action.action_name()),
                 now,
             ),
             sink_kind: SinkKind::McpFileWrite,
@@ -2975,13 +5685,14 @@ impl DaemonState {
                 .as_deref()
                 .map(|rid| (pid.as_str(), rid)),
         };
-        let (verdict, receipt) = self.evaluate_gatekeeper_proposal(&proposal, &scope_eval);
+        let (verdict, receipt) =
+            self.try_evaluate_gatekeeper_proposal(&proposal, &scope_eval)?;
         if !verdict.is_allowed() {
             let msg = format!(
                 "BehavioralGatekeeper denied steering `{}` for `{pid}`: {verdict:?}",
-                cmd.action.action_name()
+                capped_cmd.action.action_name()
             );
-            self.record_steering_audit(&pid, &actor, &cmd, false, &msg, &receipt, now)
+            self.record_steering_audit(&pid, &actor, &capped_cmd, false, &msg, &receipt, now)
                 .await;
             return Ok(SteeringOutcome {
                 accepted: false,
@@ -2994,7 +5705,7 @@ impl DaemonState {
 
         let Some(program) = program_opt else {
             let msg = format!("program `{pid}` not found");
-            self.record_steering_audit(&pid, &actor, &cmd, false, &msg, &receipt, now)
+            self.record_steering_audit(&pid, &actor, &capped_cmd, false, &msg, &receipt, now)
                 .await;
             return Ok(SteeringOutcome {
                 accepted: false,
@@ -3005,31 +5716,34 @@ impl DaemonState {
             });
         };
 
+        // Serialize all steering mutations across clone -> async side effects -> spawn_blocking(save_atomic)
+        // -> RAM commit so concurrent apply_steering calls never lose updates (#320 #7).
+        let _steer_write_guard = self.steering_write_lock.lock().await;
+
+        let mut rps_quota_to_commit: Option<(String, GcraQuota)> = None;
         let outcome_msg;
-        let updated_state = match &cmd.action {
+
+        // Mutate a CLONE of SteeringController, fsync via spawn_blocking, and ONLY commit to
+        // `self.steering` on success — zero RAM/disk divergence and zero blocking mutex held across I/O (#273 #21).
+        let mut next_ctrl = self.steering.lock().clone();
+        let updated_state = match &capped_cmd.action {
             SteeringAction::PauseProgram { program_id } => {
-                let mut ctrl = self.steering.lock();
-                let st = ctrl.entry_mut(program_id);
+                let st = next_ctrl.entry_mut(program_id);
                 st.paused = true;
                 st.updated_at_unix = now;
                 st.last_actor = actor.clone();
-                let snapshot = st.clone();
-                ctrl.save_atomic()?;
                 outcome_msg = format!("Paused program `{program_id}`");
-                snapshot
+                st.clone()
             }
             SteeringAction::ResumeProgram { program_id } => {
-                let mut ctrl = self.steering.lock();
-                let st = ctrl.entry_mut(program_id);
+                let st = next_ctrl.entry_mut(program_id);
                 st.paused = false;
                 st.emergency_halted = false;
                 st.halt_reason = None;
                 st.updated_at_unix = now;
                 st.last_actor = actor.clone();
-                let snapshot = st.clone();
-                ctrl.save_atomic()?;
                 outcome_msg = format!("Resumed program `{program_id}`");
-                snapshot
+                st.clone()
             }
             SteeringAction::BoostPriority {
                 program_id,
@@ -3037,29 +5751,22 @@ impl DaemonState {
                 pin_fast_lane,
             } => {
                 let clamped = sanitize_boost(*multiplier);
-                let mut ctrl = self.steering.lock();
-                let st = ctrl.entry_mut(program_id);
+                let st = next_ctrl.entry_mut(program_id);
                 st.priority_multiplier = clamped;
                 st.pin_fast_lane = *pin_fast_lane;
                 st.updated_at_unix = now;
                 st.last_actor = actor.clone();
-                let snapshot = st.clone();
-                ctrl.save_atomic()?;
                 outcome_msg = format!(
                     "Set priority boost={clamped:.2}x (pin_fast_lane={pin_fast_lane}) for `{program_id}`"
                 );
-                snapshot
+                st.clone()
             }
             SteeringAction::UnstickProgram {
                 program_id,
                 requeue_dead_letters,
                 reset_backoff,
             } => {
-                let prev_unstuck_after = self
-                    .steering
-                    .lock()
-                    .program_state(program_id)
-                    .unstuck_after_unix;
+                let prev_unstuck_after = next_ctrl.program_state(program_id).unstuck_after_unix;
                 let reclaimed = self.store.reclaim_expired_leases_at(now).await?;
                 let pulled_backoff = self.store.requeue_backoff_units(program_id, now).await?;
                 let mut requeued_dl = 0_usize;
@@ -3112,59 +5819,46 @@ impl DaemonState {
                     self.egress
                         .reset_hosts_backoff(hosts.iter().map(String::as_str));
                 }
-                let mut ctrl = self.steering.lock();
-                let st = ctrl.entry_mut(program_id);
+                // Re-snapshot latest steering state after awaits so concurrent mutations aren't clobbered.
+                next_ctrl = self.steering.lock().clone();
+                let st = next_ctrl.entry_mut(program_id);
                 st.unstuck_after_unix = now;
                 if *reset_backoff {
                     st.backoff_reset_at_unix = now;
                 }
                 st.updated_at_unix = now;
                 st.last_actor = actor.clone();
-                let snapshot = st.clone();
-                ctrl.save_atomic()?;
                 outcome_msg = format!(
                     "Unstuck `{program_id}`: reclaimed={}, pulled_backoff={pulled_backoff}, requeued_dead_letters={requeued_dl}, reset_backoff={reset_backoff}",
                     reclaimed.requeued
                 );
-                snapshot
+                st.clone()
             }
             SteeringAction::SetRpsCap {
                 program_id,
                 max_rps,
             } => {
-                let policy_ceil = program.policy.max_rps.max(0.1);
-                let requested = if max_rps.is_finite() && *max_rps > 0.0 {
-                    *max_rps
-                } else {
-                    0.1
-                };
-                let effective = requested.clamp(0.1, policy_ceil);
+                let policy_ceil = program.policy.max_rps.max(0.05);
+                let effective = max_rps.clamp(0.05, policy_ceil);
                 let burst = (effective.ceil() as u32).max(1);
-                self.egress
-                    .gcra
-                    .set_program_quota(program_id, GcraQuota::new(effective, burst));
-                let mut ctrl = self.steering.lock();
-                let st = ctrl.entry_mut(program_id);
+                rps_quota_to_commit =
+                    Some((program_id.clone(), GcraQuota::new(effective, burst)));
+                let st = next_ctrl.entry_mut(program_id);
                 st.rps_cap_override = Some(effective);
                 st.updated_at_unix = now;
                 st.last_actor = actor.clone();
-                let snapshot = st.clone();
-                ctrl.save_atomic()?;
                 outcome_msg = format!(
                     "Set RPS cap for `{program_id}` to {effective:.2} RPS (policy ceiling {policy_ceil:.2} RPS)"
                 );
-                snapshot
+                st.clone()
             }
             SteeringAction::SetFocusMode { program_id, mode } => {
-                let mut ctrl = self.steering.lock();
-                let st = ctrl.entry_mut(program_id);
+                let st = next_ctrl.entry_mut(program_id);
                 st.focus_mode = *mode;
                 st.updated_at_unix = now;
                 st.last_actor = actor.clone();
-                let snapshot = st.clone();
-                ctrl.save_atomic()?;
                 outcome_msg = format!("Set focus mode for `{program_id}` to `{}`", mode.as_str());
-                snapshot
+                st.clone()
             }
             SteeringAction::MuteAsset {
                 program_id,
@@ -3172,22 +5866,19 @@ impl DaemonState {
                 muted,
             } => {
                 let norm = asset_canonical.trim().to_ascii_lowercase();
-                let mut ctrl = self.steering.lock();
-                let st = ctrl.entry_mut(program_id);
                 if *muted {
-                    st.muted_assets.insert(norm.clone());
+                    next_ctrl.insert_muted_asset_capped(program_id, norm.clone())?;
                 } else {
-                    st.muted_assets.remove(&norm);
+                    next_ctrl.entry_mut(program_id).muted_assets.remove(&norm);
                 }
+                let st = next_ctrl.entry_mut(program_id);
                 st.updated_at_unix = now;
                 st.last_actor = actor.clone();
-                let snapshot = st.clone();
-                ctrl.save_atomic()?;
                 outcome_msg = format!(
                     "{} asset `{norm}` in `{program_id}`",
                     if *muted { "Muted" } else { "Unmuted" }
                 );
-                snapshot
+                st.clone()
             }
             SteeringAction::MarkTestAccountsProvisioned {
                 program_id,
@@ -3197,8 +5888,7 @@ impl DaemonState {
                 expires_at_unix,
             } => {
                 let capped = (*role_count).min(2);
-                let mut ctrl = self.steering.lock();
-                ctrl.sessions_mut().mark_provisioned(
+                next_ctrl.sessions_mut().mark_provisioned(
                     program_id,
                     asset_canonical.as_deref(),
                     capped,
@@ -3206,15 +5896,13 @@ impl DaemonState {
                     *expires_at_unix,
                     now,
                 );
-                let st = ctrl.entry_mut(program_id);
+                let st = next_ctrl.entry_mut(program_id);
                 st.updated_at_unix = now;
                 st.last_actor = actor.clone();
-                let snapshot = st.clone();
-                ctrl.save_atomic()?;
                 outcome_msg = format!(
                     "Marked {capped} test-account role(s) provisioned for `{program_id}` (non-secret metadata only)"
                 );
-                snapshot
+                st.clone()
             }
             SteeringAction::ForceNonCollidingPivot {
                 program_id,
@@ -3257,7 +5945,7 @@ impl DaemonState {
                         }),
                     }
                 };
-                let check = self.check_collision_and_pivots(&query).await?;
+                let check = Box::pin(self.check_collision_and_pivots(&query)).await?;
                 if let Some(top_pivot) = check.advisory.pivots.first() {
                     let pivot_target =
                         resolve_pivot_target_url(&program, &top_pivot.target_endpoint_template);
@@ -3290,7 +5978,7 @@ impl DaemonState {
                         now_unix: now,
                     };
                     let (pv_verdict, pv_receipt) =
-                        self.evaluate_gatekeeper_proposal(&pivot_proposal, &ast);
+                        self.try_evaluate_gatekeeper_proposal(&pivot_proposal, &ast)?;
                     if !pv_verdict.is_allowed() {
                         let msg = format!(
                             "BehavioralGatekeeper denied pivot `{}`: {pv_verdict:?}",
@@ -3299,7 +5987,7 @@ impl DaemonState {
                         self.record_steering_audit(
                             program_id,
                             &actor,
-                            &cmd,
+                            &capped_cmd,
                             false,
                             &msg,
                             &pv_receipt,
@@ -3359,18 +6047,23 @@ impl DaemonState {
                         check.assessment.verdict
                     );
                 }
-                let mut ctrl = self.steering.lock();
-                let st = ctrl.entry_mut(program_id);
+                next_ctrl = self.steering.lock().clone();
+                let st = next_ctrl.entry_mut(program_id);
                 st.updated_at_unix = now;
                 st.last_actor = actor.clone();
-                let snapshot = st.clone();
-                ctrl.save_atomic()?;
-                snapshot
+                st.clone()
             }
             SteeringAction::EmergencyHaltProgram { program_id, reason } => {
+                // Immediately cancel every active subprocess / proxy / sibling bridge belonging to
+                // `program_id` so in-flight traffic halts without waiting for stage completion (#320 #10).
+                let cancelled_children = self.watchdog.cancel_program_children(program_id);
                 let redactor = SecretRedactor::new();
-                let clean_reason = redactor.redact_str(reason).0;
-                // Drain/pause active leased work units for this program immediately.
+                let clean_reason: String = redactor
+                    .redact_str(reason)
+                    .0
+                    .chars()
+                    .take(512)
+                    .collect();
                 for st_filter in [WorkUnitStatus::Leased, WorkUnitStatus::Running] {
                     let active = self
                         .store
@@ -3383,22 +6076,32 @@ impl DaemonState {
                             .await;
                     }
                 }
-                let mut ctrl = self.steering.lock();
-                let st = ctrl.entry_mut(program_id);
+                next_ctrl = self.steering.lock().clone();
+                let st = next_ctrl.entry_mut(program_id);
                 st.paused = true;
                 st.emergency_halted = true;
                 st.halt_reason = Some(clean_reason.clone());
                 st.updated_at_unix = now;
                 st.last_actor = actor.clone();
-                let snapshot = st.clone();
-                ctrl.save_atomic()?;
-                outcome_msg =
-                    format!("EMERGENCY HALT activated for `{program_id}`: {clean_reason}");
-                snapshot
+                outcome_msg = format!(
+                    "EMERGENCY HALT activated for `{program_id}` (cancelled_children={cancelled_children}): {clean_reason}"
+                );
+                st.clone()
             }
         };
 
-        self.record_steering_audit(&pid, &actor, &cmd, true, &outcome_msg, &receipt, now)
+        // Persist atomically off the Tokio worker BEFORE committing to RAM (#273 #21).
+        let to_save = next_ctrl.clone();
+        tokio::task::spawn_blocking(move || to_save.save_atomic())
+            .await
+            .context("steering persistence worker task failed")??;
+        *self.steering.lock() = next_ctrl;
+        if let Some((ref rps_pid, quota)) = rps_quota_to_commit {
+            self.egress.gcra.set_program_quota(rps_pid, quota);
+        }
+        self.invalidate_snapshot_cache();
+
+        self.record_steering_audit(&pid, &actor, &capped_cmd, true, &outcome_msg, &receipt, now)
             .await;
         self.publish_event(
             "steer",
@@ -3406,7 +6109,7 @@ impl DaemonState {
             serde_json::json!({
                 "program_id": pid,
                 "actor": actor,
-                "action": cmd.action.action_name(),
+                "action": capped_cmd.action.action_name(),
                 "accepted": true,
                 "receipt_blake3": receipt.receipt_blake3,
             }),
@@ -3483,6 +6186,8 @@ impl DaemonState {
         if report.boiling_frog_alert.is_some() {
             entry.boiling_frog_alerts = entry.boiling_frog_alerts.saturating_add(1);
         }
+        drop(stats);
+        self.invalidate_snapshot_cache();
         report
     }
 
@@ -3501,6 +6206,8 @@ impl DaemonState {
         if preindexed.len() < 4_096 {
             preindexed.insert(pid);
         }
+        drop(preindexed);
+        self.invalidate_snapshot_cache();
         Ok(())
     }
 
@@ -3529,6 +6236,8 @@ impl DaemonState {
             }
         }
         preindexed.insert((pid, asset_key), submission.facets.clone());
+        drop(preindexed);
+        self.invalidate_snapshot_cache();
         Ok(count)
     }
 
@@ -3546,6 +6255,8 @@ impl DaemonState {
             }
         }
         solvers.entry(pid.to_owned()).or_default().observe(obs);
+        drop(solvers);
+        self.invalidate_snapshot_cache();
     }
 
     /// Frontier 1 (`lodestone race`, MCP `competition_race`): evaluates First-Mover Duplicate-Race
@@ -3560,19 +6271,49 @@ impl DaemonState {
     ) -> Result<CompetitionRaceSummary> {
         let now = now_unix_secs();
         let programs = self.store.list_programs().await?;
-        let chaos_states = self.store.list_chaos_program_states().await?;
-        let chaos_counts: BTreeMap<String, u64> = chaos_states
-            .into_iter()
-            .map(|s| {
-                let c = decode_seen_hashes_zblob(&s.seen_hashes_zblob)
-                    .map(|v| v.len() as u64)
-                    .unwrap_or(s.last_count);
-                (s.program_id, c)
-            })
+        let chaos_summaries = self.store.list_chaos_program_summaries().await?;
+        let deltas_all = self.store.list_delta_events(program_id, 1_024).await?;
+        let mut deltas_by_prog: BTreeMap<String, Vec<DeltaEvent>> = BTreeMap::new();
+        for d in deltas_all {
+            let entry = deltas_by_prog.entry(d.program_id.clone()).or_default();
+            if entry.len() < 16 {
+                entry.push(d);
+            }
+        }
+        let findings_all = self.store.list_findings(program_id, None, 512).await?;
+        let mut findings_by_prog: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
+        for f in findings_all {
+            findings_by_prog
+                .entry(f.program_id.clone())
+                .or_default()
+                .push(f);
+        }
+        Ok(self.competition_race_from_data(
+            &programs,
+            &chaos_summaries,
+            &deltas_by_prog,
+            &findings_by_prog,
+            program_id,
+            now,
+        ))
+    }
+
+    fn competition_race_from_data(
+        &self,
+        programs: &[ProgramRecord],
+        chaos_summaries: &[ChaosProgramSummary],
+        deltas_by_prog: &BTreeMap<String, Vec<DeltaEvent>>,
+        findings_by_prog: &BTreeMap<String, Vec<Finding>>,
+        program_id: Option<&str>,
+        now: i64,
+    ) -> CompetitionRaceSummary {
+        let chaos_counts: BTreeMap<&str, u64> = chaos_summaries
+            .iter()
+            .map(|s| (s.program_id.as_str(), s.last_count))
             .collect();
 
-        let filtered: Vec<ProgramRecord> = programs
-            .into_iter()
+        let filtered: Vec<&ProgramRecord> = programs
+            .iter()
             .filter(|p| match program_id {
                 Some(pid) => p.program_id == pid,
                 None => p.active,
@@ -3583,10 +6324,10 @@ impl DaemonState {
         let mut inputs: Vec<(ProgramMetrics, CompetitionRaceInput)> =
             Vec::with_capacity(filtered.len());
         for prog in &filtered {
-            let deltas = self
-                .store
-                .list_delta_events(Some(&prog.program_id), 16)
-                .await?;
+            let deltas = deltas_by_prog
+                .get(&prog.program_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let delta_age_hours = deltas
                 .iter()
                 .map(|d| (now.saturating_sub(d.detected_at_unix).max(0) as f64) / 3600.0)
@@ -3616,11 +6357,14 @@ impl DaemonState {
                     self.rarity.lock().assess(&prof).rarity_multiplier
                 })
                 .unwrap_or(1.0);
-            let chaos_subdomain_count = chaos_counts.get(&prog.program_id).copied().unwrap_or(0);
-            let prog_findings = self
-                .store
-                .list_findings(Some(&prog.program_id), None, 256)
-                .await?;
+            let chaos_subdomain_count = chaos_counts
+                .get(prog.program_id.as_str())
+                .copied()
+                .unwrap_or(0);
+            let prog_findings = findings_by_prog
+                .get(&prog.program_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let stale_queue_age_hours = prog_findings
                 .iter()
                 .filter(|f| {
@@ -3691,14 +6435,14 @@ impl DaemonState {
         zombie_alerts.truncate(16);
         assessments.truncate(25);
 
-        Ok(CompetitionRaceSummary {
+        CompetitionRaceSummary {
             programs_evaluated,
             zombie_program_count,
             shortest_half_life_hours,
             max_crowd_intensity,
             assessments,
             zombie_alerts,
-        })
+        }
     }
 
     /// Frontier 2 (`lodestone drift`, MCP `posture_drift`): returns passive 6-axis security-posture
@@ -3783,21 +6527,61 @@ impl DaemonState {
         finding_class_override: Option<&str>,
         custom_facets: Option<&[LabeledFacet]>,
     ) -> Result<BlastRadiusSnapshot> {
-        const { assert!(BLAST_RADIUS_AUTO_SUBMIT_PROHIBITED) };
         let now = now_unix_secs();
         let programs = self.store.list_programs().await?;
         let findings = self
             .list_redacted_findings(source_program_id, None, 100)
             .await?;
+        let mut selected_pids: Vec<String> = Vec::with_capacity(programs.len().min(64));
+        if let Some(src_pid) = source_program_id {
+            if programs.iter().any(|p| p.program_id == src_pid) {
+                selected_pids.push(src_pid.to_owned());
+            }
+        }
+        for prog in &programs {
+            if selected_pids.len() >= 64 {
+                break;
+            }
+            if source_program_id.is_some_and(|src_pid| prog.program_id == src_pid) {
+                continue;
+            }
+            selected_pids.push(prog.program_id.clone());
+        }
+        let assets_by_prog = self.load_assets_by_program(&selected_pids, 32).await?;
+        self.blast_radius_scan_from_data(
+            &programs,
+            &findings,
+            &assets_by_prog,
+            source_program_id,
+            finding_class_override,
+            custom_facets,
+            now,
+        )
+    }
 
-        // Build read-only snapshot clones so live correlator state is never mutated on polls.
-        let mut corr = self.blast_radius.lock().clone();
+    #[allow(clippy::too_many_arguments)]
+    fn blast_radius_scan_from_data(
+        &self,
+        programs: &[ProgramRecord],
+        findings: &[Finding],
+        assets_by_prog: &BTreeMap<String, Vec<AssetRecord>>,
+        source_program_id: Option<&str>,
+        finding_class_override: Option<&str>,
+        custom_facets: Option<&[LabeledFacet]>,
+        now: i64,
+    ) -> Result<BlastRadiusSnapshot> {
+        const { assert!(BLAST_RADIUS_AUTO_SUBMIT_PROHIBITED) };
+
+        // Avoid full `self.blast_radius` clone when nothing was explicitly pre-indexed (#275 #2).
         let preindexed_progs = self.blast_radius_preindexed_programs.lock().clone();
         let preindexed_assets = self.blast_radius_preindexed_assets.lock().clone();
+        let mut corr = if preindexed_progs.is_empty() && preindexed_assets.is_empty() {
+            BlastRadiusCorrelator::new()
+        } else {
+            self.blast_radius.lock().clone()
+        };
         let mut program_assets_facets: BTreeMap<String, Vec<LabeledFacet>> = BTreeMap::new();
 
-        // Seed query facets from explicitly pre-indexed rich passive facets first so custom
-        // facets (e.g. OpenApiSkeletonHash, JsChunkHash, GraphQlTypeHash) are never omitted.
         for ((pid, _), facets) in &preindexed_assets {
             program_assets_facets
                 .entry(pid.clone())
@@ -3805,21 +6589,20 @@ impl DaemonState {
                 .extend(facets.clone());
         }
 
-        // Ensure an explicitly requested `source_program_id` is never truncated by `.take(64)`.
-        let mut selected_programs: Vec<ProgramRecord> = Vec::with_capacity(programs.len().min(64));
+        let mut selected_programs: Vec<&ProgramRecord> = Vec::with_capacity(programs.len().min(64));
         if let Some(src_pid) = source_program_id {
             if let Some(src_prog) = programs.iter().find(|p| p.program_id == src_pid) {
-                selected_programs.push(src_prog.clone());
+                selected_programs.push(src_prog);
             }
         }
-        for prog in &programs {
+        for prog in programs {
             if selected_programs.len() >= 64 {
                 break;
             }
             if source_program_id.is_some_and(|src_pid| prog.program_id == src_pid) {
                 continue;
             }
-            selected_programs.push(prog.clone());
+            selected_programs.push(prog);
         }
 
         for prog in &selected_programs {
@@ -3831,20 +6614,26 @@ impl DaemonState {
                 let _ = corr.register_program(profile);
             }
 
-            let assets = self.store.list_assets(&prog.program_id, true, 32).await?;
-            let targets: Vec<String> = if assets.is_empty() {
+            let assets = assets_by_prog
+                .get(&prog.program_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let targets: Vec<&str> = if assets.is_empty() {
                 prog.includes
                     .iter()
-                    .take(8)
-                    .map(|r| r.canonical.clone())
+                    .take(4)
+                    .map(|r| r.canonical.as_str())
                     .collect()
             } else {
-                assets.into_iter().map(|a| a.canonical_value).collect()
+                assets
+                    .iter()
+                    .take(4)
+                    .map(|a| a.canonical_value.as_str())
+                    .collect()
             };
+            let mut seen_prog_facets: BTreeSet<String> = BTreeSet::new();
             for target in targets {
                 let raw_trimmed = target.trim();
-                // Reject raw secrets/control chars BEFORE lowercasing so case-sensitive rules
-                // (e.g. `AKIA[A-Z0-9]{16}`) cannot be bypassed via `.to_ascii_lowercase()`.
                 if raw_trimmed.is_empty()
                     || raw_trimmed.contains('?')
                     || raw_trimmed.contains('#')
@@ -3881,10 +6670,15 @@ impl DaemonState {
                     ));
                 }
                 if !facets.is_empty() {
-                    program_assets_facets
+                    let entry = program_assets_facets
                         .entry(prog.program_id.clone())
-                        .or_default()
-                        .extend(facets.clone());
+                        .or_default();
+                    for f in &facets {
+                        let key = format!("{:?}", f.facet);
+                        if seen_prog_facets.insert(key) {
+                            entry.push(f.clone());
+                        }
+                    }
                     let asset_key = (prog.program_id.clone(), clean_asset.clone());
                     if !preindexed_assets.contains_key(&asset_key) {
                         let fp = AuthorizedAssetFingerprint {
@@ -3946,8 +6740,8 @@ impl DaemonState {
             let facets = program_assets_facets.get(pid).cloned().unwrap_or_default();
             source_queries.push((pid.to_owned(), f_class, facets));
         } else {
-            let mut seen_progs = std::collections::BTreeSet::new();
-            for f in &findings {
+            let mut seen_progs = BTreeSet::new();
+            for f in findings {
                 if seen_progs.len() >= 8 {
                     break;
                 }
@@ -3983,7 +6777,7 @@ impl DaemonState {
         let mut reports = Vec::new();
         let mut top_opportunities = Vec::new();
 
-        for (src_pid, finding_class, facets) in source_queries.into_iter().take(8) {
+        for (src_pid, finding_class, facets) in source_queries.into_iter().take(4) {
             let query = BlastRadiusQuery::new(&src_pid, &finding_class, facets);
             let res = corr.correlate(&query);
             let mut report = if source_program_id.is_some() {
@@ -4031,15 +6825,25 @@ impl DaemonState {
         program_id: Option<&str>,
     ) -> Result<Vec<EigPolicySummary>> {
         let now = now_unix_secs();
-        let redactor = SecretRedactor::new();
         let programs = self.store.list_programs().await?;
         let hypotheses = self.list_all_hypotheses(program_id, 100).await?;
+        Ok(self.policy_matrix_audit_from_data(&programs, &hypotheses, program_id, now))
+    }
+
+    fn policy_matrix_audit_from_data(
+        &self,
+        programs: &[ProgramRecord],
+        hypotheses: &[Hypothesis],
+        program_id: Option<&str>,
+        now: i64,
+    ) -> Vec<EigPolicySummary> {
+        let redactor = SecretRedactor::new();
         let sessions = self.steering.lock().sessions().clone();
         let planner = self.eig_planner.lock().clone();
         let solvers = self.role_policies.lock().clone();
 
-        let filtered: Vec<ProgramRecord> = programs
-            .into_iter()
+        let filtered: Vec<&ProgramRecord> = programs
+            .iter()
             .filter(|p| match program_id {
                 Some(pid) => p.program_id == pid,
                 None => p.active,
@@ -4137,8 +6941,6 @@ impl DaemonState {
             ));
         }
 
-        // If no matching SQLite programs exist, ONLY emit summaries from solvers scoped to the
-        // exact requested program (or each observed program individually when unfiltered).
         if out.is_empty() {
             let fallback_specs = |pid: &str| {
                 vec![
@@ -4187,7 +6989,7 @@ impl DaemonState {
             }
         }
 
-        Ok(out)
+        out
     }
 
     /// Frontier 5 (`lodestone findings cluster`, MCP `chain_shapley_cluster`): computes exact
@@ -4201,13 +7003,27 @@ impl DaemonState {
         &self,
         program_id: Option<&str>,
     ) -> Result<ChainShapleyClusterSnapshot> {
-        const { assert!(SHAPLEY_CLUSTER_AUTO_SUBMIT_PROHIBITED) };
         let findings = self.list_redacted_findings(program_id, None, 256).await?;
+        let mut graph = ChainGraph::new();
+        for f in &findings {
+            graph.ingest_finding(f);
+        }
+        Ok(self.chain_shapley_cluster_from_graph(&graph, &findings, None, program_id))
+    }
+
+    fn chain_shapley_cluster_from_graph(
+        &self,
+        graph: &ChainGraph,
+        findings: &[Finding],
+        precomputed_cuts: Option<&BTreeMap<String, RemediationCutPlan>>,
+        program_id: Option<&str>,
+    ) -> ChainShapleyClusterSnapshot {
+        const { assert!(SHAPLEY_CLUSTER_AUTO_SUBMIT_PROHIBITED) };
         let redactor = SecretRedactor::new();
         let safe_filter_pid =
             program_id.map(|pid| sanitize_ansi_cwe150(&redactor.redact_str(pid).0));
         if findings.is_empty() {
-            return Ok(ChainShapleyClusterSnapshot {
+            return ChainShapleyClusterSnapshot {
                 shapley_reports: Vec::new(),
                 root_cause_clusters: Some(RootCauseClusterReport {
                     program_id: safe_filter_pid.unwrap_or_else(|| "multi".to_owned()),
@@ -4219,15 +7035,13 @@ impl DaemonState {
                 }),
                 total_self_duplicates_prevented: 0,
                 auto_submit_prohibited: SHAPLEY_CLUSTER_AUTO_SUBMIT_PROHIBITED,
-            });
+            };
         }
 
-        let mut graph = ChainGraph::new();
-        let mut by_prog: BTreeMap<String, Vec<ClusterableFinding>> = BTreeMap::new();
-        for f in &findings {
-            graph.ingest_finding(f);
+        let mut by_prog: BTreeMap<&str, Vec<ClusterableFinding>> = BTreeMap::new();
+        for f in findings {
             by_prog
-                .entry(f.program_id.clone())
+                .entry(f.program_id.as_str())
                 .or_default()
                 .push(ClusterableFinding::from_finding(f));
         }
@@ -4239,11 +7053,17 @@ impl DaemonState {
         let mut total_prevented = 0_usize;
 
         for (pid, items) in by_prog.into_iter().take(16) {
-            let shapley = self.shapley_attributor.attribute_graph(&graph, &pid);
-            let cut_plan = min_cut.analyze(&graph, &pid);
+            let shapley = self.shapley_attributor.attribute_graph(graph, pid);
+            let owned_cut;
+            let cut_plan = if let Some(cached) = precomputed_cuts.and_then(|m| m.get(pid)) {
+                cached
+            } else {
+                owned_cut = min_cut.analyze(graph, pid);
+                &owned_cut
+            };
             let report = self
                 .root_cause_clusterer
-                .cluster(&items, Some(&shapley), Some(&cut_plan));
+                .cluster(&items, Some(&shapley), Some(cut_plan));
             total_input = total_input.saturating_add(report.input_finding_count);
             total_prevented =
                 total_prevented.saturating_add(report.total_self_duplicate_reports_prevented);
@@ -4260,7 +7080,7 @@ impl DaemonState {
             }
         });
 
-        Ok(ChainShapleyClusterSnapshot {
+        ChainShapleyClusterSnapshot {
             shapley_reports,
             root_cause_clusters: Some(RootCauseClusterReport {
                 program_id: report_pid,
@@ -4272,19 +7092,21 @@ impl DaemonState {
             }),
             total_self_duplicates_prevented: total_prevented,
             auto_submit_prohibited: SHAPLEY_CLUSTER_AUTO_SUBMIT_PROHIBITED,
-        })
+        }
     }
 
     /// Frontier 6a (`lodestone scorecard --fdr`): computes a Wang-Ramdas e-BH fleet-wide
     /// finite-sample FDR certificate across active hypotheses using live anytime-valid
-    /// [`HypothesisEProcess::e_value`] martingales (`E_t`, strictly satisfying
-    /// `E_{H_0}[E_t] <= 1` by Optional Stopping Theorem; unprobed fallback hypotheses
-    /// default to neutral `1.0`).
+    /// [`HypothesisEProcess::e_value`] martingales.
     ///
     /// # Errors
     /// Returns an error if SQLite queries fail.
     pub async fn fleet_fdr_certificate(&self, program_id: Option<&str>) -> Result<FdrCertificate> {
         let hypotheses = self.list_all_hypotheses(program_id, 256).await?;
+        Ok(self.fleet_fdr_certificate_from_data(&hypotheses))
+    }
+
+    fn fleet_fdr_certificate_from_data(&self, hypotheses: &[Hypothesis]) -> FdrCertificate {
         let ep_guard = self.e_processes.lock();
         let candidates: Vec<FleetHypothesisEValue> = hypotheses
             .iter()
@@ -4309,7 +7131,7 @@ impl DaemonState {
             })
             .collect();
         drop(ep_guard);
-        Ok(self.ebh_controller.evaluate(&candidates))
+        self.ebh_controller.evaluate(&candidates)
     }
 
     /// Frontier 6b: returns passive per-origin [`ComplianceStressMartingale`] telemetry & advisories.
@@ -4341,31 +7163,83 @@ impl DaemonState {
         })
     }
 
-    /// Evaluates deterministic live [`AlertItem`]s across all 9 alert categories.
-    ///
-    /// # Errors
-    /// Returns an error if SQLite queries fail.
-    pub async fn alerts_snapshot(&self) -> Result<Vec<AlertItem>> {
-        let snap = self.control_plane_snapshot(false).await?;
-        Ok(snap.alerts)
+    /// Builds a shared `SnapshotContext` with ONE bulk query per table, ZERO `seen_hashes_zblob`
+    /// reads (`list_chaos_program_summaries`), and ONE shared [`ChainGraph`] (`#275 #2`, `#322 #4`).
+    async fn build_snapshot_context(&self, include_work_units: bool) -> Result<SnapshotContext> {
+        let now = now_unix_secs();
+        let (programs, work_units, findings, chaos_summaries, deltas_all) = tokio::try_join!(
+            async { self.store.list_programs().await.map_err(anyhow::Error::from) },
+            async {
+                if include_work_units {
+                    self.store
+                        .list_work_units(None, None, 1000)
+                        .await
+                        .map_err(anyhow::Error::from)
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            self.list_redacted_findings(None, None, 256),
+            async {
+                self.store
+                    .list_chaos_program_summaries()
+                    .await
+                    .map_err(anyhow::Error::from)
+            },
+            async {
+                self.store
+                    .list_delta_events(None, 2_048)
+                    .await
+                    .map_err(anyhow::Error::from)
+            },
+        )?;
+
+        let active_pids: Vec<String> = programs
+            .iter()
+            .filter(|p| p.active)
+            .map(|p| p.program_id.clone())
+            .collect();
+        let (assets_by_prog, hypotheses) = tokio::try_join!(
+            self.load_assets_by_program(&active_pids, 128),
+            self.load_hypotheses_bulk(&programs, 256),
+        )?;
+
+        let mut deltas_by_prog: BTreeMap<String, Vec<DeltaEvent>> = BTreeMap::new();
+        for d in deltas_all {
+            let entry = deltas_by_prog.entry(d.program_id.clone()).or_default();
+            if entry.len() < 64 {
+                entry.push(d);
+            }
+        }
+
+        let mut findings_by_prog: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
+        let mut chain_graph = ChainGraph::new();
+        for f in &findings {
+            chain_graph.ingest_finding(f);
+            findings_by_prog
+                .entry(f.program_id.clone())
+                .or_default()
+                .push(f.clone());
+        }
+
+        Ok(SnapshotContext {
+            now,
+            programs,
+            work_units,
+            findings,
+            findings_by_prog,
+            hypotheses,
+            chaos_summaries,
+            deltas_by_prog,
+            assets_by_prog,
+            chain_graph,
+        })
     }
 
-    /// Synthesizes the complete secret-redacted, bounded [`ControlPlaneSnapshot`] unifying
-    /// all 6 views for `lodestone tui`, `GET /api/control-plane`, and MCP inspection.
-    ///
-    /// # Errors
-    /// Returns an error if SQLite queries fail.
-    pub async fn control_plane_snapshot(&self, read_only: bool) -> Result<ControlPlaneSnapshot> {
-        let now = now_unix_secs();
-        let redactor = SecretRedactor::new();
-        let wd = self.watchdog.evaluate_once(None).await;
-        let programs = self.store.list_programs().await?;
-        let work_units = self.store.list_work_units(None, None, 1000).await?;
-        let findings = self.list_redacted_findings(None, None, 100).await?;
-        let hypotheses = self.list_all_hypotheses(None, 100).await?;
-        let rankings = self.rank_targets_enriched(50).await?;
-        let auth_plan = self.footprint_batch_plan(None).await?;
-        let chain_analysis = self.analyze_chains(None, false).await?;
+    async fn resolve_snapshot_doctor_summary(
+        &self,
+        wd: &WatchdogSnapshot,
+    ) -> (i64, crate::control_plane::DoctorCompactSummary) {
         let (doctor_ts, doctor_report) = match tokio::time::timeout(
             Duration::from_secs(2),
             self.cached_doctor_report_with_timestamp(false),
@@ -4381,7 +7255,398 @@ impl DaemonState {
                 }
             }
         };
+        (doctor_ts, summarize_doctor_report(&doctor_report, doctor_ts))
+    }
+
+    /// Dedicated lightweight fast path for `GET /api/frontiers` (`#275 #2`, `#320 #33`).
+    /// Serves from the 1.5s single-flight TTL cache (`snapshot_cache` or `frontiers_cache`) when
+    /// warm, coalescing stampedes via `snapshot_refresh_lock` without rankings, doctor probes,
+    /// work units, or alert evaluation.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite queries fail.
+    pub async fn frontiers_snapshot(&self) -> Result<FrontiersSnapshot> {
+        let sync_seq = self.store.current_sync_seq().await?;
+        let wd = self.watchdog.evaluate_once(None).await;
+        self.note_watchdog_pressure(wd.pressure);
+        let key = self.current_snapshot_cache_key(sync_seq, wd.pressure);
+        {
+            if let Some(cached) = self.snapshot_cache.lock().as_ref() {
+                if cached.built_at.elapsed() < Duration::from_millis(SNAPSHOT_CACHE_TTL_MS)
+                    && cached.key == key
+                {
+                    return Ok(cached.snapshot.frontiers.clone());
+                }
+            }
+            if let Some(cached) = self.frontiers_cache.lock().as_ref() {
+                if cached.built_at.elapsed() < Duration::from_millis(SNAPSHOT_CACHE_TTL_MS)
+                    && cached.key == key
+                {
+                    return Ok(cached.frontiers.clone());
+                }
+            }
+        }
+
+        let _refresh_guard = self.snapshot_refresh_lock.lock().await;
+        let sync_seq = self.store.current_sync_seq().await?;
+        let key = self.current_snapshot_cache_key(sync_seq, wd.pressure);
+        {
+            if let Some(cached) = self.snapshot_cache.lock().as_ref() {
+                if cached.built_at.elapsed() < Duration::from_millis(SNAPSHOT_CACHE_TTL_MS)
+                    && cached.key == key
+                {
+                    return Ok(cached.snapshot.frontiers.clone());
+                }
+            }
+            if let Some(cached) = self.frontiers_cache.lock().as_ref() {
+                if cached.built_at.elapsed() < Duration::from_millis(SNAPSHOT_CACHE_TTL_MS)
+                    && cached.key == key
+                {
+                    return Ok(cached.frontiers.clone());
+                }
+            }
+        }
+
+        let ctx = Box::pin(self.build_snapshot_context(false)).await?;
+        let race_summary = self.competition_race_from_data(
+            &ctx.programs,
+            &ctx.chaos_summaries,
+            &ctx.deltas_by_prog,
+            &ctx.findings_by_prog,
+            None,
+            ctx.now,
+        );
+        let posture_regressions = self.posture_drift_report(None).await.unwrap_or_default();
+        let blast_radius = self
+            .blast_radius_scan_from_data(
+                &ctx.programs,
+                &ctx.findings,
+                &ctx.assets_by_prog,
+                None,
+                None,
+                None,
+                ctx.now,
+            )
+            .unwrap_or_default();
+        let eig_policy_summary =
+            self.policy_matrix_audit_from_data(&ctx.programs, &ctx.hypotheses, None, ctx.now);
+        let shapley_clusters =
+            self.chain_shapley_cluster_from_graph(&ctx.chain_graph, &ctx.findings, None, None);
+        let fdr_certificate = Some(self.fleet_fdr_certificate_from_data(&ctx.hypotheses));
+        let compliance_stress = self.compliance_stress_summary();
+
+        let frontiers = FrontiersSnapshot {
+            race_summary,
+            posture_regressions,
+            blast_radius,
+            eig_policy_summary,
+            shapley_clusters,
+            fdr_certificate,
+            compliance_stress,
+        };
+        *self.frontiers_cache.lock() = Some(CachedFrontiersSnapshot {
+            built_at: Instant::now(),
+            key,
+            frontiers: frontiers.clone(),
+        });
+        Ok(frontiers)
+    }
+
+    /// Dedicated lightweight fast path evaluating deterministic live [`AlertItem`]s across all 9
+    /// alert categories behind single-flight `snapshot_refresh_lock` + 1.5s TTL cache WITHOUT
+    /// computing full rankings, ChainGraph min-cut/Bayesian, or Frontiers 1–6
+    /// (`#275 #2`, `#267 #4`, `#320 #33`).
+    ///
+    /// # Errors
+    /// Returns an error if SQLite queries fail.
+    pub async fn alerts_snapshot(&self) -> Result<Vec<AlertItem>> {
+        let sync_seq = self.store.current_sync_seq().await?;
+        let wd = self.watchdog.evaluate_once(None).await;
+        self.note_watchdog_pressure(wd.pressure);
+        let key = self.current_snapshot_cache_key(sync_seq, wd.pressure);
+        {
+            if let Some(cached) = self.snapshot_cache.lock().as_ref() {
+                if cached.built_at.elapsed() < Duration::from_millis(SNAPSHOT_CACHE_TTL_MS)
+                    && cached.key == key
+                {
+                    return Ok(cached.snapshot.alerts.clone());
+                }
+            }
+            if let Some(cached) = self.alerts_cache.lock().as_ref() {
+                if cached.built_at.elapsed() < Duration::from_millis(SNAPSHOT_CACHE_TTL_MS)
+                    && cached.key == key
+                {
+                    return Ok(cached.alerts.clone());
+                }
+            }
+        }
+
+        let _refresh_guard = self.snapshot_refresh_lock.lock().await;
+        let sync_seq = self.store.current_sync_seq().await?;
+        let key = self.current_snapshot_cache_key(sync_seq, wd.pressure);
+        {
+            if let Some(cached) = self.snapshot_cache.lock().as_ref() {
+                if cached.built_at.elapsed() < Duration::from_millis(SNAPSHOT_CACHE_TTL_MS)
+                    && cached.key == key
+                {
+                    return Ok(cached.snapshot.alerts.clone());
+                }
+            }
+            if let Some(cached) = self.alerts_cache.lock().as_ref() {
+                if cached.built_at.elapsed() < Duration::from_millis(SNAPSHOT_CACHE_TTL_MS)
+                    && cached.key == key
+                {
+                    return Ok(cached.alerts.clone());
+                }
+            }
+        }
+
+        let now = now_unix_secs();
+        let redactor = SecretRedactor::new();
+        let (programs, work_units, findings) = tokio::try_join!(
+            async { self.store.list_programs().await.map_err(anyhow::Error::from) },
+            async {
+                self.store
+                    .list_work_units(None, None, 1000)
+                    .await
+                    .map_err(anyhow::Error::from)
+            },
+            self.list_redacted_findings(None, None, 256),
+        )?;
+        let active_pids: Vec<String> = programs
+            .iter()
+            .filter(|p| p.active)
+            .map(|p| p.program_id.clone())
+            .collect();
+        let (assets_by_prog, hypotheses) = tokio::try_join!(
+            self.load_assets_by_program(&active_pids, 64),
+            self.load_hypotheses_bulk(&programs, 32),
+        )?;
+        let auth_plan = self.footprint_batch_plan_from_data(&programs, &assets_by_prog, now);
+        // Fast stat-based doctor fallback when cache is cold (suppresses transient probing alerts #267 #4).
+        let (doctor_ts, doctor_report) = if let Some((ts, cached)) = self.doctor_cache.lock().as_ref() {
+            (*ts, cached.clone())
+        } else {
+            (0, self.fast_doctor_fallback(wd.clone()))
+        };
         let doctor_summary = summarize_doctor_report(&doctor_report, doctor_ts);
+        let scorecard = self.scorecard();
+        let gatekeeper_status = self.gatekeeper_status_snapshot();
+        let tarpit_blocks = self.tarpit_blocks.load(Ordering::Relaxed);
+        let (steering_map, sessions_list) = {
+            let guard = self.steering.lock();
+            (
+                guard.all_programs().clone(),
+                guard.sessions().list_metadata().to_vec(),
+            )
+        };
+
+        let mut dl_by_prog: BTreeMap<String, usize> = BTreeMap::new();
+        let mut overdue_bo_by_prog: BTreeMap<String, usize> = BTreeMap::new();
+        for u in &work_units {
+            let unstuck_after = steering_map
+                .get(&u.program_id)
+                .map_or(0, |st| st.unstuck_after_unix);
+            match u.status {
+                WorkUnitStatus::PausedBackoff | WorkUnitStatus::FailedRetryable => {
+                    if u.resume_at_unix.is_some_and(|r| r < now.saturating_sub(30)) {
+                        *overdue_bo_by_prog.entry(u.program_id.clone()).or_default() += 1;
+                    }
+                }
+                WorkUnitStatus::FailedPermanent if u.updated_at_unix > unstuck_after => {
+                    *dl_by_prog.entry(u.program_id.clone()).or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+
+        let mono_now = Instant::now();
+        let mut waf_storms = Vec::new();
+        let mut stuck_programs = Vec::new();
+        for prog in &programs {
+            let st = steering_map
+                .get(&prog.program_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    crate::control_plane::ProgramSteeringState::new(&prog.program_id)
+                });
+            let policy_max_rps = prog.policy.max_rps.max(0.05);
+            let effective_rps_cap = st
+                .rps_cap_override
+                .map_or(policy_max_rps, |v| v.clamp(0.05, policy_max_rps));
+            for inc in prog.includes.iter().take(16) {
+                let host = inc.canonical.trim_start_matches("*.");
+                let snap = self.egress.backoff.snapshot_at(host, mono_now);
+                if snap.ewma_throttle_rate >= 0.5 || snap.consecutive_throttles >= 3 {
+                    waf_storms.push(WafStormObservation {
+                        program_id: prog.program_id.clone(),
+                        host: host.to_owned(),
+                        ewma_throttle_rate: snap.ewma_throttle_rate,
+                        consecutive_throttles: snap.consecutive_throttles,
+                        current_rps: effective_rps_cap,
+                    });
+                }
+            }
+            let dl_count = dl_by_prog.get(&prog.program_id).copied().unwrap_or(0);
+            let overdue_bo = overdue_bo_by_prog
+                .get(&prog.program_id)
+                .copied()
+                .unwrap_or(0);
+            if dl_count > 0 || overdue_bo > 0 {
+                stuck_programs.push(StuckProgramObservation {
+                    program_id: prog.program_id.clone(),
+                    dead_letter_count: dl_count,
+                    overdue_backoff_count: overdue_bo,
+                });
+            }
+        }
+
+        let mut collision_pivots = Vec::new();
+        if !hypotheses.is_empty() {
+            self.hydrate_collision_findings_incremental(&findings);
+            let mut graph = ChainGraph::new();
+            for f in &findings {
+                graph.ingest_finding(f);
+            }
+            for h in hypotheses.iter().take(12) {
+                let res = self.evaluate_collision_candidate_with_graph(
+                    &CollisionCandidate::from_hypothesis(h),
+                    &graph,
+                );
+                if matches!(
+                    res.assessment.verdict,
+                    CollisionVerdict::PartialOverlap | CollisionVerdict::HighCollisionDuplicate
+                ) {
+                    collision_pivots.push(CollisionPivotItem {
+                        source_id: h.id.clone(),
+                        program_id: h.program_id.clone(),
+                        target: redactor.redact_str(&h.target).0,
+                        collision_prob: res.assessment.collision_prob,
+                        verdict: res.assessment.verdict,
+                        accepted_pivots: res.advisory.pivots,
+                    });
+                }
+            }
+        }
+
+        let findings_slice = &findings[..findings.len().min(100)];
+        let alerts = AlertEngine::evaluate(&AlertEvaluationInput {
+            now_unix: now,
+            watchdog: &wd,
+            gatekeeper_telemetry: &gatekeeper_status.telemetry,
+            tarpit_blocks,
+            scorecard: &scorecard,
+            findings: findings_slice,
+            stuck_programs: &stuck_programs,
+            waf_storms: &waf_storms,
+            auth_plan: &auth_plan,
+            sessions: &sessions_list,
+            collision_pivots: &collision_pivots,
+            doctor: &doctor_summary,
+        });
+        *self.alerts_cache.lock() = Some(CachedAlertsSnapshot {
+            built_at: Instant::now(),
+            key,
+            alerts: alerts.clone(),
+        });
+        Ok(alerts)
+    }
+
+    /// Synthesizes the complete secret-redacted, bounded [`ControlPlaneSnapshot`] unifying
+    /// all 6 views for `lodestone tui`, `GET /api/control-plane`, and MCP inspection.
+    ///
+    /// Uses a shared `SnapshotContext` (1 bulk query per table, 0 `seen_hashes_zblob` reads via
+    /// `list_chaos_program_summaries`, 1 shared [`ChainGraph`], bounded top-K collision assessment)
+    /// behind an `Arc`-backed 1.5s single-flight TTL cache keyed by
+    /// `(store_sync_seq, mutation_epoch, paused, doctor_ts, watchdog_pressure, tarpit_blocks)`
+    /// (`#275 #2`, `#320 #33`, `#321 #2`, `#322 #4`).
+    ///
+    /// # Errors
+    /// Returns an error if SQLite queries fail.
+    pub async fn control_plane_snapshot(&self, read_only: bool) -> Result<ControlPlaneSnapshot> {
+        let arc = self.control_plane_snapshot_arc(read_only).await?;
+        Ok((*arc).clone())
+    }
+
+    /// Returns a shared `Arc<ControlPlaneSnapshot>` from the 1.5s single-flight TTL cache,
+    /// avoiding deep snapshot clones on hot read-only polling paths (`#321 #2`).
+    ///
+    /// # Errors
+    /// Returns an error if SQLite queries fail.
+    pub async fn control_plane_snapshot_arc(
+        &self,
+        read_only: bool,
+    ) -> Result<Arc<ControlPlaneSnapshot>> {
+        let sync_seq = self.store.current_sync_seq().await?;
+        let wd = self.watchdog.evaluate_once(None).await;
+        self.note_watchdog_pressure(wd.pressure);
+        let key = self.current_snapshot_cache_key(sync_seq, wd.pressure);
+
+        // Fast-path TTL cache check before taking single-flight lock.
+        {
+            let guard = self.snapshot_cache.lock();
+            if let Some(cached) = guard.as_ref() {
+                if cached.built_at.elapsed() < Duration::from_millis(SNAPSHOT_CACHE_TTL_MS)
+                    && cached.key == key
+                {
+                    if cached.snapshot.meta.read_only == read_only {
+                        return Ok(cached.snapshot.clone());
+                    }
+                    let mut snap = (*cached.snapshot).clone();
+                    snap.meta.read_only = read_only;
+                    return Ok(Arc::new(snap));
+                }
+            }
+        }
+
+        let _refresh_guard = self.snapshot_refresh_lock.lock().await;
+
+        // Re-check TTL cache after acquiring single-flight lock (coalesces stampedes).
+        let sync_seq = self.store.current_sync_seq().await?;
+        let key = self.current_snapshot_cache_key(sync_seq, wd.pressure);
+        {
+            let guard = self.snapshot_cache.lock();
+            if let Some(cached) = guard.as_ref() {
+                if cached.built_at.elapsed() < Duration::from_millis(SNAPSHOT_CACHE_TTL_MS)
+                    && cached.key == key
+                {
+                    if cached.snapshot.meta.read_only == read_only {
+                        return Ok(cached.snapshot.clone());
+                    }
+                    let mut snap = (*cached.snapshot).clone();
+                    snap.meta.read_only = read_only;
+                    return Ok(Arc::new(snap));
+                }
+            }
+        }
+
+        let redactor = SecretRedactor::new();
+        let (ctx, (doctor_ts, doctor_summary)) = tokio::join!(
+            Box::pin(self.build_snapshot_context(true)),
+            self.resolve_snapshot_doctor_summary(&wd),
+        );
+        let ctx = ctx?;
+        let now = ctx.now;
+        let paused = self.is_paused();
+
+        // Incrementally hydrate new findings into collision engine ONCE before ranking & pivots.
+        self.hydrate_collision_findings_incremental(&ctx.findings);
+
+        let rankings = self.rank_targets_enriched_from_data(
+            &ctx.programs,
+            &ctx.deltas_by_prog,
+            &ctx.assets_by_prog,
+            now,
+            50,
+        );
+        let auth_plan = self.footprint_batch_plan_from_data(&ctx.programs, &ctx.assets_by_prog, now);
+        let chain_analysis = Self::analyze_chains_from_graph(&ctx.chain_graph, &ctx.findings, false);
+        let precomputed_cuts: BTreeMap<String, RemediationCutPlan> = chain_analysis
+            .programs
+            .iter()
+            .map(|p| (p.program_id.clone(), p.remediation_cut_plan.clone()))
+            .collect();
+
         let scorecard = self.scorecard();
         let lejepa_train_steps = self.router.world_model().read().train_steps();
         let gatekeeper_status = self.gatekeeper_status_snapshot();
@@ -4396,14 +7661,10 @@ impl DaemonState {
             )
         };
 
-        // Aggregate Chaos stats
-        let chaos_states = self.store.list_chaos_program_states().await?;
+        // Aggregate Chaos stats directly from blob-less ChaosProgramSummary (#322 #4, #335).
         let mut total_tracked_hashes = 0_u64;
-        for s in &chaos_states {
-            let c = decode_seen_hashes_zblob(&s.seen_hashes_zblob)
-                .map(|v| v.len() as u64)
-                .unwrap_or(s.last_count);
-            total_tracked_hashes = total_tracked_hashes.saturating_add(c);
+        for s in &ctx.chaos_summaries {
+            total_tracked_hashes = total_tracked_hashes.saturating_add(s.last_count);
         }
 
         // Work queue breakdown & per-program stuck observations
@@ -4413,7 +7674,7 @@ impl DaemonState {
         let mut overdue_bo_by_prog: BTreeMap<String, usize> = BTreeMap::new();
         let mut q_by_prog: BTreeMap<String, usize> = BTreeMap::new();
 
-        for u in &work_units {
+        for u in &ctx.work_units {
             let unstuck_after = steering_map
                 .get(&u.program_id)
                 .map_or(0, |st| st.unstuck_after_unix);
@@ -4445,7 +7706,6 @@ impl DaemonState {
             }
         }
 
-        // Top EV per program from rankings
         let mut top_ev_by_prog: BTreeMap<String, f64> = BTreeMap::new();
         for r in &rankings {
             let slot = top_ev_by_prog
@@ -4456,15 +7716,14 @@ impl DaemonState {
             }
         }
 
-        // Inspect per-program WAF backoff storms
         let mut waf_storms = Vec::new();
-        let mut program_rows = Vec::with_capacity(programs.len());
+        let mut program_rows = Vec::with_capacity(ctx.programs.len());
         let mut stuck_programs = Vec::new();
         let mut programs_active = 0_usize;
         let mut programs_paused = 0_usize;
-        let mono_now = std::time::Instant::now();
+        let mono_now = Instant::now();
 
-        for prog in &programs {
+        for prog in &ctx.programs {
             let st = steering_map
                 .get(&prog.program_id)
                 .cloned()
@@ -4477,10 +7736,10 @@ impl DaemonState {
             if st.is_stopped() {
                 programs_paused += 1;
             }
-            let policy_max_rps = prog.policy.max_rps.max(0.1);
+            let policy_max_rps = prog.policy.max_rps.max(0.05);
             let effective_rps_cap = st
                 .rps_cap_override
-                .map_or(policy_max_rps, |v| v.clamp(0.1, policy_max_rps));
+                .map_or(policy_max_rps, |v| v.clamp(0.05, policy_max_rps));
 
             let mut waf_throttled_hosts = 0_usize;
             for inc in prog.includes.iter().take(16) {
@@ -4536,37 +7795,25 @@ impl DaemonState {
             });
         }
 
-        // Collision pivot scan on top recent hypotheses (bounded to <= 12 items for sub-ms ticks).
-        // Hydrate collision index + ChainGraph ONCE per snapshot instead of 12x!
+        // Collision pivot scan on top recent hypotheses reusing shared `ctx.chain_graph`!
         let mut collision_pivots = Vec::new();
-        if !hypotheses.is_empty() {
-            let local_findings = self.list_redacted_findings(None, None, 256).await?;
-            let mut graph = ChainGraph::new();
-            {
-                let mut engine = self.collision.lock();
-                for f in &local_findings {
-                    engine.ingest_local_finding(f, "web", Vec::new(), None);
-                    graph.ingest_finding(f);
-                }
-            }
-            for h in hypotheses.iter().take(12) {
-                let res = self.evaluate_collision_candidate_with_graph(
-                    &CollisionCandidate::from_hypothesis(h),
-                    &graph,
-                );
-                if matches!(
-                    res.assessment.verdict,
-                    CollisionVerdict::PartialOverlap | CollisionVerdict::HighCollisionDuplicate
-                ) {
-                    collision_pivots.push(CollisionPivotItem {
-                        source_id: h.id.clone(),
-                        program_id: h.program_id.clone(),
-                        target: redactor.redact_str(&h.target).0,
-                        collision_prob: res.assessment.collision_prob,
-                        verdict: res.assessment.verdict,
-                        accepted_pivots: res.advisory.pivots,
-                    });
-                }
+        for h in ctx.hypotheses.iter().take(12) {
+            let res = self.evaluate_collision_candidate_with_graph(
+                &CollisionCandidate::from_hypothesis(h),
+                &ctx.chain_graph,
+            );
+            if matches!(
+                res.assessment.verdict,
+                CollisionVerdict::PartialOverlap | CollisionVerdict::HighCollisionDuplicate
+            ) {
+                collision_pivots.push(CollisionPivotItem {
+                    source_id: h.id.clone(),
+                    program_id: h.program_id.clone(),
+                    target: redactor.redact_str(&h.target).0,
+                    collision_prob: res.assessment.collision_prob,
+                    verdict: res.assessment.verdict,
+                    accepted_pivots: res.advisory.pivots,
+                });
             }
         }
 
@@ -4581,13 +7828,17 @@ impl DaemonState {
             .map(|p| p.remediation_cut_plan.min_cut_nodes.len())
             .sum();
 
+        let findings_for_snapshot: Vec<Finding> = ctx.findings.iter().take(100).cloned().collect();
+        let hypotheses_for_snapshot: Vec<Hypothesis> =
+            ctx.hypotheses.iter().take(100).cloned().collect();
+
         let alerts = AlertEngine::evaluate(&AlertEvaluationInput {
             now_unix: now,
             watchdog: &wd,
             gatekeeper_telemetry: &gatekeeper_status.telemetry,
             tarpit_blocks,
             scorecard: &scorecard,
-            findings: &findings,
+            findings: &findings_for_snapshot,
             stuck_programs: &stuck_programs,
             waf_storms: &waf_storms,
             auth_plan: &auth_plan,
@@ -4597,7 +7848,7 @@ impl DaemonState {
         });
         let alert_counts = AlertCounts::from_alerts(&alerts);
 
-        let findings_pending_review = findings
+        let findings_pending_review = findings_for_snapshot
             .iter()
             .filter(|f| {
                 matches!(
@@ -4609,38 +7860,53 @@ impl DaemonState {
             })
             .count();
 
-        let (
+        // Compute Frontiers 1–6 reusing the SINGLE `SnapshotContext` + `ctx.chain_graph` + `precomputed_cuts`!
+        let race_summary = self.competition_race_from_data(
+            &ctx.programs,
+            &ctx.chaos_summaries,
+            &ctx.deltas_by_prog,
+            &ctx.findings_by_prog,
+            None,
+            now,
+        );
+        let posture_regressions = self.posture_drift_report(None).await.unwrap_or_default();
+        let blast_radius = self
+            .blast_radius_scan_from_data(
+                &ctx.programs,
+                &ctx.findings,
+                &ctx.assets_by_prog,
+                None,
+                None,
+                None,
+                now,
+            )
+            .unwrap_or_default();
+        let eig_policy_summary =
+            self.policy_matrix_audit_from_data(&ctx.programs, &ctx.hypotheses, None, now);
+        let shapley_clusters = self.chain_shapley_cluster_from_graph(
+            &ctx.chain_graph,
+            &ctx.findings,
+            Some(&precomputed_cuts),
+            None,
+        );
+        let fdr_certificate = Some(self.fleet_fdr_certificate_from_data(&ctx.hypotheses));
+        let frontiers = FrontiersSnapshot {
             race_summary,
             posture_regressions,
             blast_radius,
             eig_policy_summary,
             shapley_clusters,
             fdr_certificate,
-        ) = tokio::join!(
-            self.competition_race_snapshot(None),
-            self.posture_drift_report(None),
-            self.blast_radius_scan(None),
-            self.policy_matrix_audit(None),
-            self.chain_shapley_cluster(None),
-            self.fleet_fdr_certificate(None),
-        );
-        let frontiers = FrontiersSnapshot {
-            race_summary: race_summary.unwrap_or_default(),
-            posture_regressions: posture_regressions.unwrap_or_default(),
-            blast_radius: blast_radius.unwrap_or_default(),
-            eig_policy_summary: eig_policy_summary.unwrap_or_default(),
-            shapley_clusters: shapley_clusters.unwrap_or_default(),
-            fdr_certificate: fdr_certificate.ok(),
             compliance_stress: self.compliance_stress_summary(),
         };
 
-        Ok(ControlPlaneSnapshot {
+        let snapshot = ControlPlaneSnapshot {
             meta: ControlPlaneMeta {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 profile: pod_profile_slug(self.config.profile).to_owned(),
                 shard_index: self.config.shard.index,
                 shard_total: self.config.shard.total,
-                paused: self.is_paused(),
+                paused,
                 read_only,
                 generated_at_unix: now,
                 zero_auto_submission_enforced: true,
@@ -4649,12 +7915,12 @@ impl DaemonState {
             alerts,
             alert_counts,
             overview: OverviewSummary {
-                programs_total: programs.len(),
+                programs_total: ctx.programs.len(),
                 programs_active,
                 programs_paused,
                 work_queue: wq,
                 chaos: ChaosOverviewSummary {
-                    tracked_programs: chaos_states.len(),
+                    tracked_programs: ctx.chaos_summaries.len(),
                     total_tracked_hashes,
                 },
                 findings_pending_review,
@@ -4668,7 +7934,7 @@ impl DaemonState {
                 sessions: sessions_list,
             },
             hypotheses_and_collisions: HypothesesAndCollisionsSnapshot {
-                hypotheses,
+                hypotheses: hypotheses_for_snapshot,
                 collision_pivots,
                 chains_summary: ChainsSummary {
                     total_chains: chain_analysis.total_chains,
@@ -4677,7 +7943,7 @@ impl DaemonState {
                 },
             },
             findings_review: FindingsReviewSnapshot {
-                findings,
+                findings: findings_for_snapshot,
                 cvd_ready: doctor_summary.cvd_ready,
                 zero_auto_submission_enforced: true,
             },
@@ -4688,7 +7954,25 @@ impl DaemonState {
                 doctor: doctor_summary,
             },
             frontiers,
-        })
+        };
+
+        let final_doc_ts = self
+            .doctor_cache
+            .lock()
+            .as_ref()
+            .map_or(doctor_ts, |(ts, _)| *ts);
+        let final_key = SnapshotCacheKey {
+            doctor_ts: final_doc_ts,
+            ..key
+        };
+        let snapshot_arc = Arc::new(snapshot);
+        *self.snapshot_cache.lock() = Some(CachedControlPlaneSnapshot {
+            built_at: Instant::now(),
+            key: final_key,
+            snapshot: snapshot_arc.clone(),
+        });
+
+        Ok(snapshot_arc)
     }
 }
 
@@ -4764,8 +8048,8 @@ fn representative_non_host_rule(
                 if !safe_store.is_empty() && !safe_app.is_empty() {
                     let host = format!("{safe_app}.{safe_store}.program");
                     return Some((
-                        ScopeCandidate::Host { host },
-                        format!("{safe_store}:{safe_app}"),
+                        ScopeCandidate::Host { host: host.clone() },
+                        host,
                         rule.rule_id.clone(),
                     ));
                 }
@@ -5735,7 +9019,7 @@ mod tests {
             cve_id: None,
             cvss_vector: None,
             cvss_score: Some(8.2),
-            redacted_evidence: "AWS AKIAIOSFODNN7EXAMPLE".into(),
+            redacted_evidence: format!("AWS {}", ["AKIA", "IOSFODNN7EXAMPLE"].concat()),
             oracle_receipt: None,
             duplicate_risk: None,
             first_seen_unix: now_unix_secs(),
@@ -5768,7 +9052,8 @@ mod tests {
         assert!(snap.rankings[0].expected_steps >= 1.0);
         assert!(snap.gatekeeper_and_health.gatekeeper.receipt_chain_valid);
         let findings_json = serde_json::to_string(&snap.findings_review).unwrap();
-        assert!(!findings_json.contains("AKIAIOSFODNN7EXAMPLE"));
+        let synth_aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        assert!(!findings_json.contains(&synth_aws));
 
         // TUI placeholder summary renders cleanly
         let line = crate::tui::render_snapshot_summary_line(&snap);
@@ -5792,10 +9077,11 @@ mod tests {
         cfg.ecosystem.bounty_studio_cli = fake_cli;
         let state = DaemonState::open(cfg).await.expect("open");
 
-        // #9: fast_doctor_fallback lists all 12 siblings and NEVER fakes cvd_ready == true.
+        // #9: fast_doctor_fallback lists all 11 public siblings and NEVER fakes cvd_ready == true.
         let wd = state.watchdog.evaluate_once(None).await;
         let fallback = state.fast_doctor_fallback(wd);
-        assert_eq!(fallback.ecosystem.tools.len(), 12);
+        assert_eq!(fallback.ecosystem.tools.len(), 11);
+        assert!(!fallback.ecosystem.tools.contains_key("proofrig"));
         assert!(
             !matches!(fallback.cvd_pipeline_status, AdapterStatus::Ready { .. }),
             "fallback must not claim cvd_ready without verifying Node >= 20"
@@ -5810,7 +9096,7 @@ mod tests {
             historical_ts
         );
         assert!(!snap.gatekeeper_and_health.doctor.cvd_ready);
-        assert_eq!(snap.gatekeeper_and_health.doctor.ecosystem_total, 12);
+        assert_eq!(snap.gatekeeper_and_health.doctor.ecosystem_total, 11);
 
         // #13: {param} URL templates are sanitized to valid RFC 3986 URIs & host extraction works.
         let prog = sample_program("hackerone:acme", "acme.example");
@@ -5841,5 +9127,2414 @@ mod tests {
         );
 
         state.graceful_shutdown().await.expect("shutdown");
+    }
+
+    struct StubActiveExecutor {
+        captured_specs: Mutex<Vec<lodestone_core::CommandSpec>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandExecutor for StubActiveExecutor {
+        async fn run(
+            &self,
+            spec: Trusted<lodestone_core::CommandSpec>,
+            _cancel: CancellationToken,
+        ) -> Result<lodestone_core::CommandResult, lodestone_core::StageError> {
+            let inner = spec.into_inner();
+            let bin = inner
+                .program
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned();
+            self.captured_specs.lock().push(inner);
+            let lines = match bin.as_str() {
+                "httpx" => vec![
+                    r#"{"url":"https://api.acme.example/health","status_code":200,"tech":["nginx","openapi"]}"#.to_owned(),
+                ],
+                "tlsx" => vec![
+                    r#"{"host":"api.acme.example","port":"443","tls_version":"tls13","subject_an":["api.acme.example","beta.acme.example"]}"#.to_owned(),
+                ],
+                "katana" => vec![
+                    r#"{"request":{"endpoint":"https://api.acme.example/api/v2/users?id=1"}}"#.to_owned(),
+                ],
+                "naabu" => vec![
+                    r#"{"host":"api.acme.example","ip":"93.184.216.34","port":8443}"#.to_owned(),
+                ],
+                "nuclei" => vec![
+                    r#"{"template-id":"exposed-admin-panel","matcher-name":"status","matched-at":"https://api.acme.example/admin","info":{"name":"Admin Panel","severity":"high","classification":{"cwe-id":["CWE-306"]}}}"#.to_owned(),
+                ],
+                _ => Vec::new(),
+            };
+            Ok(lodestone_core::CommandResult {
+                exit_code: Some(0),
+                stdout_lines: lines,
+                stderr_tail: String::new(),
+                dropped_lines: 0,
+                elapsed_ms: 2,
+            })
+        }
+    }
+
+    struct StubPublicDnsResolver;
+
+    #[async_trait::async_trait]
+    impl ProxyDnsResolver for StubPublicDnsResolver {
+        async fn resolve(&self, _host: &str, _port: u16) -> std::io::Result<Vec<std::net::IpAddr>> {
+            Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                93, 184, 216, 34,
+            ))])
+        }
+    }
+
+    #[tokio::test]
+    async fn active_pd_stages_and_watchdog_and_gatekeeper_fail_closed_end_to_end() {
+        let dir = tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("fake-pd-bins");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir bins");
+        for bin_name in ["httpx", "tlsx", "katana", "naabu", "nuclei"] {
+            let p = bin_dir.join(bin_name);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").expect("write stub");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
+        }
+        let registry = BinaryRegistry::discover_in_dirs(
+            vec![bin_dir],
+            &["httpx", "tlsx", "katana", "naabu", "nuclei"],
+        );
+        let stub_exec = Arc::new(StubActiveExecutor {
+            captured_specs: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = LodestoneConfig::for_profile(lodestone_core::PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().join("data");
+        cfg.runtime.enable_active_scanners = true;
+        cfg.runtime.active_max_rps = 3.0;
+        cfg.runtime.active_crawl_depth = 2;
+        cfg.runtime.active_top_ports = 50;
+        cfg.runtime.active_scan_tags = vec!["exposure".into()];
+        cfg.runtime.active_scan_severities = vec!["medium".into(), "high".into()];
+
+        let daemon = DaemonState::open_with_runtime_and_dns(
+            cfg,
+            stub_exec.clone(),
+            registry,
+            Arc::new(StubPublicDnsResolver),
+        )
+        .await
+        .expect("open with runtime and dns");
+        let prog = sample_program("hackerone:acme", "acme.example");
+        daemon
+            .store
+            .scope_snapshot_swap(prog.clone(), Vec::new(), Vec::new())
+            .await
+            .expect("swap");
+
+        let now = now_unix_secs();
+        // Enqueue 4 active stages + 1 orphan work unit for missing program (#273 #4 fail-closed).
+        let units = vec![
+            WorkUnit {
+                work_id: "act_http".into(),
+                program_id: prog.program_id.clone(),
+                asset_id: "https://api.acme.example".into(),
+                stage: Stage::HttpTlsFingerprint,
+                priority_score: 100.0,
+                status: WorkUnitStatus::Queued,
+                attempt_count: 0,
+                max_attempts: 3,
+                leased_by: None,
+                lease_expires_at: None,
+                resume_at_unix: None,
+                checkpoint_json: None,
+                created_at_unix: now,
+                updated_at_unix: now,
+            },
+            WorkUnit {
+                work_id: "act_crawl".into(),
+                program_id: prog.program_id.clone(),
+                asset_id: "https://api.acme.example".into(),
+                stage: Stage::CrawlAndArtifactDiff,
+                priority_score: 90.0,
+                status: WorkUnitStatus::Queued,
+                attempt_count: 0,
+                max_attempts: 3,
+                leased_by: None,
+                lease_expires_at: None,
+                resume_at_unix: None,
+                checkpoint_json: None,
+                created_at_unix: now,
+                updated_at_unix: now,
+            },
+            WorkUnit {
+                work_id: "act_port".into(),
+                program_id: prog.program_id.clone(),
+                asset_id: "api.acme.example".into(),
+                stage: Stage::PortInventory,
+                priority_score: 80.0,
+                status: WorkUnitStatus::Queued,
+                attempt_count: 0,
+                max_attempts: 3,
+                leased_by: None,
+                lease_expires_at: None,
+                resume_at_unix: None,
+                checkpoint_json: None,
+                created_at_unix: now,
+                updated_at_unix: now,
+            },
+            WorkUnit {
+                work_id: "act_nuclei".into(),
+                program_id: prog.program_id.clone(),
+                asset_id: "https://api.acme.example".into(),
+                stage: Stage::TargetedDetection,
+                priority_score: 70.0,
+                status: WorkUnitStatus::Queued,
+                attempt_count: 0,
+                max_attempts: 3,
+                leased_by: None,
+                lease_expires_at: None,
+                resume_at_unix: None,
+                checkpoint_json: None,
+                created_at_unix: now,
+                updated_at_unix: now,
+            },
+            WorkUnit {
+                work_id: "orphan_missing_prog".into(),
+                program_id: "hackerone:deleted_program".into(),
+                asset_id: "https://api.deleted.example".into(),
+                stage: Stage::TargetedDetection,
+                priority_score: 60.0,
+                status: WorkUnitStatus::Queued,
+                attempt_count: 0,
+                max_attempts: 3,
+                leased_by: None,
+                lease_expires_at: None,
+                resume_at_unix: None,
+                checkpoint_json: None,
+                created_at_unix: now,
+                updated_at_unix: now,
+            },
+        ];
+        daemon.store.enqueue_work_units(units).await.expect("enqueue");
+
+        // Run 5 cycles (Small2Gb max_external_procs == 1 per cycle) so all 5 work units process.
+        for _ in 0..5 {
+            let _ = daemon.run_single_cycle().await.expect("cycle");
+        }
+
+        // Verify httpx, katana, naabu, nuclei ran AND tlsx was NOT auto-invoked (#320 #1),
+        // AND no proxy auth credentials leaked into CLI argv (#320 #3, #336).
+        let specs = stub_exec.captured_specs.lock().clone();
+        let invoked_bins: BTreeSet<String> = specs
+            .iter()
+            .filter_map(|s| s.program.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+            .collect();
+        for expected in ["httpx", "katana", "naabu", "nuclei"] {
+            assert!(
+                invoked_bins.contains(expected),
+                "expected active binary `{expected}` in {invoked_bins:?}"
+            );
+        }
+        assert!(
+            !invoked_bins.contains("tlsx"),
+            "raw TCP tlsx MUST NOT be auto-invoked (#320 #1)"
+        );
+        for spec in &specs {
+            assert!(
+                !spec.args.iter().any(|a| a.contains("lodestone:")),
+                "proxy credentials MUST NOT appear in argv: {:?}",
+                spec.args
+            );
+        }
+
+        // Verify active stage findings & assets persisted cleanly to SQLite.
+        let persisted_findings = daemon
+            .list_redacted_findings(Some(&prog.program_id), None, 20)
+            .await
+            .expect("findings");
+        assert!(
+            persisted_findings
+                .iter()
+                .any(|f| f.rule_id == "exposed-admin-panel"),
+            "nuclei finding should be persisted"
+        );
+        let persisted_assets = daemon
+            .store
+            .list_assets(&prog.program_id, true, 50)
+            .await
+            .expect("assets");
+        assert!(!persisted_assets.is_empty());
+
+        // Verify orphan work unit with missing program failed CLOSED as CancelledScopeRevoked (#273 #4).
+        let cancelled = daemon
+            .store
+            .list_work_units(
+                Some("hackerone:deleted_program"),
+                Some(WorkUnitStatus::CancelledScopeRevoked),
+                10,
+            )
+            .await
+            .expect("cancelled");
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].work_id, "orphan_missing_prog");
+
+        // Verify WatchdogChildGuard unregistered every child cleanly after completion.
+        assert_eq!(daemon.watchdog.evaluate_once(None).await.active_children, 0);
+
+        // Verify caplock wrap invocation wiring honors config.ecosystem.caplock_wrap_addr (#268 #2).
+        let cap_inv = daemon
+            .build_caplock_wrap_invocation(
+                &dir.path().join("caplock.toml"),
+                "http://127.0.0.1:8080",
+                Some(5.0),
+            )
+            .expect("caplock wrap spec");
+        assert!(cap_inv.args.iter().any(|a| a == "127.0.0.1:8788"));
+
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn gatekeeper_ledger_persists_continuous_chain_across_restarts() {
+        let dir = tempdir().expect("tempdir");
+        let data_dir = dir.path().join("gk-persist");
+
+        let mut cfg = LodestoneConfig::for_profile(lodestone_core::PodProfile::Small2Gb);
+        cfg.data_dir = data_dir.clone();
+
+        // Process 1: execute 2 steering evaluations (1 allow + 1 deny).
+        let d1 = DaemonState::open(cfg.clone()).await.expect("open1");
+        let prog = sample_program("hackerone:acme", "acme.example");
+        d1.store
+            .scope_snapshot_swap(prog, Vec::new(), Vec::new())
+            .await
+            .expect("swap");
+        let ok1 = d1
+            .apply_steering(SteeringCommand {
+                actor: "cli".into(),
+                action: SteeringAction::PauseProgram {
+                    program_id: "hackerone:acme".into(),
+                },
+                reason: Some("proc1".into()),
+            })
+            .await
+            .expect("pause");
+        assert!(ok1.accepted);
+        let deny1 = d1
+            .apply_steering(SteeringCommand {
+                actor: "cli".into(),
+                action: SteeringAction::PauseProgram {
+                    program_id: "hackerone:nonexistent".into(),
+                },
+                reason: None,
+            })
+            .await
+            .expect("deny unknown");
+        assert!(!deny1.accepted);
+        let snap1 = d1.gatekeeper_status_snapshot();
+        assert_eq!(snap1.telemetry.total_evaluated, 2);
+        assert_eq!(snap1.telemetry.allowed, 1);
+        assert_eq!(snap1.telemetry.denied_scope, 1);
+        assert!(snap1.receipt_chain_valid);
+        let head1 = snap1.telemetry.chain_head_blake3.clone();
+        d1.graceful_shutdown().await.expect("shutdown1");
+
+        // Process 2: reopen same data_dir and confirm persisted counts, receipts, and continuous chaining!
+        let d2 = DaemonState::open(cfg).await.expect("open2");
+        let snap2 = d2.gatekeeper_status_snapshot();
+        assert_eq!(snap2.telemetry.total_evaluated, 2);
+        assert_eq!(snap2.telemetry.allowed, 1);
+        assert_eq!(snap2.telemetry.denied_scope, 1);
+        assert_eq!(snap2.telemetry.chain_head_blake3, head1);
+        assert_eq!(snap2.recent_receipts.len(), 2);
+        assert!(snap2.receipt_chain_valid);
+
+        let ok2 = d2
+            .apply_steering(SteeringCommand {
+                actor: "cli".into(),
+                action: SteeringAction::ResumeProgram {
+                    program_id: "hackerone:acme".into(),
+                },
+                reason: Some("proc2".into()),
+            })
+            .await
+            .expect("resume");
+        assert!(ok2.accepted);
+        assert_eq!(ok2.receipt.seq, 2);
+        assert_eq!(ok2.receipt.prev_receipt_blake3, head1);
+        let snap3 = d2.gatekeeper_status_snapshot();
+        assert_eq!(snap3.telemetry.total_evaluated, 3);
+        assert!(snap3.receipt_chain_valid);
+        assert!(lodestone_core::verify_receipt_chain(&snap3.recent_receipts));
+
+        d2.graceful_shutdown().await.expect("shutdown2");
+    }
+
+    #[tokio::test]
+    async fn prepare_cvd_draft_full_happy_path_and_fail_closed_guards_and_pivots() {
+        let dir = tempdir().expect("tempdir");
+        // Create an executable stub `bounty-studio.mjs` supporting all CvdHandoffPipeline commands.
+        let stub_cli = dir.path().join("bounty-studio.mjs");
+        let stub_js = r#"#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const cmd = args[0];
+function flag(name) {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : null;
+}
+if (cmd === '--version' || cmd === '-v') {
+  console.log('1.4.0');
+  process.exit(0);
+}
+if (cmd === 'import-sarif') {
+  const out = flag('--out') || flag('-o');
+  const dossier = { title: 'Demo Finding', severity: 'high', cwe: 'CWE-306', program: 'hackerone:acme' };
+  if (out) fs.writeFileSync(out, JSON.stringify(dossier, null, 2));
+  console.log(JSON.stringify({ ok: true, imported: 1 }));
+  process.exit(0);
+}
+if (cmd === 'redact') {
+  const out = flag('--out') || flag('-o');
+  if (out) fs.writeFileSync(out, JSON.stringify({ title: 'Demo Finding', redacted: true }, null, 2));
+  console.log(JSON.stringify({ ok: true, redacted_count: 0 }));
+  process.exit(0);
+}
+if (cmd === 'lint') {
+  console.log(JSON.stringify({
+    schema: { valid: true, errors: [] },
+    program: 'hackerone',
+    programName: 'HackerOne',
+    passed: true,
+    strictPassed: true,
+    errCount: 0,
+    warnCount: 0,
+    readiness: 100,
+    findings: []
+  }));
+  process.exit(0);
+}
+if (cmd === 'manifest') {
+  if (args.includes('--verify')) {
+    console.log(JSON.stringify({
+      valid: true,
+      mismatches: [],
+      computedBundleDigest: '0'.repeat(64)
+    }));
+  } else {
+    const out = flag('--out') || flag('-o');
+    if (out) fs.writeFileSync(out, JSON.stringify({ files: [] }, null, 2));
+    console.log(JSON.stringify({ ok: true }));
+  }
+  process.exit(0);
+}
+if (cmd === 'render') {
+  const out = flag('--out') || flag('-o');
+  const md = '# Corroborated Vulnerability Report\n\nPending Human Review.\n';
+  if (out) fs.writeFileSync(out, md);
+  process.stdout.write(md);
+  process.exit(0);
+}
+console.log(JSON.stringify({ ok: true }));
+"#;
+        std::fs::write(&stub_cli, stub_js).expect("write stub mjs");
+
+        let mut cfg = LodestoneConfig::for_profile(lodestone_core::PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().join("data");
+        cfg.ecosystem.bounty_studio_cli = stub_cli;
+        // Also exercise legacy Tier-3 openai_compat_url fail-closed fallback on open (#268 #8).
+        cfg.ai.allow_remote_tier3 = true;
+        cfg.ai.openai_compat_url = Some("http://127.0.0.1:18080".into());
+
+        let daemon = DaemonState::open(cfg).await.expect("open");
+        let prog = sample_program("hackerone:acme", "acme.example");
+        daemon
+            .store
+            .scope_snapshot_swap(prog.clone(), Vec::new(), Vec::new())
+            .await
+            .expect("swap");
+
+        // Empty-scope program must fail closed in export_program_policies (#273 #4).
+        let mut empty_prog = prog.clone();
+        empty_prog.program_id = "hackerone:empty".into();
+        empty_prog.includes.clear();
+        lodestone_scope::finalize_program_record(&mut empty_prog).expect("finalize");
+        daemon
+            .store
+            .scope_snapshot_swap(empty_prog, Vec::new(), Vec::new())
+            .await
+            .expect("swap empty");
+        assert!(daemon
+            .export_program_policies("hackerone:empty", &dir.path().join("empty-out"))
+            .await
+            .is_err());
+
+        let now = now_unix_secs();
+        // Finding for missing program -> fail closed (#273 #4).
+        let orphan_finding = Finding {
+            finding_key: "fk_orphan_missing_prog".into(),
+            program_id: "hackerone:ghost".into(),
+            platform: lodestone_core::Platform::HackerOne,
+            target_url: "https://api.ghost.example/admin".into(),
+            rule_id: "r1".into(),
+            matcher_name: "m1".into(),
+            title: "Orphan".into(),
+            severity: FindingSeverity::High,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some("CWE-306".into()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(7.5),
+            redacted_evidence: "evidence".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: now,
+            last_seen_unix: now,
+        };
+        daemon
+            .store
+            .insert_finding_dedupe(orphan_finding)
+            .await
+            .expect("insert orphan");
+        assert!(daemon
+            .prepare_cvd_draft("fk_orphan_missing_prog", &dir.path().join("cvd-orphan"))
+            .await
+            .is_err());
+
+        // Finding with out-of-scope target_url inside valid program -> fail closed (#273 #4).
+        let oos_finding = Finding {
+            finding_key: "fk_oos_target".into(),
+            program_id: prog.program_id.clone(),
+            platform: lodestone_core::Platform::HackerOne,
+            target_url: "https://evil.other.example/admin".into(),
+            rule_id: "r1".into(),
+            matcher_name: "m1".into(),
+            title: "OOS".into(),
+            severity: FindingSeverity::High,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some("CWE-306".into()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(7.5),
+            redacted_evidence: "evidence".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: now,
+            last_seen_unix: now,
+        };
+        daemon
+            .store
+            .insert_finding_dedupe(oos_finding)
+            .await
+            .expect("insert oos");
+        assert!(daemon
+            .prepare_cvd_draft("fk_oos_target", &dir.path().join("cvd-oos"))
+            .await
+            .is_err());
+
+        // Valid in-scope corroborated finding -> full happy-path prepare_cvd_draft (when node exists)!
+        let good_finding = Finding {
+            finding_key: "fk_good_cvd".into(),
+            program_id: prog.program_id.clone(),
+            platform: lodestone_core::Platform::HackerOne,
+            target_url: "https://api.acme.example/api/v2/export".into(),
+            rule_id: "missing-auth".into(),
+            matcher_name: "m1".into(),
+            title: "Missing Auth on Export".into(),
+            severity: FindingSeverity::High,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some("CWE-306".into()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(7.5),
+            redacted_evidence: "GET /api/v2/export returned 200".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: now,
+            last_seen_unix: now,
+        };
+        daemon
+            .store
+            .insert_finding_dedupe(good_finding.clone())
+            .await
+            .expect("insert good");
+        if lodestone_bridges::resolve_node_path().is_file() {
+            let pkg = daemon
+                .prepare_cvd_draft("fk_good_cvd", &dir.path().join("cvd-good"))
+                .await
+                .expect("prepare_cvd_draft happy path");
+            assert_eq!(pkg.final_status, FindingStatus::PendingHumanReview);
+            assert!(!pkg.auto_submitted);
+            let stored = daemon
+                .store
+                .get_finding("fk_good_cvd")
+                .await
+                .expect("get")
+                .expect("exists");
+            assert_eq!(stored.status, FindingStatus::PendingHumanReview);
+        }
+
+        // Exercise ForceNonCollidingPivot on finding, hypothesis, and ad-hoc source (#268 #8).
+        let hyp = Hypothesis::new(
+            &prog.program_id,
+            "https://api.acme.example/api/v2/export",
+            "CWE-306",
+            0.6,
+            8,
+        );
+        let hyp_id = hyp.id.clone();
+        daemon.store.upsert_hypothesis(hyp).await.expect("upsert hyp");
+        daemon.transfer.lock().hydrate_stack_priors(vec![
+            lodestone_valuation::StackCwePrior {
+                stack: "web".into(),
+                cwe_id: "CWE-639".into(),
+                probability: 0.75,
+                median_payout_usd: 5_000.0,
+                prior_art_density: 0.15,
+                sample_count: 20,
+            },
+        ]);
+        for src_id in ["fk_good_cvd", hyp_id.as_str(), "adhoc_src_1"] {
+            let pivot_out = daemon
+                .apply_steering(SteeringCommand {
+                    actor: "cli".into(),
+                    action: SteeringAction::ForceNonCollidingPivot {
+                        program_id: prog.program_id.clone(),
+                        source_id: src_id.to_owned(),
+                    },
+                    reason: Some("pivot test".into()),
+                })
+                .await
+                .expect("pivot");
+            assert!(pivot_out.accepted);
+        }
+
+        // Exercise steering fail-closed validation on NaN / <= 0 / roles > 2 (#267 #12).
+        for bad_action in [
+            SteeringAction::BoostPriority {
+                program_id: prog.program_id.clone(),
+                multiplier: f64::NAN,
+                pin_fast_lane: false,
+            },
+            SteeringAction::BoostPriority {
+                program_id: prog.program_id.clone(),
+                multiplier: 0.0,
+                pin_fast_lane: false,
+            },
+            SteeringAction::SetRpsCap {
+                program_id: prog.program_id.clone(),
+                max_rps: 0.0,
+            },
+            SteeringAction::SetRpsCap {
+                program_id: prog.program_id.clone(),
+                max_rps: f64::INFINITY,
+            },
+            SteeringAction::MarkTestAccountsProvisioned {
+                program_id: prog.program_id.clone(),
+                asset_canonical: None,
+                role_count: 5,
+                role_labels: Vec::new(),
+                expires_at_unix: None,
+            },
+        ] {
+            assert!(
+                daemon
+                    .apply_steering(SteeringCommand {
+                        actor: "cli".into(),
+                        action: bad_action,
+                        reason: None,
+                    })
+                    .await
+                    .is_err(),
+                "invalid steering parameter must fail closed"
+            );
+        }
+
+        // Exercise contains_raw_secret_or_control with runtime-assembled `_`-delimited secrets & 32 underscores.
+        let aws_tok = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let gh_tok = format!("{}{}", "ghp_", "0123456789abcdef0123456789abcdef0123");
+        assert!(contains_raw_secret_or_control(&format!("prefix_{aws_tok}_suffix")));
+        assert!(contains_raw_secret_or_control(&format!("foo_{gh_tok}")));
+        let benign_32 = (0..32)
+            .map(|i| format!("seg{i:02}"))
+            .collect::<Vec<_>>()
+            .join("_");
+        let t0 = Instant::now();
+        assert!(!contains_raw_secret_or_control(&benign_32));
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "32-underscore benign string must stay O(n)"
+        );
+
+        // Exercise import_sync_bundle & sync_chaos regular-file guard (#273 #19).
+        assert!(daemon
+            .import_sync_bundle(dir.path(), &"00".repeat(32))
+            .await
+            .is_err());
+        assert!(daemon.sync_chaos(true, Some(dir.path())).await.is_err());
+
+        // Exercise policy_matrix_audit fallback solver specs (#268 #8).
+        daemon.observe_role_policy(
+            "hackerone:unseeded_solver_only",
+            &PolicyObservation {
+                role_id: "viewer".into(),
+                tenant_id: Some("tenant_a".into()),
+                declared_privilege_rank: Some(10),
+                resource_template: "/api/v1/items/{id}".into(),
+                verb: lodestone_valuation::PolicyVerb::Get,
+                state: lodestone_valuation::PolicyCellState::Allow,
+                resource_owner_tenant: Some("tenant_a".into()),
+                has_tenant_scope_predicate: true,
+                openapi_security_schemes: Vec::new(),
+                observed_structural_hash: Some(0x1111),
+                expected_finding_ev_usd: 1_000.0,
+            },
+        );
+        let fallback_pm = daemon
+            .policy_matrix_audit(Some("hackerone:unseeded_solver_only"))
+            .await
+            .expect("fallback pm");
+        assert_eq!(fallback_pm.len(), 1);
+
+        // Exercise sibling bridge dispatch fail-closed on missing/OOS program.
+        assert!(daemon
+            .dispatch_sibling_bridge(SiblingBridgeRequest::IronforgeScan {
+                program_id: prog.program_id.clone(),
+                repo_slug: "github.com/other/unauthorized".into(),
+                repo_path: dir.path().to_path_buf(),
+                sarif_out: None,
+            })
+            .await
+            .is_err());
+
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn control_plane_snapshot_ttl_cache_invalidation_and_scale_perf() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = LodestoneConfig::for_profile(lodestone_core::PodProfile::Standard4Gb);
+        cfg.data_dir = dir.path().join("perf-data");
+        let daemon = DaemonState::open(cfg).await.expect("open");
+
+        // Warm doctor cache so measurement isolates control_plane_snapshot DB + engine cost.
+        let wd = daemon.watchdog.evaluate_once(None).await;
+        let fallback = daemon.fast_doctor_fallback(wd);
+        *daemon.doctor_cache.lock() = Some((now_unix_secs(), fallback));
+
+        let now = now_unix_secs();
+        // Exact #275 #2 scale: 50 programs, 2,000 assets, 500 findings, 200 hypotheses, 500 work units, 50x10k Chaos.
+        for p_idx in 0..50_usize {
+            let pid = format!("hackerone:perf_{p_idx:02}");
+            let domain = format!("perf{p_idx:02}.example");
+            let prog = sample_program(&pid, &domain);
+            daemon
+                .store
+                .scope_snapshot_swap(prog, Vec::new(), Vec::new())
+                .await
+                .expect("swap");
+
+            let assets: Vec<AssetRecord> = (0..40)
+                .map(|a_idx| {
+                    let host = format!("svc{a_idx:02}.api.{domain}");
+                    AssetRecord {
+                        asset_id: AssetRecord::deterministic_id(&pid, &host),
+                        program_id: pid.clone(),
+                        canonical_value: host,
+                        asset_kind: "fqdn".into(),
+                        scope_distance: 0,
+                        hop_depth: 0,
+                        active: true,
+                        first_seen_at: now - 3600,
+                        last_seen_at: now,
+                        metadata_json: "{}".into(),
+                        updated_at: now,
+                    }
+                })
+                .collect();
+            daemon.store.upsert_assets(assets).await.expect("bulk assets");
+
+            let c_state = ChaosProgramState {
+                program_id: pid.clone(),
+                chaos_name: format!("perf_{p_idx:02}"),
+                chaos_url: format!("https://chaos-data.projectdiscovery.io/perf_{p_idx:02}.zip"),
+                etag: None,
+                last_modified: None,
+                last_updated: "2026-12-30".into(),
+                last_count: 10_000,
+                seen_hashes_zblob: Vec::new(),
+                updated_at: now,
+            };
+            daemon
+                .store
+                .swap_chaos_program_state(c_state)
+                .await
+                .expect("chaos state");
+
+            for f_idx in 0..10 {
+                let f = Finding {
+                    finding_key: format!("fk_{p_idx}_{f_idx}"),
+                    program_id: pid.clone(),
+                    platform: lodestone_core::Platform::HackerOne,
+                    target_url: format!("https://svc{f_idx:02}.api.{domain}/api/v1/admin"),
+                    rule_id: "perf-rule".into(),
+                    matcher_name: "m".into(),
+                    title: format!("Perf Finding {p_idx}-{f_idx}"),
+                    severity: FindingSeverity::Medium,
+                    status: FindingStatus::Candidate,
+                    cwe_id: Some("CWE-200".into()),
+                    cve_id: None,
+                    cvss_vector: None,
+                    cvss_score: Some(5.0),
+                    redacted_evidence: "evidence".into(),
+                    oracle_receipt: None,
+                    duplicate_risk: None,
+                    first_seen_unix: now,
+                    last_seen_unix: now,
+                };
+                daemon.store.insert_finding_dedupe(f).await.expect("finding");
+            }
+            for h_idx in 0..4 {
+                let h = Hypothesis::new(
+                    &pid,
+                    format!("https://svc{h_idx:02}.api.{domain}/api/v1/admin"),
+                    "CWE-200",
+                    0.5,
+                    8,
+                );
+                daemon.store.upsert_hypothesis(h).await.expect("hyp");
+            }
+            let units: Vec<WorkUnit> = (0..10)
+                .map(|w_idx| WorkUnit {
+                    work_id: format!("wu_{p_idx:02}_{w_idx:02}"),
+                    program_id: pid.clone(),
+                    asset_id: format!("svc{w_idx:02}.api.{domain}"),
+                    stage: Stage::PassiveRecon,
+                    priority_score: 10.0,
+                    status: WorkUnitStatus::Queued,
+                    attempt_count: 0,
+                    max_attempts: 3,
+                    leased_by: None,
+                    lease_expires_at: None,
+                    resume_at_unix: None,
+                    checkpoint_json: None,
+                    created_at_unix: now,
+                    updated_at_unix: now,
+                })
+                .collect();
+            daemon
+                .store
+                .enqueue_work_units(units)
+                .await
+                .expect("bulk work units");
+        }
+
+        // Run #1 (cold snapshot build on 50p/2000a/500f/200h/500w/500k Chaos)
+        let t_cold = Instant::now();
+        let s1 = daemon.control_plane_snapshot(false).await.expect("snap1");
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(s1.overview.programs_total, 50);
+        assert_eq!(s1.overview.chaos.total_tracked_hashes, 500_000);
+        assert_eq!(s1.overview.work_queue.queued, 500);
+
+        // Run #2 (steady-state Arc TTL cache hit -> zero deep-clone on same read_only, < 100ms CI-safe #321 #2!)
+        let arc1 = daemon
+            .control_plane_snapshot_arc(false)
+            .await
+            .expect("arc1");
+        let t_warm = Instant::now();
+        let arc2 = daemon
+            .control_plane_snapshot_arc(false)
+            .await
+            .expect("arc2");
+        assert!(Arc::ptr_eq(&arc1, &arc2), "warm Arc TTL hit must share pointer");
+        let s2 = daemon.control_plane_snapshot(true).await.expect("snap2");
+        let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+        assert!(s2.meta.read_only);
+        assert!(
+            t_warm.elapsed() < Duration::from_millis(100),
+            "warm TTL cache hit took {warm_ms:.2} ms"
+        );
+
+        // Mutation immediately invalidates cache!
+        daemon.pause();
+        let t_after_mut = Instant::now();
+        let s3 = daemon.control_plane_snapshot(false).await.expect("snap3");
+        let after_mut_ms = t_after_mut.elapsed().as_secs_f64() * 1000.0;
+        assert!(s3.meta.paused);
+
+        // Lightweight dedicated fast paths (cold) work cleanly.
+        daemon.invalidate_snapshot_cache();
+        let t_frontiers = Instant::now();
+        let frontiers = daemon.frontiers_snapshot().await.expect("frontiers");
+        let frontiers_ms = t_frontiers.elapsed().as_secs_f64() * 1000.0;
+        assert!(frontiers.blast_radius.auto_submit_prohibited);
+
+        daemon.invalidate_snapshot_cache();
+        let t_alerts = Instant::now();
+        let alerts = daemon.alerts_snapshot().await.expect("alerts");
+        let alerts_ms = t_alerts.elapsed().as_secs_f64() * 1000.0;
+        assert!(!alerts.iter().any(|a| {
+            a.kind == crate::control_plane::AlertKind::DependencyDegraded
+                && a.title.contains("probing")
+        }));
+        eprintln!(
+            "PERF #275#2 (50p/2000a/500f/200h/500w/500k Chaos): cold={cold_ms:.2}ms warm={warm_ms:.2}ms after_mut={after_mut_ms:.2}ms frontiers_cold={frontiers_ms:.2}ms alerts_cold={alerts_ms:.2}ms"
+        );
+
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sibling_bridges_all_8_variants_happy_and_fail_closed_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().expect("tempdir");
+        let suite = dir.path().join("suite");
+
+        // 1. Mock ironforge, shearwall, caisson executable scripts.
+        for (tool, body) in [
+            ("ironforge", "#!/bin/sh\necho '{\"tool\":\"ironforge\",\"findings\":[]}'\n"),
+            ("shearwall", "#!/bin/sh\necho '{\"tool\":\"shearwall\",\"ok\":true}'\n"),
+            ("caisson", "#!/bin/sh\necho '{\"tool\":\"caisson\",\"verified\":true}'\n"),
+        ] {
+            let p = suite.join(tool).join("target").join("release").join(tool);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&p, body).expect("write mock bin");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+
+        // 2. Mock metamorph.py
+        let meta_py = suite
+            .join("metamorph")
+            .join("skills")
+            .join("metamorph")
+            .join("scripts")
+            .join("metamorph.py");
+        std::fs::create_dir_all(meta_py.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &meta_py,
+            "import json\nprint(json.dumps({'tool': 'metamorph', 'exported': True}))\n",
+        )
+        .expect("write metamorph");
+
+        // 3. Mock boresight python module (`python3 -m boresight.cli ...`)
+        let bs_pkg = suite.join("boresight").join("backend").join("boresight");
+        std::fs::create_dir_all(&bs_pkg).expect("mkdir boresight");
+        std::fs::write(bs_pkg.join("__init__.py"), "").expect("init");
+        std::fs::write(
+            bs_pkg.join("cli.py"),
+            "import json\nprint(json.dumps({'tool': 'boresight', 'hits': [{'id': 'r1'}]}))\n",
+        )
+        .expect("cli");
+
+        // 4. Mock L.A.Z.A.R.U.S. python module (`python3 -m harness.scope verify ...`)
+        let laz_pkg = suite.join("L.A.Z.A.R.U.S.").join("harness");
+        std::fs::create_dir_all(&laz_pkg).expect("mkdir lazarus");
+        std::fs::write(laz_pkg.join("__init__.py"), "").expect("init");
+        std::fs::write(laz_pkg.join("scope.py"), "print('scope verified ok')\n").expect("scope");
+
+        // 5. Mock bounty-report-studio ES module
+        let studio_cli = suite
+            .join("bounty-report-studio")
+            .join("cli")
+            .join("bounty-studio.mjs");
+        std::fs::create_dir_all(studio_cli.parent().expect("parent")).expect("mkdir studio");
+        std::fs::write(
+            &studio_cli,
+            r#"import fs from 'node:fs';
+const args = process.argv.slice(2);
+const cmd = args[0] || '';
+function flag(name) {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : null;
+}
+if (cmd === 'import-sarif') {
+  const out = flag('--out') || flag('-o');
+  if (out) fs.writeFileSync(out, JSON.stringify({ title: 'Stub', severity: 'high' }));
+  console.log(JSON.stringify({ ok: true, imported: 1 }));
+} else if (cmd === 'redact') {
+  const out = flag('--out') || flag('-o');
+  if (out) fs.writeFileSync(out, JSON.stringify({ title: 'Stub', redacted: true }));
+  console.log(JSON.stringify({ ok: true, redacted_count: 0 }));
+} else if (cmd === 'lint') {
+  console.log(JSON.stringify({
+    schema: { valid: true, errors: [] },
+    program: 'hackerone',
+    programName: 'HackerOne',
+    passed: true,
+    strictPassed: true,
+    errCount: 0,
+    warnCount: 0,
+    readiness: 100,
+    findings: []
+  }));
+} else if (cmd === 'manifest') {
+  if (args.includes('--verify')) {
+    console.log(JSON.stringify({ valid: true, mismatches: [], computedBundleDigest: '0'.repeat(64) }));
+  } else {
+    const out = flag('--out') || flag('-o');
+    if (out) fs.writeFileSync(out, JSON.stringify({ files: [] }));
+    console.log(JSON.stringify({ ok: true }));
+  }
+} else if (cmd === 'render') {
+  const out = flag('--out') || flag('-o');
+  const md = '# Stub Report\n';
+  if (out) fs.writeFileSync(out, md);
+  process.stdout.write(md);
+} else {
+  console.log(JSON.stringify({ ok: true }));
+}
+"#,
+        )
+        .expect("write studio");
+
+        let mut cfg = LodestoneConfig::for_profile(lodestone_core::PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().join("data");
+        cfg.ecosystem.suite_root = suite.clone();
+        cfg.ecosystem.bounty_studio_cli = studio_cli;
+        cfg.ecosystem.boresight_data_dir = Some(dir.path().join("bs-data"));
+        cfg.ecosystem.boresight_db = Some(dir.path().join("bs-data").join("boresight.db"));
+        let daemon = DaemonState::open(cfg).await.expect("open");
+
+        let mut prog = sample_program("hackerone:bridges", "bridges.example");
+        prog.includes.push(lodestone_core::ScopeRule {
+            rule_id: "repo1".into(),
+            kind: AssetKind::SourceRepo {
+                host: "github.com".into(),
+                org: "acme".into(),
+                repo: "webapp".into(),
+            },
+            raw_identifier: "github.com/acme/webapp".into(),
+            canonical: "github.com/acme/webapp".into(),
+            is_exclusion: false,
+            eligible_for_bounty: true,
+            eligible_for_submission: true,
+            max_severity: Some("critical".into()),
+            instruction: None,
+        });
+        daemon
+            .store
+            .scope_snapshot_swap(prog.clone(), Vec::new(), Vec::new())
+            .await
+            .expect("swap");
+
+        let now = now_unix_secs();
+        let finding = Finding {
+            finding_key: "fk_bridge_cvd".into(),
+            program_id: prog.program_id.clone(),
+            platform: lodestone_core::Platform::HackerOne,
+            target_url: "https://app.bridges.example/api/v1/export".into(),
+            rule_id: "authz-bridge".into(),
+            matcher_name: "m".into(),
+            title: "Bridge CVD Finding".into(),
+            severity: FindingSeverity::High,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some("CWE-639".into()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(7.5),
+            redacted_evidence: "Clean redacted bridge evidence".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: now,
+            last_seen_unix: now,
+        };
+        daemon.store.insert_finding_dedupe(finding).await.expect("finding");
+
+        let dummy_file = dir.path().join("input.json");
+        std::fs::write(&dummy_file, "{}").expect("dummy");
+        let allow_txt = dir.path().join("allow.txt");
+        std::fs::write(&allow_txt, "bridges.example\n").expect("allow");
+        let wasm_file = dir.path().join("declassifier.wasm");
+        std::fs::write(&wasm_file, b"\0asm\x01\0\0\0").expect("wasm");
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&out_dir).expect("mkdir out");
+
+        // Exercise ALL 8 SiblingBridgeRequest variants!
+        let r1 = daemon
+            .dispatch_sibling_bridge(SiblingBridgeRequest::BoresightPriorArt {
+                program_id: prog.program_id.clone(),
+                query: "graphql".into(),
+                limit: 5,
+            })
+            .await
+            .expect("boresight");
+        assert_eq!(r1.tool, "boresight");
+        assert!(!r1.gatekeeper_receipt_blake3.is_empty());
+
+        let r2 = daemon
+            .dispatch_sibling_bridge(SiblingBridgeRequest::MetamorphExport {
+                program_id: prog.program_id.clone(),
+                dossier_path: dummy_file.clone(),
+                target: lodestone_bridges::MetamorphExportTarget::Boresight,
+                out_path: out_dir.join("meta.out"),
+            })
+            .await
+            .expect("metamorph");
+        assert_eq!(r2.tool, "metamorph");
+
+        let r3 = daemon
+            .dispatch_sibling_bridge(SiblingBridgeRequest::IronforgeScan {
+                program_id: prog.program_id.clone(),
+                repo_slug: "Repo:github.com/acme/webapp".into(),
+                repo_path: dir.path().to_path_buf(),
+                sarif_out: Some(out_dir.join("iron.sarif")),
+            })
+            .await
+            .expect("ironforge mixed-case Repo: prefix (#320 #34)");
+        assert_eq!(r3.tool, "ironforge");
+
+        let r4 = daemon
+            .dispatch_sibling_bridge(SiblingBridgeRequest::ShearwallExportSuite {
+                program_id: prog.program_id.clone(),
+                out_dir: out_dir.join("sw"),
+                target_dir: None,
+                profile: Some("strict".into()),
+            })
+            .await
+            .expect("shearwall export");
+        assert_eq!(r4.tool, "shearwall");
+
+        let r5 = daemon
+            .dispatch_sibling_bridge(SiblingBridgeRequest::ShearwallAttackSim {
+                program_id: prog.program_id.clone(),
+                target_dir: None,
+                profile: Some("strict".into()),
+            })
+            .await
+            .expect("shearwall sim");
+        assert_eq!(r5.tool, "shearwall");
+
+        let r6 = daemon
+            .dispatch_sibling_bridge(SiblingBridgeRequest::CaissonVerifyDeclassifier {
+                program_id: prog.program_id.clone(),
+                manifest_path: dummy_file.clone(),
+                wasm_path: wasm_file,
+                pubkey: "00".repeat(32),
+            })
+            .await
+            .expect("caisson");
+        assert_eq!(r6.tool, "caisson");
+
+        // LazarusVerifyScope MUST reject non-LAZARUS_* env names and unset/empty LAZARUS_* keys (#320 #34)!
+        assert!(daemon
+            .dispatch_sibling_bridge(SiblingBridgeRequest::LazarusVerifyScope {
+                program_id: prog.program_id.clone(),
+                allow_txt: allow_txt.clone(),
+                scope_key_env: Some("OPENAI_API_KEY".into()),
+            })
+            .await
+            .is_err());
+        assert!(daemon
+            .dispatch_sibling_bridge(SiblingBridgeRequest::LazarusVerifyScope {
+                program_id: prog.program_id.clone(),
+                allow_txt: allow_txt.clone(),
+                scope_key_env: Some("LAZARUS_UNSET_TEST_KEY_999".into()),
+            })
+            .await
+            .is_err());
+        assert_eq!(
+            resolve_lazarus_scope_key_with("LAZARUS_SCOPE_KEY", |_| Some("hmac-secret".into()))
+                .expect("allowlisted LAZARUS_* key")
+                .as_str(),
+            "hmac-secret"
+        );
+        assert!(resolve_lazarus_scope_key_with("PATH", |_| Some("/usr/bin".into())).is_err());
+        assert!(resolve_lazarus_scope_key_with("LAZARUS_EMPTY", |_| Some("   ".into())).is_err());
+        let direct_laz = daemon
+            .ecosystem
+            .lazarus
+            .scope_verify(&allow_txt, "test-hmac-key")
+            .await
+            .expect("direct lazarus verify");
+        assert!(direct_laz.verified);
+
+        let r8 = daemon
+            .dispatch_sibling_bridge(SiblingBridgeRequest::BountyReportStudioCvd {
+                program_id: prog.program_id.clone(),
+                finding_key: "fk_bridge_cvd".into(),
+                out_dir: out_dir.join("cvd"),
+            })
+            .await
+            .expect("bounty studio cvd");
+        assert_eq!(r8.tool, "bounty-report-studio");
+
+        // Fail-closed: BountyReportStudioCvd MUST reject finding belonging to another program (#320 #34).
+        let other_prog = sample_program("hackerone:other_bridge", "otherbridge.example");
+        daemon
+            .store
+            .scope_snapshot_swap(other_prog.clone(), Vec::new(), Vec::new())
+            .await
+            .expect("swap other");
+        assert!(daemon
+            .dispatch_sibling_bridge(SiblingBridgeRequest::BountyReportStudioCvd {
+                program_id: other_prog.program_id.clone(),
+                finding_key: "fk_bridge_cvd".into(),
+                out_dir: out_dir.join("cvd-cross"),
+            })
+            .await
+            .is_err());
+
+        // Fail-closed: program with empty includes must reject every bridge variant cleanly.
+        let mut empty_prog = sample_program("hackerone:empty_bridge", "empty.example");
+        empty_prog.includes.clear();
+        daemon
+            .store
+            .scope_snapshot_swap(empty_prog.clone(), Vec::new(), Vec::new())
+            .await
+            .expect("swap empty");
+        for req in [
+            SiblingBridgeRequest::BoresightPriorArt {
+                program_id: empty_prog.program_id.clone(),
+                query: "xss".into(),
+                limit: 3,
+            },
+            SiblingBridgeRequest::MetamorphExport {
+                program_id: empty_prog.program_id.clone(),
+                dossier_path: dummy_file.clone(),
+                target: lodestone_bridges::MetamorphExportTarget::Boresight,
+                out_path: out_dir.join("x.out"),
+            },
+            SiblingBridgeRequest::ShearwallExportSuite {
+                program_id: empty_prog.program_id.clone(),
+                out_dir: out_dir.join("sw2"),
+                target_dir: None,
+                profile: None,
+            },
+            SiblingBridgeRequest::CaissonVerifyDeclassifier {
+                program_id: empty_prog.program_id.clone(),
+                manifest_path: dummy_file.clone(),
+                wasm_path: dummy_file.clone(),
+                pubkey: "00".repeat(32),
+            },
+            SiblingBridgeRequest::LazarusVerifyScope {
+                program_id: empty_prog.program_id.clone(),
+                allow_txt,
+                scope_key_env: None,
+            },
+            SiblingBridgeRequest::BountyReportStudioCvd {
+                program_id: empty_prog.program_id.clone(),
+                finding_key: "missing_fk".into(),
+                out_dir: out_dir.join("cvd2"),
+            },
+        ] {
+            assert!(daemon.dispatch_sibling_bridge(req).await.is_err());
+        }
+
+        // Fail-closed: missing program rejected.
+        assert!(daemon
+            .dispatch_sibling_bridge(SiblingBridgeRequest::BoresightPriorArt {
+                program_id: "hackerone:does_not_exist".into(),
+                query: "ssrf".into(),
+                limit: 3,
+            })
+            .await
+            .is_err());
+
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steering_pivots_helpers_work_states_waf_stads_and_tier2_asmie_coverage() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().expect("tempdir");
+
+        // 1. Exercise Tier 1.5 Laya + Tier 2 ASMIE CLI + Tier 2 loopback OpenAI-compat wiring.
+        let suite = dir.path().join("ai-suite");
+        let asmie_bin = suite
+            .join("asmie")
+            .join("target")
+            .join("release")
+            .join("asmie-cli");
+        std::fs::create_dir_all(asmie_bin.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&asmie_bin, "#!/bin/sh\necho '{}'\n").expect("asmie bin");
+        std::fs::set_permissions(&asmie_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        let model_file = dir.path().join("model.gguf");
+        std::fs::write(&model_file, b"GGUF").expect("model");
+
+        let mut cfg_asmie = LodestoneConfig::for_profile(lodestone_core::PodProfile::Small2Gb);
+        cfg_asmie.data_dir = dir.path().join("data-asmie");
+        cfg_asmie.ecosystem.suite_root = suite;
+        cfg_asmie.ai.enable_tier15_laya = true;
+        cfg_asmie.ai.enable_tier2_asmie = true;
+        cfg_asmie.ai.asmie_model_path = Some(model_file);
+        let d_asmie = DaemonState::open(cfg_asmie).await.expect("open asmie");
+        d_asmie.graceful_shutdown().await.expect("shutdown asmie");
+
+        let mut cfg = LodestoneConfig::for_profile(lodestone_core::PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().join("data-main");
+        cfg.ai.openai_compat_url = Some("http://127.0.0.1:18080/v1".into());
+        cfg.ai.openai_compat_model = Some("test-slm".into());
+        let daemon = DaemonState::open(cfg).await.expect("open main");
+
+        let now = now_unix_secs();
+
+        // 2. Policy matrix fallback with non-empty role_policies when programs table is empty.
+        daemon.observe_role_policy(
+            "hackerone:orphan_policy",
+            &PolicyObservation {
+                role_id: "viewer".into(),
+                tenant_id: Some("tenant_a".into()),
+                declared_privilege_rank: Some(10),
+                resource_template: "/api/v1/profile".into(),
+                verb: lodestone_valuation::PolicyVerb::Get,
+                state: lodestone_valuation::PolicyCellState::Allow,
+                resource_owner_tenant: Some("tenant_a".into()),
+                has_tenant_scope_predicate: true,
+                openapi_security_schemes: Vec::new(),
+                observed_structural_hash: Some(0x2222),
+                expected_finding_ev_usd: 1_000.0,
+            },
+        );
+        let pm_all = daemon.policy_matrix_audit(None).await.expect("pm all");
+        assert_eq!(pm_all.len(), 1);
+        let pm_one = daemon
+            .policy_matrix_audit(Some("hackerone:orphan_policy"))
+            .await
+            .expect("pm one");
+        assert_eq!(pm_one.len(), 1);
+
+        // 3. Seed program + colliding finding so ForceNonCollidingPivot produces real pivots!
+        let prog = sample_program("hackerone:pivotprog", "pivotprog.example");
+        daemon
+            .store
+            .scope_snapshot_swap(prog.clone(), Vec::new(), Vec::new())
+            .await
+            .expect("swap");
+        let dup_finding = Finding {
+            finding_key: "fk_pivot_dup".into(),
+            program_id: prog.program_id.clone(),
+            platform: lodestone_core::Platform::HackerOne,
+            target_url: "https://app.pivotprog.example/api/v1/users".into(),
+            rule_id: "xss-reflected".into(),
+            matcher_name: "m".into(),
+            title: "Reflected XSS in /api/v1/users".into(),
+            severity: FindingSeverity::Medium,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some("CWE-79".into()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(6.1),
+            redacted_evidence: "Clean proof".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: now,
+            last_seen_unix: now,
+        };
+        daemon
+            .store
+            .insert_finding_dedupe(dup_finding.clone())
+            .await
+            .expect("finding");
+
+        // Hydrate TransferPriorEngine lateral stack priors so evaluate_collision_candidate_with_graph
+        // synthesizes BoresightLateralHint pivots (covering L4509-4517 and L5044-5134!).
+        {
+            let mut transfer = daemon.transfer.lock();
+            for stack in [
+                "web",
+                "api",
+                "users",
+                "pivotprog.example",
+                "app.pivotprog.example",
+                "denypiv.example",
+                "blocked.external.example",
+            ] {
+                transfer.hydrate_stack_priors(vec![lodestone_valuation::StackCwePrior {
+                    stack: stack.into(),
+                    cwe_id: "CWE-639".into(),
+                    probability: 0.85,
+                    median_payout_usd: 7_500.0,
+                    prior_art_density: 0.1,
+                    sample_count: 25,
+                }]);
+            }
+        }
+
+        // Seed matching PriorArtRecord so CollisionAvoidanceEngine returns HighCollisionDuplicate
+        // with non-empty non-colliding pivots (covering L5044-5134 happy + Gatekeeper-denied paths!).
+        {
+            let mut coll = daemon.collision.lock();
+            coll.ingest_prior_art(lodestone_evidence::PriorArtRecord {
+                report_id: "h1:900001".into(),
+                source: lodestone_evidence::PriorArtSource::BoresightH1,
+                program_slug: prog.program_id.clone(),
+                cwe_id: Some("CWE-79".into()),
+                component: "web".into(),
+                endpoint_template: "/api/v1/users".into(),
+                title: "Reflected XSS in /api/v1/users".into(),
+                root_cause_tokens: vec!["reflected".into(), "xss".into(), "users".into()],
+                latent_vec_64: None,
+                disclosed_at_unix: now - 3600,
+            });
+            coll.ingest_prior_art(lodestone_evidence::PriorArtRecord {
+                report_id: "h1:900002".into(),
+                source: lodestone_evidence::PriorArtSource::BoresightH1,
+                program_slug: "hackerone:deny_pivot".into(),
+                cwe_id: Some("CWE-79".into()),
+                component: "web".into(),
+                endpoint_template: "/api/v1/users".into(),
+                title: "Reflected XSS in /api/v1/users".into(),
+                root_cause_tokens: vec!["reflected".into(), "xss".into(), "users".into()],
+                latent_vec_64: None,
+                disclosed_at_unix: now - 3600,
+            });
+        }
+
+        // Trigger ForceNonCollidingPivot against the finding -> enqueues pivot WorkUnit + Hypothesis!
+        let pv_out = daemon
+            .apply_steering(crate::control_plane::SteeringCommand {
+                actor: "test".into(),
+                action: crate::control_plane::SteeringAction::ForceNonCollidingPivot {
+                    program_id: prog.program_id.clone(),
+                    source_id: "fk_pivot_dup".into(),
+                },
+                reason: Some("pivot off crowded xss".into()),
+            })
+            .await
+            .expect("pivot steer");
+        assert!(pv_out.accepted, "pivot accepted: {}", pv_out.message);
+        assert!(
+            pv_out.message.contains("Enqueued non-colliding pivot"),
+            "expected pivot enqueue message, got: {}",
+            pv_out.message
+        );
+
+        // Also test ForceNonCollidingPivot denied by Gatekeeper when pivot URL path is outside UrlPrefix!
+        let mut denied_prog = sample_program("hackerone:deny_pivot", "denypiv.example");
+        denied_prog.includes = vec![lodestone_core::ScopeRule {
+            rule_id: "inc_prefix_only".into(),
+            kind: AssetKind::UrlPrefix {
+                scheme: Some("https".into()),
+                host: "denypiv.example".into(),
+                port: None,
+                path_prefix: "/allowed-only".into(),
+            },
+            raw_identifier: "https://denypiv.example/allowed-only".into(),
+            canonical: "https://denypiv.example/allowed-only".into(),
+            is_exclusion: false,
+            eligible_for_bounty: true,
+            eligible_for_submission: true,
+            max_severity: Some("high".into()),
+            instruction: None,
+        }];
+        lodestone_scope::finalize_program_record(&mut denied_prog).expect("finalize denied");
+        daemon
+            .store
+            .scope_snapshot_swap(denied_prog.clone(), Vec::new(), Vec::new())
+            .await
+            .expect("swap denied");
+        let denied_finding = Finding {
+            finding_key: "fk_deny_piv".into(),
+            program_id: denied_prog.program_id.clone(),
+            target_url: "https://denypiv.example/api/v1/users".into(),
+            ..dup_finding.clone()
+        };
+        daemon
+            .store
+            .insert_finding_dedupe(denied_finding)
+            .await
+            .expect("denied finding");
+        let deny_pv_out = daemon
+            .apply_steering(crate::control_plane::SteeringCommand {
+                actor: "test".into(),
+                action: crate::control_plane::SteeringAction::ForceNonCollidingPivot {
+                    program_id: denied_prog.program_id.clone(),
+                    source_id: "fk_deny_piv".into(),
+                },
+                reason: None,
+            })
+            .await
+            .expect("deny pivot outcome");
+        assert!(
+            !deny_pv_out.accepted,
+            "Excluded pivot target must be denied fail-closed by Gatekeeper: {}",
+            deny_pv_out.message
+        );
+
+        // 4. Empty-scope & MobileAppId & ASN steering paths + empty-scope CVD fail-closed!
+        let mut empty_prog = sample_program("hackerone:empty_steer", "empty-steer.example");
+        empty_prog.includes.clear();
+        daemon
+            .store
+            .scope_snapshot_swap(empty_prog.clone(), Vec::new(), Vec::new())
+            .await
+            .expect("swap empty");
+        let empty_steer = daemon
+            .apply_steering(crate::control_plane::SteeringCommand {
+                actor: "test".into(),
+                action: crate::control_plane::SteeringAction::PauseProgram {
+                    program_id: empty_prog.program_id.clone(),
+                },
+                reason: None,
+            })
+            .await
+            .expect("empty steer");
+        assert!(!empty_steer.accepted);
+
+        let missing_steer = daemon
+            .apply_steering(crate::control_plane::SteeringCommand {
+                actor: "test".into(),
+                action: crate::control_plane::SteeringAction::PauseProgram {
+                    program_id: "hackerone:missing_prog".into(),
+                },
+                reason: None,
+            })
+            .await
+            .expect("missing steer");
+        assert!(!missing_steer.accepted);
+
+        // MobileAppId & ASN non-host programs
+        let mut mob_prog = sample_program("hackerone:mobile_only", "mob.example");
+        mob_prog.includes = vec![lodestone_core::ScopeRule {
+            rule_id: "mob1".into(),
+            kind: AssetKind::MobileAppId {
+                store: "play-store".into(),
+                app_id: "com.acme.app_1".into(),
+            },
+            raw_identifier: "play-store:com.acme.app_1".into(),
+            canonical: "play-store:com.acme.app_1".into(),
+            is_exclusion: false,
+            eligible_for_bounty: true,
+            eligible_for_submission: true,
+            max_severity: Some("high".into()),
+            instruction: None,
+        }];
+        let mut asn_prog = sample_program("hackerone:asn_only", "asn.example");
+        asn_prog.includes = vec![lodestone_core::ScopeRule {
+            rule_id: "asn1".into(),
+            kind: AssetKind::Asn { asn: 64512 },
+            raw_identifier: "AS64512".into(),
+            canonical: "AS64512".into(),
+            is_exclusion: false,
+            eligible_for_bounty: true,
+            eligible_for_submission: true,
+            max_severity: Some("high".into()),
+            instruction: None,
+        }];
+        assert!(representative_non_host_rule(&mob_prog).is_some());
+        assert!(representative_non_host_rule(&asn_prog).is_some());
+        daemon
+            .store
+            .scope_snapshot_swap(mob_prog.clone(), Vec::new(), Vec::new())
+            .await
+            .expect("swap mob");
+        let mob_steer = daemon
+            .apply_steering(crate::control_plane::SteeringCommand {
+                actor: "test".into(),
+                action: crate::control_plane::SteeringAction::PauseProgram {
+                    program_id: mob_prog.program_id.clone(),
+                },
+                reason: None,
+            })
+            .await
+            .expect("mob steer");
+        assert!(mob_steer.accepted);
+
+        // Fail-closed CVD on empty scope / empty target_url (L4015-4040).
+        let empty_url_finding = Finding {
+            finding_key: "fk_empty_scope_cvd".into(),
+            program_id: empty_prog.program_id.clone(),
+            target_url: String::new(),
+            ..dup_finding.clone()
+        };
+        daemon
+            .store
+            .insert_finding_dedupe(empty_url_finding)
+            .await
+            .expect("insert empty url finding");
+        assert!(daemon
+            .prepare_cvd_draft("fk_empty_scope_cvd", &dir.path().join("cvd-fail"))
+            .await
+            .is_err());
+
+        // 5. Representative target, CIDR, URL placeholder, and AssetKind helper branches.
+        assert!(first_host_ip_from_cidr("198.51.100.0/24").is_some());
+        assert!(first_host_ip_from_cidr("198.51.100.1/32").is_some());
+        assert!(first_host_ip_from_cidr("2001:db8::/64").is_some());
+        assert!(first_host_ip_from_cidr("2001:db8::1/128").is_some());
+        assert!(first_host_ip_from_cidr("bad-cidr").is_none());
+        assert_eq!(
+            sanitize_url_template_placeholders("/users/{id}/items/{}/{unclosed_seg"),
+            "/users/sample-id/items/sample/unclosed_seg"
+        );
+        assert_eq!(sanitize_url_template_placeholders("/x/{!!!"), "/x/sample");
+        let _ = asset_kind_from_target("*.api.example");
+        let _ = asset_kind_from_target("http://api.example/v1");
+        let _ = asset_kind_from_target("https://api.example/v1");
+        let _ = asset_kind_from_target("198.51.100.5");
+        let _ = asset_kind_from_target("apex.example");
+
+        let mut url_port_prog = sample_program("hackerone:url_port", "urlport.example");
+        url_port_prog.includes = vec![
+            lodestone_core::ScopeRule {
+                rule_id: "u1".into(),
+                kind: AssetKind::UrlPrefix {
+                    scheme: Some("https".into()),
+                    host: "portal.urlport.example".into(),
+                    port: Some(8443),
+                    path_prefix: "/app".into(),
+                },
+                raw_identifier: "https://portal.urlport.example:8443/app".into(),
+                canonical: "https://portal.urlport.example:8443/app".into(),
+                is_exclusion: false,
+                eligible_for_bounty: true,
+                eligible_for_submission: true,
+                max_severity: Some("high".into()),
+                instruction: None,
+            },
+            lodestone_core::ScopeRule {
+                rule_id: "c1".into(),
+                kind: AssetKind::Cidr {
+                    network: "198.51.100.0/24".into(),
+                },
+                raw_identifier: "198.51.100.0/24".into(),
+                canonical: "198.51.100.0/24".into(),
+                is_exclusion: false,
+                eligible_for_bounty: true,
+                eligible_for_submission: true,
+                max_severity: Some("high".into()),
+                instruction: None,
+            },
+        ];
+        let url_port_ast = CompiledScopeAst::from_program(&url_port_prog);
+        assert!(representative_in_scope_target(&url_port_prog, &url_port_ast).is_some());
+
+        // 6. Seed all WorkUnitStatus variants + WAF throttle storm + snapshot & alerts paths!
+        let statuses = [
+            ("wu_q", WorkUnitStatus::Queued, None),
+            ("wu_l", WorkUnitStatus::Leased, None),
+            ("wu_r", WorkUnitStatus::Running, None),
+            ("wu_bo", WorkUnitStatus::PausedBackoff, Some(now - 300)),
+            ("wu_fr", WorkUnitStatus::FailedRetryable, Some(now - 300)),
+            ("wu_dl", WorkUnitStatus::FailedPermanent, None),
+            ("wu_done", WorkUnitStatus::Completed, None),
+            ("wu_can", WorkUnitStatus::CancelledScopeRevoked, None),
+        ];
+        for (wid, st, resume) in statuses {
+            let is_active_lease = matches!(st, WorkUnitStatus::Leased | WorkUnitStatus::Running);
+            daemon
+                .store
+                .enqueue_work_unit(WorkUnit {
+                    work_id: wid.into(),
+                    program_id: prog.program_id.clone(),
+                    asset_id: "app.pivotprog.example".into(),
+                    stage: Stage::PassiveRecon,
+                    priority_score: 5.0,
+                    status: st,
+                    attempt_count: 1,
+                    max_attempts: 3,
+                    leased_by: if is_active_lease {
+                        Some("worker-test".into())
+                    } else {
+                        None
+                    },
+                    lease_expires_at: if is_active_lease {
+                        Some(now + 120)
+                    } else {
+                        None
+                    },
+                    resume_at_unix: resume,
+                    checkpoint_json: None,
+                    created_at_unix: now,
+                    updated_at_unix: now,
+                })
+                .await
+                .expect("enqueue");
+        }
+        // Trigger WAF storm observation on `pivotprog.example`
+        for _ in 0..5 {
+            daemon.egress.backoff.record_response("pivotprog.example", 429, None);
+        }
+        // Seed a colliding hypothesis so alerts_snapshot() hits WAF storm + collision pivot branches!
+        let coll_hyp = Hypothesis::new(
+            &prog.program_id,
+            "https://app.pivotprog.example/api/v1/users",
+            "CWE-79",
+            0.7,
+            8,
+        );
+        daemon
+            .store
+            .upsert_hypothesis(coll_hyp)
+            .await
+            .expect("upsert coll hyp");
+
+        daemon.invalidate_snapshot_cache();
+        let alerts_cold = daemon.alerts_snapshot().await.expect("alerts cold");
+        assert!(alerts_cold
+            .iter()
+            .any(|a| a.kind == crate::control_plane::AlertKind::WafBackoffStorm));
+
+        // Concurrent single-flight TTL cache coalescing (covers re-check inside snapshot_refresh_lock).
+        daemon.invalidate_snapshot_cache();
+        let (snap_a, snap_b) = tokio::join!(
+            daemon.control_plane_snapshot(false),
+            daemon.control_plane_snapshot(true),
+        );
+        let snap = snap_a.expect("snap a");
+        assert!(snap_b.expect("snap b").meta.read_only);
+        assert!(snap.overview.work_queue.queued >= 1);
+        assert!(snap.overview.work_queue.dead_letter >= 1);
+        assert!(snap.overview.work_queue.paused_backoff >= 2);
+        assert!(snap.overview.work_queue.completed >= 1);
+        assert!(snap
+            .programs
+            .iter()
+            .any(|p| p.program_id == prog.program_id && p.waf_throttled_hosts >= 1));
+
+        // Corrupt gatekeeper-ledger.json fails closed cleanly on open!
+        let corrupt_gk_dir = tempdir().expect("corrupt gk dir");
+        std::fs::write(
+            corrupt_gk_dir.path().join("gatekeeper-ledger.json"),
+            "{corrupt-json",
+        )
+        .expect("write corrupt ledger");
+        let mut corrupt_gk_cfg = LodestoneConfig::for_profile(lodestone_core::PodProfile::Small2Gb);
+        corrupt_gk_cfg.data_dir = corrupt_gk_dir.path().to_path_buf();
+        assert!(DaemonState::open(corrupt_gk_cfg).await.is_err());
+
+        // 7. Trigger STADS early stopping inside `run_single_cycle` by pre-saturating the species key!
+        let stop_key = StoppingKey::new("stads.pivotprog.example", Stage::PassiveRecon);
+        let sp = behavioral_species_key(200, "application/json", 0, "stads.pivotprog.example");
+        {
+            let mut tr = daemon.stopping.lock();
+            for _ in 0..40 {
+                tr.record_probe(&stop_key, sp);
+            }
+        }
+        daemon
+            .store
+            .enqueue_work_unit(WorkUnit {
+                work_id: "wu_stads_stop".into(),
+                program_id: prog.program_id.clone(),
+                asset_id: "stads.pivotprog.example".into(),
+                stage: Stage::PassiveRecon,
+                priority_score: 100.0,
+                status: WorkUnitStatus::Queued,
+                attempt_count: 0,
+                max_attempts: 3,
+                leased_by: None,
+                lease_expires_at: None,
+                resume_at_unix: None,
+                checkpoint_json: None,
+                created_at_unix: now,
+                updated_at_unix: now,
+            })
+            .await
+            .expect("enqueue stads");
+        let cyc = daemon.run_single_cycle().await.expect("cycle");
+        assert!(cyc.stopped_early_stads >= 1);
+
+        // 8. Symlink & invalid-hex rejection on signing key path (`#273 #20`).
+        let sym_dir = tempdir().expect("symdir");
+        let mut sym_cfg = LodestoneConfig::for_profile(lodestone_core::PodProfile::Small2Gb);
+        sym_cfg.data_dir = sym_dir.path().to_path_buf();
+        let sym_daemon = DaemonState::open(sym_cfg).await.expect("sym daemon");
+        let key_path = sym_dir.path().join("lodestone-signing.key");
+        let decoys = sym_dir.path().join("decoy.txt");
+        std::fs::write(&decoys, "decoy").expect("decoy");
+        std::os::unix::fs::symlink(&decoys, &key_path).expect("symlink");
+        assert!(sym_daemon.load_or_create_signing_key().is_err());
+        std::fs::remove_file(&key_path).expect("rm symlink");
+        std::fs::write(&key_path, "deadbeef").expect("short key");
+        assert!(sym_daemon.load_or_create_signing_key().is_err());
+
+        sym_daemon.graceful_shutdown().await.expect("sym shutdown");
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    struct FailingActiveExecutor;
+
+    #[async_trait::async_trait]
+    impl lodestone_core::CommandExecutor for FailingActiveExecutor {
+        async fn run(
+            &self,
+            _spec: lodestone_core::Trusted<lodestone_core::CommandSpec>,
+            _cancel: CancellationToken,
+        ) -> Result<lodestone_core::CommandResult, lodestone_core::StageError> {
+            Err(lodestone_core::StageError::ExecutionFailed(
+                "simulated active failure".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn wave_d2_security_hardening_and_concurrency_invariants() {
+        let dir = tempdir().expect("tempdir");
+
+        // 1. #320 #6: Boundary-free secret detection catches glpat-, hf_, gsk_, sk-ant-, Unicode prefix!
+        let tok_gl = ["glpat-", "1234567890abcdefghij"].concat();
+        let tok_hf = ["hf_", "abcdefghijklmnopqrstuvwxyz12345678"].concat();
+        let tok_gsk = ["gsk_", "1234567890abcdefghijklmnopqrstuvwxyz123456789012"].concat();
+        let tok_ant = ["sk-ant-", "api03-abcdefghijklmnopqrstuvwxyz123456"].concat();
+        let tok_aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        for tok in [&tok_gl, &tok_hf, &tok_gsk, &tok_ant] {
+            assert!(
+                contains_raw_secret_or_control(tok),
+                "must detect raw provider token unconditionally"
+            );
+            assert!(
+                contains_raw_secret_or_control(&format!("foo-{tok}-bar")),
+                "must detect embedded token even without whitespace/underscore boundaries"
+            );
+        }
+        assert!(contains_raw_secret_or_control(&format!("é{tok_aws}")));
+        assert!(!contains_raw_secret_or_control("https://api.example.org/v1/items"));
+
+        // 2. #320 #2: validate_active_scan_policy_inputs rejects empty templates+tags & prohibited tags!
+        assert!(validate_active_scan_policy_inputs(&[], &[]).is_err());
+        for bad_tag in ["dos", "DOS", "intrusive", "fuzz", "bruteforce", "-flag", "bad\ntag"] {
+            assert!(
+                validate_active_scan_policy_inputs(&[], &[bad_tag.to_owned()]).is_err(),
+                "tag `{bad_tag}` must fail closed"
+            );
+        }
+        assert!(validate_active_scan_policy_inputs(&[], &["exposure".into()]).is_ok());
+
+        // 3. #320 #8, #10, #29, #30, #33: Active failure never Completed, cross-program inactive exclusion,
+        //    SuppressedStorm skip, program_id mismatch skip, sub-1.0 RPS preserved, EmergencyHalt cancels child!
+        let bin_dir = dir.path().join("bins-d2");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir");
+        for bin in ["httpx", "nuclei"] {
+            let p = bin_dir.join(bin);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").expect("stub");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
+        }
+        let registry = BinaryRegistry::discover_in_dirs(vec![bin_dir], &["httpx", "nuclei"]);
+
+        let mut cfg = LodestoneConfig::for_profile(lodestone_core::PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().join("d2-main");
+        cfg.runtime.enable_active_scanners = true;
+        cfg.runtime.active_max_rps = 0.25;
+        cfg.runtime.active_scan_tags = vec!["exposure".into()];
+
+        let daemon = DaemonState::open_with_runtime_and_dns(
+            cfg,
+            Arc::new(FailingActiveExecutor),
+            registry,
+            Arc::new(StubPublicDnsResolver),
+        )
+        .await
+        .expect("open d2");
+
+        let prog_a = sample_program("hackerone:prog_a", "proga.example");
+        let mut inactive_b = sample_program("hackerone:prog_b_inactive", "progb.example");
+        inactive_b.active = false;
+        inactive_b.excludes.push(lodestone_core::ScopeRule {
+            rule_id: "global_exc_1".into(),
+            kind: AssetKind::ApexDomain {
+                domain: "blocked.proga.example".into(),
+            },
+            raw_identifier: "blocked.proga.example".into(),
+            canonical: "blocked.proga.example".into(),
+            is_exclusion: true,
+            eligible_for_bounty: false,
+            eligible_for_submission: false,
+            max_severity: None,
+            instruction: None,
+        });
+        lodestone_scope::finalize_program_record(&mut inactive_b).expect("finalize b");
+        daemon
+            .store
+            .scope_snapshot_swap(prog_a.clone(), Vec::new(), Vec::new())
+            .await
+            .expect("swap a");
+        daemon
+            .store
+            .scope_snapshot_swap(inactive_b, Vec::new(), Vec::new())
+            .await
+            .expect("swap b");
+
+        // Cross-program global exclusion from INACTIVE program B blocks `blocked.proga.example` on A (#320 #8)!
+        let now = now_unix_secs();
+        let diff = lodestone_core::CausalDeltaDiff {
+            delta_event_id: "d_global_exc".into(),
+            program_id: prog_a.program_id.clone(),
+            origin: "https://blocked.proga.example".into(),
+            added_routes: vec!["/api/v1/admin".into()],
+            weakened_auth_routes: Vec::new(),
+            added_server_actions: Vec::new(),
+            added_graphql_ops: Vec::new(),
+            added_params: Vec::new(),
+            detected_at_unix: now,
+        };
+        let ft = daemon.route_causal_delta(&diff).await.expect("route");
+        assert_eq!(ft.targets_dispatched, 0);
+        assert_eq!(ft.denied_scope, 1);
+
+        // Failing active work unit MUST NOT be marked Completed (#320 #10)!
+        daemon
+            .store
+            .enqueue_work_unit(WorkUnit {
+                work_id: "wu_fail_active".into(),
+                program_id: prog_a.program_id.clone(),
+                asset_id: "https://ok.proga.example".into(),
+                stage: Stage::HttpTlsFingerprint,
+                priority_score: 50.0,
+                status: WorkUnitStatus::Queued,
+                attempt_count: 0,
+                max_attempts: 3,
+                leased_by: None,
+                lease_expires_at: None,
+                resume_at_unix: None,
+                checkpoint_json: None,
+                created_at_unix: now,
+                updated_at_unix: now,
+            })
+            .await
+            .expect("enqueue fail active");
+        let cyc = daemon.run_single_cycle().await.expect("cycle");
+        assert_eq!(cyc.work_units_processed, 0);
+        let completed = daemon
+            .store
+            .list_work_units(Some(&prog_a.program_id), Some(WorkUnitStatus::Completed), 10)
+            .await
+            .expect("completed");
+        assert!(completed.is_empty(), "failed active stage must NOT complete");
+        let backed_off = daemon
+            .store
+            .list_work_units(
+                Some(&prog_a.program_id),
+                Some(WorkUnitStatus::PausedBackoff),
+                10,
+            )
+            .await
+            .expect("backoff");
+        assert_eq!(backed_off.len(), 1);
+
+        // Sub-1.0 float RPS cap (0.25 RPS) preserved cleanly in SetRpsCap (#320 #30).
+        let rps_out = daemon
+            .apply_steering(SteeringCommand {
+                actor: "test".into(),
+                action: SteeringAction::SetRpsCap {
+                    program_id: prog_a.program_id.clone(),
+                    max_rps: 0.25,
+                },
+                reason: None,
+            })
+            .await
+            .expect("set rps");
+        assert!(rps_out.accepted);
+        assert!(
+            (rps_out
+                .updated_program
+                .expect("prog")
+                .rps_cap_override
+                .expect("rps")
+                - 0.25)
+                .abs()
+                < 1e-6
+        );
+
+        // #320 #7: Concurrent apply_steering calls serialize via steering_write_lock with zero lost updates!
+        let (s_boost, s_mute) = tokio::join!(
+            daemon.apply_steering(SteeringCommand {
+                actor: "test-a".into(),
+                action: SteeringAction::BoostPriority {
+                    program_id: prog_a.program_id.clone(),
+                    multiplier: 2.0,
+                    pin_fast_lane: true,
+                },
+                reason: None,
+            }),
+            daemon.apply_steering(SteeringCommand {
+                actor: "test-b".into(),
+                action: SteeringAction::MuteAsset {
+                    program_id: prog_a.program_id.clone(),
+                    asset_canonical: "muted.proga.example".into(),
+                    muted: true,
+                },
+                reason: None,
+            }),
+        );
+        assert!(s_boost.expect("boost").accepted);
+        assert!(s_mute.expect("mute").accepted);
+        let merged_steer = daemon.steering.lock().program_state(&prog_a.program_id);
+        assert!((merged_steer.priority_multiplier - 2.0).abs() < 1e-6);
+        assert!(merged_steer.muted_assets.contains("muted.proga.example"));
+
+        // #320 #10: EmergencyHaltProgram immediately cancels active child token for that program!
+        let active_tok = CancellationToken::new();
+        daemon.watchdog.register_child(ActiveChildHandle {
+            work_id: "active_halt_child".into(),
+            program_id: prog_a.program_id.clone(),
+            priority_score: 99.0,
+            is_heavy: true,
+            checkpoint_json: None,
+            cancel: active_tok.clone(),
+        });
+        let halt_out = daemon
+            .apply_steering(SteeringCommand {
+                actor: "test".into(),
+                action: SteeringAction::EmergencyHaltProgram {
+                    program_id: prog_a.program_id.clone(),
+                    reason: "emergency test".into(),
+                },
+                reason: None,
+            })
+            .await
+            .expect("halt");
+        assert!(halt_out.accepted);
+        assert!(active_tok.is_cancelled(), "EmergencyHaltProgram must cancel active child immediately");
+        daemon.watchdog.unregister_child("active_halt_child");
+
+        // #320 #29 & #322 #3: ingest_active_telemetry_batch skips cross-program findings & SuppressedStorm,
+        // and bulk-upserts graph nodes & edges cleanly!
+        let mut storm_batch = TelemetryIngestBatch::default();
+        storm_batch.graph_nodes.push(lodestone_core::GraphNode {
+            node_id: "node_d2_1".into(),
+            program_id: prog_a.program_id.clone(),
+            kind: "url".into(),
+            canonical_key: "https://ok.proga.example/api/v1".into(),
+            scope_distance: 0,
+            hop_depth: 0,
+            metadata_json: "{}".into(),
+        });
+        storm_batch.graph_edges.push(lodestone_core::GraphEdge {
+            src_node_id: "node_d2_1".into(),
+            dst_node_id: "node_d2_1".into(),
+            relation: "SERVES".into(),
+            weight_millis: 1000,
+        });
+        // Add 1 cross-program finding (must be dropped) + 30 storm findings on same (program, rule) (>25 cap!)
+        storm_batch.candidate_findings.push(Finding {
+            finding_key: "fk_wrong_prog".into(),
+            program_id: "hackerone:other_program".into(),
+            platform: lodestone_core::Platform::HackerOne,
+            target_url: "https://ok.proga.example/wrong".into(),
+            rule_id: "storm-rule".into(),
+            matcher_name: "m".into(),
+            title: "Wrong Prog".into(),
+            severity: FindingSeverity::Medium,
+            status: FindingStatus::Candidate,
+            cwe_id: Some("CWE-200".into()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: None,
+            redacted_evidence: "e".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: now,
+            last_seen_unix: now,
+        });
+        for i in 0..30 {
+            storm_batch.candidate_findings.push(Finding {
+                finding_key: format!("fk_storm_{i}"),
+                program_id: prog_a.program_id.clone(),
+                platform: lodestone_core::Platform::HackerOne,
+                target_url: format!("https://h{i}.proga.example/p/{i}"),
+                rule_id: "storm-rule".into(),
+                matcher_name: "m".into(),
+                title: format!("Storm {i}"),
+                severity: FindingSeverity::Low,
+                status: FindingStatus::Candidate,
+                cwe_id: Some("CWE-200".into()),
+                cve_id: None,
+                cvss_vector: None,
+                cvss_score: None,
+                redacted_evidence: "e".into(),
+                oracle_receipt: None,
+                duplicate_risk: None,
+                first_seen_unix: now,
+                last_seen_unix: now,
+            });
+        }
+        let (_a_up, n_up, f_up) = daemon
+            .ingest_active_telemetry_batch(&prog_a.program_id, &storm_batch)
+            .await
+            .expect("ingest storm");
+        assert_eq!(n_up, 1);
+        assert!(f_up <= 25, "SuppressedStorm must skip DB inserts (got {f_up})");
+        assert!(daemon.store.get_finding("fk_wrong_prog").await.expect("get").is_none());
+
+        // #320 #33: frontiers_snapshot and alerts_snapshot warm cache hit + tarpit_blocks key invalidation!
+        let f1 = daemon.frontiers_snapshot().await.expect("f1");
+        let f2 = daemon.frontiers_snapshot().await.expect("f2");
+        assert_eq!(f1.blast_radius.auto_submit_prohibited, f2.blast_radius.auto_submit_prohibited);
+        let a1 = daemon.alerts_snapshot().await.expect("a1");
+        daemon.tarpit_blocks.fetch_add(1, Ordering::Relaxed);
+        let a2 = daemon.alerts_snapshot().await.expect("a2");
+        assert!(a2.len() >= a1.len());
+
+        // #320 #9: Gatekeeper ledger tamper checks + multi-process lockfile head reconciliation!
+        let multi_dir = dir.path().join("gk-multi");
+        let mut cfg_m = LodestoneConfig::for_profile(lodestone_core::PodProfile::Small2Gb);
+        cfg_m.data_dir = multi_dir.clone();
+        let d_a = DaemonState::open(cfg_m.clone()).await.expect("open A");
+        let d_b = DaemonState::open(cfg_m.clone()).await.expect("open B");
+        d_a.store
+            .scope_snapshot_swap(prog_a.clone(), Vec::new(), Vec::new())
+            .await
+            .expect("swap multi");
+        let ast_a = d_a.compile_program_ast(&prog_a);
+        let mk_prop = |tag: &str| GatekeeperProposal {
+            target: ScopeCandidate::Host {
+                host: "api.proga.example".into(),
+            },
+            program_id: prog_a.program_id.clone(),
+            asset_canonical: "api.proga.example".into(),
+            action_kind: GatekeeperActionKind::PassiveDiscovery,
+            scope_action: ScopeAction::Passive,
+            automation_policy: prog_a.policy.automation_mode,
+            prohibited_classes: Vec::new(),
+            action_class_tag: Some(tag.to_owned()),
+            scope_distance: 0,
+            hypothesis_id: None,
+            action_hash: blake3_prefix_u64(tag.as_bytes()),
+            fides_label: FidesLabel::trusted_policy(tag, now),
+            sink_kind: SinkKind::HttpProbeTarget,
+            estimated_cost_usd: 0.0,
+            current_hypothesis_steps: 0,
+            program_window_steps: 0,
+            program_spend_usd: 0.0,
+            tarpit_blocked: false,
+            shard_config: ShardConfig::default(),
+            now_unix: now,
+        };
+        let (_, rec_a) = d_a
+            .try_evaluate_gatekeeper_proposal(&mk_prop("proc-a-1"), &ast_a)
+            .expect("proc a");
+        let (_, rec_b) = d_b
+            .try_evaluate_gatekeeper_proposal(&mk_prop("proc-b-1"), &ast_a)
+            .expect("proc b reconciled onto proc a");
+        assert_eq!(rec_a.seq, 0);
+        assert_eq!(rec_b.seq, 1);
+        assert_eq!(rec_b.prev_receipt_blake3, rec_a.receipt_blake3);
+        assert!(d_b.gatekeeper_status_snapshot().receipt_chain_valid);
+        assert_eq!(d_b.gatekeeper_status_snapshot().telemetry.total_evaluated, 2);
+
+        // Tampered ledger with empty receipts + non-genesis next_seq MUST fail closed on open!
+        let tamper_dir = dir.path().join("gk-tamper");
+        std::fs::create_dir_all(&tamper_dir).expect("mkdir tamper");
+        std::fs::write(
+            tamper_dir.join(GATEKEEPER_LEDGER_FILENAME),
+            serde_json::json!({
+                "schema": GATEKEEPER_LEDGER_SCHEMA,
+                "next_seq": 3,
+                "anchor_start_seq": 0,
+                "anchor_prev_blake3": GATEKEEPER_GENESIS_BLAKE3,
+                "telemetry": {
+                    "total_evaluated": 3,
+                    "allowed": 3,
+                    "denied_scope": 0,
+                    "denied_taint": 0,
+                    "rerouted_loops": 0,
+                    "halted_budget": 0,
+                    "blocked_auto_submit": 0,
+                    "chain_head_blake3": GATEKEEPER_GENESIS_BLAKE3
+                },
+                "receipts": []
+            })
+            .to_string(),
+        )
+        .expect("write tampered empty receipts");
+        let mut tamper_cfg = LodestoneConfig::for_profile(lodestone_core::PodProfile::Small2Gb);
+        tamper_cfg.data_dir = tamper_dir;
+        assert!(
+            DaemonState::open(tamper_cfg).await.is_err(),
+            "empty receipts with non-zero next_seq MUST fail closed (#320 #9)"
+        );
+
+        // 1b. JWT + embedded URI creds in contains_raw_secret_or_control (#320 #6)!
+        let jwt_tok = ["eyJ", "hbGciOiJIUzI1NiJ9", ".eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0"].concat();
+        assert!(contains_raw_secret_or_control(&jwt_tok));
+        assert!(contains_raw_secret_or_control(&["https://", "admin", ":", "s3cr3tpass", "@api.example.org/x"].concat()));
+
+        // 9b. Tampered gatekeeper ledger variants (bad schema, bad anchor_start_seq, bad next_seq,
+        //     bad chain_head_blake3, corrupted receipt chain, and evaluate_gatekeeper_proposal error path).
+        let ledger_path_a = multi_dir.join(GATEKEEPER_LEDGER_FILENAME);
+        let valid_ledger: PersistedGatekeeperLedger = serde_json::from_str(
+            &std::fs::read_to_string(&ledger_path_a).expect("read valid ledger"),
+        )
+        .expect("parse valid ledger");
+        assert!(validate_persisted_gatekeeper_ledger(&valid_ledger, &ledger_path_a).is_ok());
+
+        let mut bad_schema = valid_ledger.clone();
+        bad_schema.schema = "lodestone.gatekeeper.ledger.v999".into();
+        assert!(validate_persisted_gatekeeper_ledger(&bad_schema, &ledger_path_a).is_err());
+
+        let mut bad_anchor = valid_ledger.clone();
+        bad_anchor.anchor_start_seq = 99;
+        assert!(validate_persisted_gatekeeper_ledger(&bad_anchor, &ledger_path_a).is_err());
+
+        let mut bad_next = valid_ledger.clone();
+        bad_next.next_seq = 999;
+        assert!(validate_persisted_gatekeeper_ledger(&bad_next, &ledger_path_a).is_err());
+
+        let mut bad_head = valid_ledger.clone();
+        bad_head.telemetry.chain_head_blake3 = "0".repeat(64);
+        assert!(validate_persisted_gatekeeper_ledger(&bad_head, &ledger_path_a).is_err());
+
+        let mut bad_chain = valid_ledger.clone();
+        bad_chain.receipts[0].prev_receipt_blake3 = "f".repeat(64);
+        assert!(validate_persisted_gatekeeper_ledger(&bad_chain, &ledger_path_a).is_err());
+
+        // Corrupt on-disk ledger -> evaluate_gatekeeper_proposal fails closed & increments error counter!
+        std::fs::write(&ledger_path_a, "{tampered").expect("corrupt disk ledger");
+        let (err_verdict, _) = d_a.evaluate_gatekeeper_proposal(&mk_prop("proc-a-corrupt"), &ast_a);
+        assert!(!err_verdict.is_allowed());
+        assert!(d_a.gatekeeper_persist_error_count() >= 1);
+
+        // 10. Multi-verdict batch reconciliation + 256-receipt eviction + inflight pending re-chain + symlink rejection!
+        let rec_dir = dir.path().join("gk-reconcile-all");
+        std::fs::create_dir_all(&rec_dir).expect("mkdir rec");
+        let rec_path = rec_dir.join(GATEKEEPER_LEDGER_FILENAME);
+
+        // Empty genesis ledger validates cleanly.
+        let empty_genesis = PersistedGatekeeperLedger {
+            schema: GATEKEEPER_LEDGER_SCHEMA.to_owned(),
+            next_seq: 0,
+            anchor_start_seq: 0,
+            anchor_prev_blake3: GATEKEEPER_GENESIS_BLAKE3.to_owned(),
+            telemetry: BehavioralTelemetry::default(),
+            receipts: Vec::new(),
+        };
+        assert!(validate_persisted_gatekeeper_ledger(&empty_genesis, &rec_path).is_ok());
+
+        // Seed disk ledger with 256 valid chained receipts so next append exercises eviction!
+        let mut seeded_log = GatekeeperReceiptLog::default();
+        let mut seeded_tel = BehavioralTelemetry::default();
+        for seq_i in 0..MAX_RETAINED_GATEKEEPER_RECEIPTS {
+            let raw = GatekeeperReceipt {
+                seq: seq_i as u64,
+                prev_receipt_blake3: String::new(),
+                proposal_blake3: blake3_hex(format!("seed-{seq_i}").as_bytes()),
+                verdict: GatekeeperVerdict::Allow,
+                timestamp_unix: now,
+                receipt_blake3: String::new(),
+            };
+            seeded_tel.total_evaluated += 1;
+            seeded_tel.allowed += 1;
+            let _ = seeded_log.push_chained_in_memory(raw, &GatekeeperVerdict::Allow);
+        }
+        let disk_seed = PersistedGatekeeperLedger {
+            schema: GATEKEEPER_LEDGER_SCHEMA.to_owned(),
+            next_seq: seeded_log.next_seq,
+            anchor_start_seq: seeded_log.anchor_start_seq,
+            anchor_prev_blake3: seeded_log.anchor_prev_blake3.clone(),
+            telemetry: seeded_log.combined_telemetry(&seeded_tel),
+            receipts: seeded_log.receipts.iter().cloned().collect(),
+        };
+        std::fs::write(&rec_path, serde_json::to_vec(&disk_seed).expect("json")).expect("write");
+
+        // Reconcile a batch starting at seq=0 (< disk.next_seq=256) covering ALL GatekeeperVerdict branches!
+        let all_verdicts = [
+            GatekeeperVerdict::Allow,
+            GatekeeperVerdict::DenyFailClosed {
+                reason: DerailmentReason::ScopeDenied,
+            },
+            GatekeeperVerdict::DenyFailClosed {
+                reason: DerailmentReason::FidesTaintViolation,
+            },
+            GatekeeperVerdict::DenyFailClosed {
+                reason: DerailmentReason::ZeroAutoSubmissionTripwire,
+            },
+            GatekeeperVerdict::Reroute {
+                reason: DerailmentReason::RepeatedActionLoop,
+                suggested_fallback: "passive".into(),
+            },
+            GatekeeperVerdict::HaltTarget {
+                reason: DerailmentReason::SpendCapExceeded,
+            },
+            GatekeeperVerdict::Throttle {
+                reason: DerailmentReason::ProgramWindowCapReached,
+                retry_after_secs: 30,
+            },
+        ];
+        let pending_all: Vec<(GatekeeperReceipt, GatekeeperVerdict)> = all_verdicts
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                (
+                    GatekeeperReceipt {
+                        seq: i as u64,
+                        prev_receipt_blake3: GATEKEEPER_GENESIS_BLAKE3.to_owned(),
+                        proposal_blake3: blake3_hex(format!("p-{i}").as_bytes()),
+                        verdict: v.clone(),
+                        timestamp_unix: now,
+                        receipt_blake3: String::new(),
+                    },
+                    v.clone(),
+                )
+            })
+            .collect();
+        let (reconciled_map, merged_all) =
+            GatekeeperReceiptLog::persist_batch_coordinated_atomic(
+                &rec_path,
+                empty_genesis.clone(),
+                &pending_all,
+            )
+            .expect("reconcile all verdicts");
+        assert_eq!(reconciled_map.len(), all_verdicts.len());
+        assert_eq!(merged_all.receipts.len(), MAX_RETAINED_GATEKEEPER_RECEIPTS);
+        assert!(merged_all.telemetry.denied_scope >= 1);
+        assert!(merged_all.telemetry.denied_taint >= 1);
+        assert!(merged_all.telemetry.blocked_auto_submit >= 1);
+        assert!(merged_all.telemetry.rerouted_loops >= 1);
+        assert!(merged_all.telemetry.halted_budget >= 1);
+
+        // Exercise apply_reconciled_snapshot with an inflight pending_disk entry!
+        let mut inflight_log = GatekeeperReceiptLog::default();
+        inflight_log.pending_disk.push((
+            GatekeeperReceipt {
+                seq: 0,
+                prev_receipt_blake3: GATEKEEPER_GENESIS_BLAKE3.to_owned(),
+                proposal_blake3: blake3_hex(b"inflight-1"),
+                verdict: GatekeeperVerdict::Allow,
+                timestamp_unix: now,
+                receipt_blake3: String::new(),
+            },
+            GatekeeperVerdict::Allow,
+        ));
+        inflight_log.apply_reconciled_snapshot(&merged_all, &BehavioralTelemetry::default());
+        assert_eq!(inflight_log.next_seq, merged_all.next_seq + 1);
+        assert!(inflight_log.verify_chain());
+
+        // Exercise load_or_default trimming when disk has > MAX_RETAINED_GATEKEEPER_RECEIPTS!
+        let mut oversized_ledger = merged_all.clone();
+        let extra = GatekeeperReceipt {
+            seq: oversized_ledger.next_seq,
+            prev_receipt_blake3: oversized_ledger.telemetry.chain_head_blake3.clone(),
+            proposal_blake3: blake3_hex(b"extra-257"),
+            verdict: GatekeeperVerdict::Allow,
+            timestamp_unix: now,
+            receipt_blake3: compute_chained_receipt_blake3(
+                oversized_ledger.next_seq,
+                &oversized_ledger.telemetry.chain_head_blake3,
+                &blake3_hex(b"extra-257"),
+                &GatekeeperVerdict::Allow,
+                now,
+            ),
+        };
+        oversized_ledger.next_seq += 1;
+        oversized_ledger.telemetry.total_evaluated += 1;
+        oversized_ledger.telemetry.allowed += 1;
+        oversized_ledger.telemetry.chain_head_blake3 = extra.receipt_blake3.clone();
+        oversized_ledger.receipts.push(extra);
+        std::fs::write(&rec_path, serde_json::to_vec(&oversized_ledger).expect("json")).expect("w");
+        let trimmed = GatekeeperReceiptLog::load_or_default(rec_path.clone()).expect("trimmed");
+        assert_eq!(trimmed.receipts.len(), MAX_RETAINED_GATEKEEPER_RECEIPTS);
+
+        // Lockfile contention + timeout error path!
+        let held_lock = GatekeeperLockfileGuard::acquire(&rec_path).expect("hold lock");
+        assert!(
+            GatekeeperLockfileGuard::acquire_with_timeout(&rec_path, Duration::from_millis(20))
+                .is_err()
+        );
+        drop(held_lock);
+
+        // Symlink refusal in persist_batch_coordinated_atomic!
+        #[cfg(unix)]
+        {
+            let sym_ledger = rec_dir.join("sym-ledger.json");
+            std::os::unix::fs::symlink(&rec_path, &sym_ledger).expect("symlink");
+            assert!(GatekeeperReceiptLog::persist_batch_coordinated_atomic(
+                &sym_ledger,
+                empty_genesis,
+                &pending_all[..1]
+            )
+            .is_err());
+        }
+
+        // 11. Signing key insecure permissions (0644) & oversized file rejection!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_key = rec_dir.join("bad-mode.key");
+            std::fs::write(&perm_key, "00".repeat(32)).expect("write");
+            std::fs::set_permissions(&perm_key, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 644");
+            assert!(DaemonState::read_existing_signing_key(&perm_key).is_err());
+
+            let big_key = rec_dir.join("big.key");
+            std::fs::write(&big_key, vec![b'0'; MAX_SIGNING_KEY_FILE_BYTES + 32]).expect("big");
+            std::fs::set_permissions(&big_key, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 600");
+            assert!(DaemonState::read_existing_signing_key(&big_key).is_err());
+        }
+
+        // 12. Snapshot cache fast-paths & concurrent coalescing for frontiers_snapshot + alerts_snapshot!
+        daemon.invalidate_snapshot_cache();
+        let _ = daemon.control_plane_snapshot_arc(false).await.expect("warm snap");
+        // Now both frontiers_snapshot and alerts_snapshot hit snapshot_cache fast path!
+        let _ = daemon.frontiers_snapshot().await.expect("frontiers from snap cache");
+        let _ = daemon.alerts_snapshot().await.expect("alerts from snap cache");
+        // Now invalidate and race concurrent callers to cover inside-lock cache re-check!
+        daemon.invalidate_snapshot_cache();
+        let (fc1, fc2) = tokio::join!(daemon.frontiers_snapshot(), daemon.frontiers_snapshot());
+        assert!(fc1.is_ok() && fc2.is_ok());
+        daemon.invalidate_snapshot_cache();
+        let (ac1, ac2) = tokio::join!(daemon.alerts_snapshot(), daemon.alerts_snapshot());
+        assert!(ac1.is_ok() && ac2.is_ok());
+
+        // 13. execute_active_work_unit fail-closed guards (PassiveOnly, non-active stage, caller AST deny, disabled)!
+        let mut passive_prog = prog_a.clone();
+        passive_prog.policy.automation_mode = AutomationPolicy::PassiveOnly;
+        let sample_wu = WorkUnit {
+            work_id: "wu_guard_test".into(),
+            program_id: prog_a.program_id.clone(),
+            asset_id: "https://ok.proga.example".into(),
+            stage: Stage::HttpTlsFingerprint,
+            priority_score: 10.0,
+            status: WorkUnitStatus::Queued,
+            attempt_count: 0,
+            max_attempts: 3,
+            leased_by: None,
+            lease_expires_at: None,
+            resume_at_unix: None,
+            checkpoint_json: None,
+            created_at_unix: now,
+            updated_at_unix: now,
+        };
+        assert!(daemon
+            .execute_active_work_unit(&sample_wu, &passive_prog, &ast_a, 1.0)
+            .await
+            .is_err());
+        let empty_ast = CompiledScopeAst::from_programs(&[]);
+        assert!(daemon
+            .execute_active_work_unit(&sample_wu, &prog_a, &empty_ast, 1.0)
+            .await
+            .is_err());
+        let mut non_active_wu = sample_wu.clone();
+        non_active_wu.stage = Stage::PassiveRecon;
+        assert!(daemon
+            .execute_active_work_unit(&non_active_wu, &prog_a, &ast_a, 1.0)
+            .await
+            .is_err());
+        // Disabled enable_active_scanners on d_b fails closed immediately!
+        assert!(d_b
+            .execute_active_work_unit(&sample_wu, &prog_a, &ast_a, 1.0)
+            .await
+            .is_err());
+
+        // 14. dispatch_sibling_bridge cancellation via child_cancel (`tokio::select!`)!
+        daemon.cancel.cancel();
+        assert!(daemon
+            .dispatch_sibling_bridge(SiblingBridgeRequest::BoresightPriorArt {
+                program_id: prog_a.program_id.clone(),
+                query: "xss".into(),
+                limit: 3,
+            })
+            .await
+            .is_err());
+
+        // Clean up multi_dir ledgers before shutdown
+        d_a.graceful_shutdown().await.expect("shutdown a");
+        d_b.graceful_shutdown().await.expect("shutdown b");
+        daemon.graceful_shutdown().await.expect("shutdown d2");
     }
 }

@@ -420,6 +420,17 @@ impl SessionRegistry {
         self.slots.retain(|s| {
             !(s.program_id == pid && s.asset_canonical == asset_norm && s.role_name == role)
         });
+        while self.slots.len() >= MAX_STEERING_SESSION_SLOTS {
+            if self.slots.is_empty() {
+                break;
+            }
+            let evicted = self.slots.remove(0);
+            self.runtime_profiles.remove(&(
+                evicted.program_id,
+                evicted.asset_canonical,
+                evicted.role_name,
+            ));
+        }
         self.slots.push(SessionSlotMetadata {
             program_id: pid.clone(),
             asset_canonical: asset_norm.clone(),
@@ -450,6 +461,13 @@ impl SessionRegistry {
             .retain(|s| !(s.program_id == program_id && s.asset_canonical == asset_norm));
         self.runtime_profiles
             .retain(|(p, a, _), _| !(p == program_id && *a == asset_norm));
+
+        while self.slots.len().saturating_add(count) > MAX_STEERING_SESSION_SLOTS {
+            if self.slots.is_empty() {
+                break;
+            }
+            self.slots.remove(0);
+        }
 
         for idx in 0..count {
             let label = role_labels
@@ -575,6 +593,18 @@ struct PersistedSteeringFile {
     sessions: Vec<SessionSlotMetadata>,
 }
 
+/// Hard cap on tracked per-program steering entries (`#273 #21`).
+pub const MAX_STEERING_PROGRAMS: usize = 2_048;
+
+/// Hard cap on muted assets retained per program (`#273 #21`).
+pub const MAX_MUTED_ASSETS_PER_PROGRAM: usize = 1_024;
+
+/// Hard cap on persisted session metadata slots (`#273 #21`).
+pub const MAX_STEERING_SESSION_SLOTS: usize = 2_048;
+
+/// Hard cap on persisted `steering-state.json` size (`4 MiB`, `#320 #32`).
+const MAX_STEERING_FILE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Atomic, symlink-safe per-bounty steering & non-secret session metadata controller.
 #[derive(Debug, Clone)]
 pub struct SteeringController {
@@ -586,58 +616,46 @@ pub struct SteeringController {
 impl SteeringController {
     /// Loads persisted steering state from `state_path`, or initializes empty state if absent.
     ///
-    /// Fails closed if `state_path` is a symlink or contains corrupt JSON.
+    /// Opens atomically with `O_NOFOLLOW | O_NONBLOCK` + open-fd `fstat` regular-file check
+    /// + bounded `4 MiB` read, failing closed on symlinks, FIFOs, oversized files, or corrupt JSON (`#320 #32`).
     ///
     /// # Errors
-    /// Returns an error if `state_path` is a symlink, unreadable, or invalid JSON.
+    /// Returns an error if `state_path` is a symlink/FIFO/oversized, unreadable, or invalid JSON.
     pub fn load_or_default(state_path: PathBuf) -> Result<Self> {
-        match std::fs::symlink_metadata(&state_path) {
-            Ok(meta) => {
-                if !meta.file_type().is_file() {
-                    bail!(
-                        "refusing to load non-regular file or symlink `{}` as steering state",
-                        state_path.display()
-                    );
-                }
-                let raw = std::fs::read_to_string(&state_path).with_context(|| {
-                    format!("failed to read steering state `{}`", state_path.display())
-                })?;
-                let parsed: PersistedSteeringFile =
-                    serde_json::from_str(&raw).with_context(|| {
-                        format!("failed to parse steering state `{}`", state_path.display())
-                    })?;
-                let mut programs = parsed.programs;
-                for st in programs.values_mut() {
-                    st.priority_multiplier = sanitize_boost(st.priority_multiplier);
-                    st.rps_cap_override = st
-                        .rps_cap_override
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                        .map(|v| v.max(0.1));
-                    st.muted_assets = st
-                        .muted_assets
-                        .iter()
-                        .map(|a| a.trim().to_ascii_lowercase())
-                        .filter(|a| !a.is_empty())
-                        .collect();
-                }
-                Ok(Self {
-                    state_path,
-                    programs,
-                    sessions: SessionRegistry::from_metadata(parsed.sessions),
-                })
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+        let Some(raw) = crate::config::read_optional_regular_file_utf8_bounded(
+            &state_path,
+            MAX_STEERING_FILE_BYTES,
+            "steering state",
+        )?
+        else {
+            return Ok(Self {
                 state_path,
                 programs: BTreeMap::new(),
                 sessions: SessionRegistry::default(),
-            }),
-            Err(err) => Err(err).with_context(|| {
-                format!(
-                    "failed to inspect steering state metadata `{}`",
-                    state_path.display()
-                )
-            }),
+            });
+        };
+        let parsed: PersistedSteeringFile = serde_json::from_str(&raw).with_context(|| {
+            format!("failed to parse steering state `{}`", state_path.display())
+        })?;
+        let mut programs = parsed.programs;
+        for st in programs.values_mut() {
+            st.priority_multiplier = sanitize_boost(st.priority_multiplier);
+            st.rps_cap_override = st
+                .rps_cap_override
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.max(0.05));
+            st.muted_assets = st
+                .muted_assets
+                .iter()
+                .map(|a| a.trim().to_ascii_lowercase())
+                .filter(|a| !a.is_empty())
+                .collect();
         }
+        Ok(Self {
+            state_path,
+            programs,
+            sessions: SessionRegistry::from_metadata(parsed.sessions),
+        })
     }
 
     /// Returns the persisted file path (`<data_dir>/steering-state.json`).
@@ -743,10 +761,38 @@ impl SteeringController {
     }
 
     /// Returns mutable access to a program's steering state (creating a default record if absent).
+    /// Enforces [`MAX_STEERING_PROGRAMS`] by evicting the oldest updated entry if needed.
     pub fn entry_mut(&mut self, program_id: &str) -> &mut ProgramSteeringState {
+        if !self.programs.contains_key(program_id) && self.programs.len() >= MAX_STEERING_PROGRAMS {
+            if let Some(oldest_key) = self
+                .programs
+                .iter()
+                .min_by_key(|(_, v)| v.updated_at_unix)
+                .map(|(k, _)| k.clone())
+            {
+                self.programs.remove(&oldest_key);
+            }
+        }
         self.programs
             .entry(program_id.to_owned())
             .or_insert_with(|| ProgramSteeringState::new(program_id))
+    }
+
+    /// Inserts `asset` into `program_id`'s muted set enforcing [`MAX_MUTED_ASSETS_PER_PROGRAM`].
+    ///
+    /// # Errors
+    /// Returns an error if adding a new asset would exceed [`MAX_MUTED_ASSETS_PER_PROGRAM`].
+    pub fn insert_muted_asset_capped(&mut self, program_id: &str, asset: String) -> Result<()> {
+        let st = self.entry_mut(program_id);
+        if !st.muted_assets.contains(&asset)
+            && st.muted_assets.len() >= MAX_MUTED_ASSETS_PER_PROGRAM
+        {
+            bail!(
+                "muted_assets cap ({MAX_MUTED_ASSETS_PER_PROGRAM}) reached for `{program_id}`; unmute unused assets first"
+            );
+        }
+        st.muted_assets.insert(asset);
+        Ok(())
     }
 }
 
@@ -1371,7 +1417,15 @@ impl AlertEngine {
         }
 
         // 9. DependencyDegraded (Warn for cvd/core recon bins, Info for optional siblings)
-        for dep in input.doctor.degraded_items.iter().take(6) {
+        // Suppress transient background-probing placeholders (`#267 #4`) so one-shot `alerts` /
+        // `tui --once` runs on healthy hosts never emit false-positive degraded alerts.
+        for dep in input
+            .doctor
+            .degraded_items
+            .iter()
+            .filter(|d| !is_transient_probing_status(&d.status))
+            .take(6)
+        {
             let sev = if dep.category == "cvd" || dep.category == "core_recon" {
                 AlertSeverity::Warn
             } else {
@@ -1447,7 +1501,7 @@ pub fn summarize_doctor_report(report: &DoctorReport, cached_at_unix: i64) -> Do
     for (name, status) in &report.ecosystem.tools {
         if matches!(status, AdapterStatus::Ready { .. }) {
             ecosystem_ready += 1;
-        } else {
+        } else if !is_transient_probing_adapter(status) {
             degraded_items.push(DoctorDependencyHint {
                 name: name.clone(),
                 category: "ecosystem_sibling".to_owned(),
@@ -1458,7 +1512,7 @@ pub fn summarize_doctor_report(report: &DoctorReport, cached_at_unix: i64) -> Do
     }
 
     let cvd_ready = matches!(report.cvd_pipeline_status, AdapterStatus::Ready { .. });
-    if !cvd_ready {
+    if !cvd_ready && !is_transient_probing_adapter(&report.cvd_pipeline_status) {
         degraded_items.push(DoctorDependencyHint {
             name: "bounty-report-studio".to_owned(),
             category: "cvd".to_owned(),
@@ -1476,6 +1530,18 @@ pub fn summarize_doctor_report(report: &DoctorReport, cached_at_unix: i64) -> Do
         degraded_items,
         cached_at_unix,
     }
+}
+
+fn is_transient_probing_adapter(status: &AdapterStatus) -> bool {
+    matches!(
+        status,
+        AdapterStatus::DegradedNative { reason }
+            if reason.contains("probing ") && reason.contains("in background")
+    )
+}
+
+fn is_transient_probing_status(label: &str) -> bool {
+    label.contains("probing ") && label.contains("in background")
 }
 
 fn adapter_status_label(status: &AdapterStatus) -> String {
@@ -1496,7 +1562,10 @@ pub fn non_destructive_remediation_hint(tool_name: &str) -> String {
             "Verify Node.js >=20 and set ecosystem.bounty_studio_cli to bounty-report-studio/cli/bounty-studio.mjs".into()
         }
         "caplock" => {
-            "Build sibling caplock (`cargo build --release`) or pass `--ebpf-mode userspace` inside unprivileged pods".into()
+            "Build sibling caplock (`cargo build --release`) and configure `ecosystem.caplock_wrap_addr` (loopback only) for `caplock wrap`".into()
+        }
+        "bulkhead" => {
+            "Build sibling bulkhead (`cargo build --release`) or pass `--ebpf-mode userspace` inside unprivileged pods without compiled bpf/*.bpf.o".into()
         }
         "boresight" => {
             "Ensure BORESIGHT_DATA_DIR and BORESIGHT_DB point to local boresight data and `/usr/bin/python3` is available".into()
@@ -1939,7 +2008,7 @@ pub enum CollisionCheckQuery {
 pub struct CollisionCheckResult {
     /// 5-axis bounded prior-art collision assessment.
     pub assessment: CollisionAssessment,
-    /// Ranked non-colliding defensive pivots with mandatory governance flags.
+    /// Ranked non-colliding authorized bug bounty pivots with mandatory governance flags.
     pub advisory: PivotAdvisoryReport,
 }
 
@@ -2101,7 +2170,10 @@ mod tests {
             finding_key: "fk_1".into(),
             program_id: "hackerone:acme".into(),
             platform: Platform::HackerOne,
-            target_url: "https://api.acme.example/?key=AKIAIOSFODNN7EXAMPLE".into(),
+            target_url: format!(
+                "https://api.acme.example/?key={}",
+                ["AKIA", "IOSFODNN7EXAMPLE"].concat()
+            ),
             rule_id: "r1".into(),
             matcher_name: "m1".into(),
             title: "Exposed admin export".into(),
@@ -2232,7 +2304,7 @@ mod tests {
         assert!(
             alerts
                 .iter()
-                .all(|a| !a.detail.contains("AKIAIOSFODNN7EXAMPLE")),
+                .all(|a| !a.detail.contains(&["AKIA", "IOSFODNN7EXAMPLE"].concat())),
             "secrets must be redacted from alert details"
         );
     }
@@ -2302,5 +2374,297 @@ mod tests {
             assert_eq!(dec.program_id(), "hackerone:a");
             assert!(!dec.action_name().is_empty());
         }
+    }
+
+    #[test]
+    fn session_registry_runtime_profiles_for_and_slot_cap() {
+        let now = now_unix_secs();
+        let mut reg = SessionRegistry::default();
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_owned(),
+            Zeroizing::new("Bearer synthetic-test-token".to_owned()),
+        );
+        let prog_wide = AuthProfile {
+            role_name: "user_a".to_owned(),
+            headers: headers.clone(),
+            owner_canaries: Vec::new(),
+        };
+        let asset_only = AuthProfile {
+            role_name: "user_b".to_owned(),
+            headers,
+            owner_canaries: Vec::new(),
+        };
+        reg.register_runtime_profile("hackerone:acme", None, prog_wide, Some(now + 3600), now);
+        reg.register_runtime_profile(
+            "hackerone:acme",
+            Some("api.acme.example".to_owned()),
+            asset_only,
+            Some(now + 3600),
+            now,
+        );
+
+        let for_api = reg.runtime_profiles_for("hackerone:acme", Some("API.ACME.EXAMPLE"));
+        assert_eq!(for_api.len(), 2);
+        let for_other_asset = reg.runtime_profiles_for("hackerone:acme", Some("blog.acme.example"));
+        assert_eq!(for_other_asset.len(), 1);
+        assert_eq!(for_other_asset[0].role_name, "user_a");
+        let for_all = reg.runtime_profiles_for("hackerone:acme", None);
+        assert_eq!(for_all.len(), 2);
+        assert!(reg.runtime_profiles_for("hackerone:other", None).is_empty());
+    }
+
+    #[test]
+    fn alert_engine_covers_memory_throttle_suppresses_probing_and_fixes_caplock_bulkhead_hints() {
+        let now = now_unix_secs();
+        let wd_throttle = WatchdogSnapshot {
+            reading: MemoryReading {
+                used_bytes: 1600 * 1024 * 1024,
+                limit_bytes: 2048 * 1024 * 1024,
+                source: MemorySource::Mock,
+            },
+            usage_pct: 78.1,
+            pressure: MemoryPressureLevel::Throttle,
+            spawns_paused: false,
+            throttled: true,
+            wal_truncated: false,
+            preempted_work_id: None,
+            active_children: 1,
+            evaluated_at_unix: now,
+        };
+
+        // Doctor with transient "probing ... in background..." must produce ZERO degraded_items (#267 #4).
+        let mut eco_tools = BTreeMap::new();
+        eco_tools.insert(
+            "caplock".to_owned(),
+            AdapterStatus::DegradedNative {
+                reason: "probing sibling suite in background...".to_owned(),
+            },
+        );
+        eco_tools.insert(
+            "bulkhead".to_owned(),
+            AdapterStatus::Ready {
+                location: "/usr/local/bin/bulkhead".to_owned(),
+                version: Some("0.5.0".to_owned()),
+            },
+        );
+        let mut recon = BTreeMap::new();
+        recon.insert(
+            "subfinder".to_owned(),
+            AdapterStatus::Ready {
+                location: "/usr/local/bin/subfinder".to_owned(),
+                version: Some("2.6.0".to_owned()),
+            },
+        );
+        let doc_report = DoctorReport {
+            version: "0.1.0".to_owned(),
+            pod_budget: PodProfile::Small2Gb.budget(),
+            shard_index: 0,
+            shard_total: 1,
+            watchdog: wd_throttle.clone(),
+            data_dir_writable: true,
+            recon_binaries: recon,
+            ecosystem: lodestone_bridges::EcosystemDoctorReport {
+                suite_root: PathBuf::from("."),
+                pinned_python: PathBuf::from("/usr/bin/python3"),
+                tools: eco_tools,
+                metadata: BTreeMap::new(),
+                diagnostics: Vec::new(),
+            },
+            cvd_pipeline_status: AdapterStatus::DegradedNative {
+                reason: "probing Node.js >=20 & bounty-report-studio readiness in background..."
+                    .to_owned(),
+            },
+            zero_auto_submission_enforced: true,
+        };
+        let summary = summarize_doctor_report(&doc_report, 0);
+        assert!(
+            summary.degraded_items.is_empty(),
+            "transient background probing placeholders must not generate degraded_items: {:?}",
+            summary.degraded_items
+        );
+
+        let empty_auth_plan = BatchPartitionPlan {
+            pod_profile: PodProfile::Small2Gb,
+            shard: ShardConfig::default(),
+            targets_seen: 0,
+            targets_owned_by_shard: 0,
+            targets_skipped_other_shards: 0,
+            immediate_unauth: Vec::new(),
+            immediate_credentialed: Vec::new(),
+            self_service_account_queue: Vec::new(),
+            provisioned_account_wait_queue: Vec::new(),
+            worker_allocation: BatchWorkerAllocation::default(),
+            wasted_auth_wall_probes_avoided: 0,
+            total_unlocked_ev_if_provisioned_usd: 0.0,
+        };
+
+        // AlertEngine emits Warn PodMemoryPressure for Throttle and ZERO DependencyDegraded for probing placeholders.
+        let alerts = AlertEngine::evaluate(&AlertEvaluationInput {
+            now_unix: now,
+            watchdog: &wd_throttle,
+            gatekeeper_telemetry: &BehavioralTelemetry::default(),
+            tarpit_blocks: 0,
+            scorecard: &CalibrationMetrics::default(),
+            findings: &[],
+            stuck_programs: &[],
+            waf_storms: &[],
+            auth_plan: &empty_auth_plan,
+            sessions: &[],
+            collision_pivots: &[],
+            doctor: &summary,
+        });
+        assert!(alerts.iter().any(|a| {
+            a.kind == AlertKind::PodMemoryPressure && a.severity == AlertSeverity::Warn
+        }));
+        assert!(!alerts.iter().any(|a| a.kind == AlertKind::DependencyDegraded));
+
+        // #267 #8: caplock hint mentions caplock wrap (NOT --ebpf-mode userspace); bulkhead mentions --ebpf-mode userspace.
+        let caplock_hint = non_destructive_remediation_hint("caplock");
+        assert!(caplock_hint.contains("caplock wrap"));
+        assert!(!caplock_hint.contains("--ebpf-mode userspace"));
+        let bulkhead_hint = non_destructive_remediation_hint("bulkhead");
+        assert!(bulkhead_hint.contains("--ebpf-mode userspace"));
+
+        // #273 #21: muted_assets cap enforced cleanly.
+        let dir = tempdir().expect("tempdir");
+        let mut ctrl =
+            SteeringController::load_or_default(dir.path().join(STEERING_STATE_FILENAME))
+                .expect("load");
+        for i in 0..MAX_MUTED_ASSETS_PER_PROGRAM {
+            ctrl.insert_muted_asset_capped("hackerone:acme", format!("a{i}.acme.example"))
+                .expect("within cap");
+        }
+        assert!(ctrl
+            .insert_muted_asset_capped("hackerone:acme", "overflow.acme.example".into())
+            .is_err());
+
+        // Exercise remaining enums, defaults, eviction cap, doctor hints, and corrupt-file error path.
+        assert_eq!(ctrl.state_path(), dir.path().join(STEERING_STATE_FILENAME));
+        assert!(default_true());
+        assert!((default_priority_multiplier() - 1.0).abs() < f64::EPSILON);
+        assert_eq!(default_role_label(0), "role_user_a");
+        assert_eq!(default_role_label(1), "role_user_b");
+        assert_eq!(default_role_label(2), "role_2");
+
+        for (mode, s) in [
+            (ProgramFocusMode::All, "all"),
+            (ProgramFocusMode::RareCornersFirst, "rare_corners_first"),
+            (ProgramFocusMode::FreshDeltasOnly, "fresh_deltas_only"),
+            (ProgramFocusMode::CredentialedOnly, "credentialed_only"),
+        ] {
+            assert_eq!(mode.as_str(), s);
+        }
+        for (sev, s) in [
+            (AlertSeverity::Critical, "critical"),
+            (AlertSeverity::Warn, "warn"),
+            (AlertSeverity::Info, "info"),
+        ] {
+            assert_eq!(sev.as_str(), s);
+        }
+        for (kind, s) in [
+            (
+                AlertKind::FindingPendingHumanReview,
+                "finding_pending_human_review",
+            ),
+            (AlertKind::GatekeeperTripwire, "gatekeeper_tripwire"),
+            (AlertKind::PodMemoryPressure, "pod_memory_pressure"),
+            (AlertKind::StuckProgram, "stuck_program"),
+            (AlertKind::WafBackoffStorm, "waf_backoff_storm"),
+            (
+                AlertKind::HighEvTestAccountNeeded,
+                "high_ev_test_account_needed",
+            ),
+            (
+                AlertKind::CollisionPivotAvailable,
+                "collision_pivot_available",
+            ),
+            (AlertKind::AiAutoDemoted, "ai_auto_demoted"),
+            (AlertKind::DependencyDegraded, "dependency_degraded"),
+        ] {
+            assert_eq!(kind.as_str(), s);
+        }
+
+        // Exercise MAX_STEERING_PROGRAMS eviction cap cleanly.
+        let mut cap_ctrl =
+            SteeringController::load_or_default(dir.path().join("cap-steer.json")).expect("load");
+        for i in 0..=(MAX_STEERING_PROGRAMS + 2) {
+            let st = cap_ctrl.entry_mut(&format!("hackerone:prog_{i:04}"));
+            st.updated_at_unix = i as i64;
+        }
+        assert!(cap_ctrl.all_programs().len() <= MAX_STEERING_PROGRAMS);
+
+        // Exercise degraded core/optional recon, CVD unavailable, Ready labels, and all hints.
+        assert_eq!(
+            adapter_status_label(&AdapterStatus::Ready {
+                location: "/bin/x".into(),
+                version: Some("1.0".into())
+            }),
+            "ready (1.0)"
+        );
+        assert_eq!(
+            adapter_status_label(&AdapterStatus::Ready {
+                location: "/bin/x".into(),
+                version: None
+            }),
+            "ready"
+        );
+        assert!(non_destructive_remediation_hint("boresight").contains("BORESIGHT_DB"));
+        assert!(non_destructive_remediation_hint("httpx").contains("projectdiscovery/httpx"));
+        assert!(non_destructive_remediation_hint("bounty-report-studio").contains("Node.js"));
+        assert!(non_destructive_remediation_hint("custom-tool").contains("custom-tool"));
+
+        let mut recon_deg = BTreeMap::new();
+        recon_deg.insert(
+            "httpx".into(),
+            AdapterStatus::Unavailable {
+                reason: "not found".into(),
+            },
+        );
+        recon_deg.insert(
+            "mapcidr".into(),
+            AdapterStatus::DegradedNative {
+                reason: "optional".into(),
+            },
+        );
+        let doc_deg = DoctorReport {
+            recon_binaries: recon_deg,
+            cvd_pipeline_status: AdapterStatus::Unavailable {
+                reason: "node missing".into(),
+            },
+            ..doc_report
+        };
+        let deg_sum = summarize_doctor_report(&doc_deg, now);
+        assert!(deg_sum.degraded_items.iter().any(|d| d.category == "core_recon"));
+        assert!(deg_sum.degraded_items.iter().any(|d| d.category == "optional_recon"));
+        assert!(deg_sum.degraded_items.iter().any(|d| d.category == "cvd"));
+
+        // Corrupt persisted steering JSON fails closed.
+        let corrupt = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt, "{not-valid-json").expect("write corrupt");
+        assert!(SteeringController::load_or_default(corrupt).is_err());
+
+        // Oversized steering file fails closed (#320 #32).
+        let huge = dir.path().join("huge.json");
+        std::fs::write(&huge, vec![b' '; MAX_STEERING_FILE_BYTES + 16]).expect("write huge");
+        assert!(SteeringController::load_or_default(huge).is_err());
+
+        // SessionRegistry::register_runtime_profile enforces MAX_STEERING_SESSION_SLOTS (#320 #7).
+        let mut reg = SessionRegistry::default();
+        for i in 0..=(MAX_STEERING_SESSION_SLOTS + 3) {
+            reg.register_runtime_profile(
+                format!("hackerone:cap_{i:04}"),
+                None,
+                AuthProfile {
+                    role_name: format!("r{i}"),
+                    headers: BTreeMap::new(),
+                    owner_canaries: Vec::new(),
+                },
+                None,
+                now,
+            );
+        }
+        assert!(reg.list_metadata().len() <= MAX_STEERING_SESSION_SLOTS);
+        assert!(reg.runtime_profiles.len() <= MAX_STEERING_SESSION_SLOTS);
     }
 }

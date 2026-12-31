@@ -1,6 +1,6 @@
 # AGENTS.md: LODESTONE Engineering & Autonomous Operations Contract
 
-This document defines the non-negotiable engineering invariants, defensive operational boundaries, MCP protocol rules, and mandatory verification gates for coding and security-operations agents working with **LODESTONE** (`https://github.com/xonoxitron/lodestone`).
+This document defines the non-negotiable engineering invariants, authorized pentesting & scope-governance boundaries, MCP protocol rules, and mandatory verification gates for coding and security-operations agents working with **LODESTONE** (`https://github.com/xonoxitron/lodestone`).
 
 - Complete single-file machine manual: [`llms-full.txt`](llms-full.txt) | Fast index: [`llms.txt`](llms.txt)
 - Portable 3-Skill Agent Suite: [`skills/lodestone/SKILL.md`](skills/lodestone/SKILL.md) · [`skills/lodestone-triage-and-steering/SKILL.md`](skills/lodestone-triage-and-steering/SKILL.md) · [`skills/lodestone-collision-and-chains/SKILL.md`](skills/lodestone-collision-and-chains/SKILL.md)
@@ -17,7 +17,7 @@ This document defines the non-negotiable engineering invariants, defensive opera
    - Every public feed request MUST use `lodestone_core::FeedHttpClient` (`HardBlockOnlyResolver` + `redirect::Policy::none()`).
    - Every target-touching HTTP request MUST use `lodestone_core::ScopedHttpClient` (`PinnedScopeResolver` + `redirect::Policy::none()`) or traverse `lodestone_runner::ScopeEgressProxy`.
    - `allow_loopback_sim` MUST default to `false` everywhere in production configs and code; it may be enabled strictly inside isolated `demo` / unit-test harnesses.
-3. **Strict Defensive Scope, Passive-First & Zero-Auto-Submission Boundaries:**
+3. **Strict Authorized Pentest Scope, Fail-Closed Governance & Zero-Auto-Submission Boundaries:**
    - Never bypass `CompiledScopeAst` exclusions (including URL-prefix & `CONNECT` exclusions), `AutomationPolicy::PassiveOnly`/`ManualOnly`, `eligible_for_submission == false`, unconditional SSRF/IMDS/NAT64/Teredo/6to4 hard-blocks, or per-program GCRA RPS limits.
    - Never add active exploitation payloads, live `metamorph` counter-deception subcommands (`pow`, `trap-bypass`, `stealth`, `trap`, `exposure`), or bug bounty platform submission HTTP calls.
    - Every verified finding MUST carry a validated anti-forgery `OracleProofReceipt` (`>= 2/3` strict-majority positive replays + rejected negative control) and MUST halt strictly at `FindingStatus::PendingHumanReview`.

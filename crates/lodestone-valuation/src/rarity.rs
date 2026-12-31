@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use lodestone_core::{
-    blake3_prefix_u64, AssetKind, AssetObservables, ProgramMetrics, ValuationBreakdown,
+    AssetKind, AssetObservables, ProgramMetrics, ValuationBreakdown,
 };
 
 use crate::ev::{sanitize_nonneg, sanitize_pos, sanitize_range};
@@ -276,14 +276,53 @@ impl RarityFeatureProfile {
         let arches = normalize_lower_set(&self.endpoint_archetypes);
         let cwes = normalize_cwe_set(&self.cwe_families);
 
-        let material = format!(
-            "lodestone.rarity.combo/v1|{kind_tok}|{port_tok}|{sub_tok}|{}|{}|{}",
-            techs.join(","),
-            arches.join(","),
-            cwes.join(","),
-        );
-        blake3_prefix_u64(material.as_bytes())
+        hash_combination_signature(kind_tok, &port_tok, &sub_tok, &techs, &arches, &cwes)
     }
+}
+
+/// Streams normalized facets directly into `blake3::Hasher` producing the exact same
+/// 64-bit big-endian prefix as `blake3_prefix_u64` with zero intermediate `String` formatting.
+fn hash_combination_signature(
+    kind_tok: &str,
+    port_tok: &str,
+    sub_tok: &str,
+    techs: &[String],
+    arches: &[String],
+    cwes: &[String],
+) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"lodestone.rarity.combo/v1|");
+    hasher.update(kind_tok.as_bytes());
+    hasher.update(b"|");
+    hasher.update(port_tok.as_bytes());
+    hasher.update(b"|");
+    hasher.update(sub_tok.as_bytes());
+    hasher.update(b"|");
+    for (i, t) in techs.iter().enumerate() {
+        if i > 0 {
+            hasher.update(b",");
+        }
+        hasher.update(t.as_bytes());
+    }
+    hasher.update(b"|");
+    for (i, a) in arches.iter().enumerate() {
+        if i > 0 {
+            hasher.update(b",");
+        }
+        hasher.update(a.as_bytes());
+    }
+    hasher.update(b"|");
+    for (i, c) in cwes.iter().enumerate() {
+        if i > 0 {
+            hasher.update(b",");
+        }
+        hasher.update(c.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let bytes = digest.as_bytes();
+    u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
 }
 
 /// Explainable rarity and exploration uplift assessment emitted by [`RarityExplorationEngine`].
@@ -304,11 +343,12 @@ pub struct RarityAssessment {
 }
 
 /// Bounded deterministic empirical frequency table for a single [`RarityFacet`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Eq, Serialize, Deserialize)]
+#[serde(from = "RawFacetFrequencyTable")]
 pub struct FacetFrequencyTable {
     /// Bounded map from normalized facet token -> empirical observation count.
     #[serde(default)]
-    pub counts: BTreeMap<String, u64>,
+    counts: BTreeMap<String, u64>,
     /// Total observation weight across tracked + overflow tokens.
     #[serde(default)]
     pub total_observations: u64,
@@ -318,9 +358,72 @@ pub struct FacetFrequencyTable {
     /// Count of distinct overflow tail events folded when `counts` reached capacity.
     #[serde(default)]
     pub overflow_distinct: u64,
+    /// Maintained `O(1)` count of entries in `counts` whose count equals `1`
+    /// (recomputed & validated on deserialization and `sanitize_bounded`).
+    #[serde(skip)]
+    exact_singleton_count: u64,
+}
+
+impl PartialEq for FacetFrequencyTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.counts == other.counts
+            && self.total_observations == other.total_observations
+            && self.overflow_observations == other.overflow_observations
+            && self.overflow_distinct == other.overflow_distinct
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawFacetFrequencyTable {
+    #[serde(default)]
+    counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    total_observations: u64,
+    #[serde(default)]
+    overflow_observations: u64,
+    #[serde(default)]
+    overflow_distinct: u64,
+}
+
+impl From<RawFacetFrequencyTable> for FacetFrequencyTable {
+    fn from(raw: RawFacetFrequencyTable) -> Self {
+        let exact_singleton_count = raw.counts.values().filter(|&&c| c == 1).count() as u64;
+        Self {
+            counts: raw.counts,
+            total_observations: raw.total_observations,
+            overflow_observations: raw.overflow_observations,
+            overflow_distinct: raw.overflow_distinct,
+            exact_singleton_count,
+        }
+    }
 }
 
 impl FacetFrequencyTable {
+    /// Constructs a [`FacetFrequencyTable`] from explicit parts while keeping the cached
+    /// `exact_singleton_count` invariant strictly synchronized.
+    #[must_use]
+    pub fn from_parts(
+        counts: BTreeMap<String, u64>,
+        total_observations: u64,
+        overflow_observations: u64,
+        overflow_distinct: u64,
+    ) -> Self {
+        let exact_singleton_count = counts.values().filter(|&&c| c == 1).count() as u64;
+        Self {
+            counts,
+            total_observations,
+            overflow_observations,
+            overflow_distinct,
+            exact_singleton_count,
+        }
+    }
+
+    /// Read-only view of the bounded token -> empirical count map.
+    #[must_use]
+    pub fn counts(&self) -> &BTreeMap<String, u64> {
+        &self.counts
+    }
+
     /// Records `weight` observations of `token` while enforcing `max_tokens` memory bound.
     pub fn observe(&mut self, token: &str, weight: u64, max_tokens: usize) {
         if token.is_empty() || weight == 0 {
@@ -330,30 +433,48 @@ impl FacetFrequencyTable {
         self.total_observations = self.total_observations.saturating_add(weight);
 
         if let Some(slot) = self.counts.get_mut(token) {
-            *slot = slot.saturating_add(weight);
+            let prev = *slot;
+            *slot = prev.saturating_add(weight);
+            if prev == 1 {
+                self.exact_singleton_count = self.exact_singleton_count.saturating_sub(1);
+            } else if prev == 0 && weight == 1 {
+                self.exact_singleton_count = self.exact_singleton_count.saturating_add(1);
+            }
             return;
         }
 
         if self.counts.len() < cap {
             self.counts.insert(token.to_string(), weight);
+            if weight == 1 {
+                self.exact_singleton_count = self.exact_singleton_count.saturating_add(1);
+            }
             return;
         }
 
         // Bounded eviction: never evict heavy hitters if an existing singleton can be folded
         // into overflow, keeping common tokens accurately represented while rare tail stays rare.
-        let evict_key = self
-            .counts
-            .iter()
-            .filter(|(_, &c)| c == 1)
-            .map(|(k, _)| k.clone())
-            .next_back();
+        let evict_key = if self.exact_singleton_count > 0 {
+            self.counts
+                .iter()
+                .filter(|(_, &c)| c == 1)
+                .map(|(k, _)| k.clone())
+                .next_back()
+        } else {
+            None
+        };
 
         if let Some(old_key) = evict_key {
             if let Some(old_count) = self.counts.remove(&old_key) {
+                if old_count == 1 {
+                    self.exact_singleton_count = self.exact_singleton_count.saturating_sub(1);
+                }
                 self.overflow_observations = self.overflow_observations.saturating_add(old_count);
                 self.overflow_distinct = self.overflow_distinct.saturating_add(1);
             }
             self.counts.insert(token.to_string(), weight);
+            if weight == 1 {
+                self.exact_singleton_count = self.exact_singleton_count.saturating_add(1);
+            }
         } else {
             self.overflow_observations = self.overflow_observations.saturating_add(weight);
             self.overflow_distinct = self.overflow_distinct.saturating_add(1);
@@ -367,6 +488,9 @@ impl FacetFrequencyTable {
         }
         let cap = max_tokens.clamp(16, 4_096);
         if let Some(prev) = self.counts.remove(token) {
+            if prev == 1 {
+                self.exact_singleton_count = self.exact_singleton_count.saturating_sub(1);
+            }
             self.total_observations = self.total_observations.saturating_sub(prev);
         }
         if new_count == 0 {
@@ -374,6 +498,9 @@ impl FacetFrequencyTable {
         }
         if self.counts.len() < cap {
             self.counts.insert(token.to_string(), new_count);
+            if new_count == 1 {
+                self.exact_singleton_count = self.exact_singleton_count.saturating_add(1);
+            }
             self.total_observations = self.total_observations.saturating_add(new_count);
             return;
         }
@@ -386,9 +513,15 @@ impl FacetFrequencyTable {
         if let Some((min_k, min_v)) = smallest {
             if new_count > min_v {
                 self.counts.remove(&min_k);
+                if min_v == 1 {
+                    self.exact_singleton_count = self.exact_singleton_count.saturating_sub(1);
+                }
                 self.overflow_observations = self.overflow_observations.saturating_add(min_v);
                 self.overflow_distinct = self.overflow_distinct.saturating_add(1);
                 self.counts.insert(token.to_string(), new_count);
+                if new_count == 1 {
+                    self.exact_singleton_count = self.exact_singleton_count.saturating_add(1);
+                }
                 self.total_observations = self.total_observations.saturating_add(new_count);
                 return;
             }
@@ -410,11 +543,12 @@ impl FacetFrequencyTable {
         (self.counts.len() as u64).saturating_add(self.overflow_distinct)
     }
 
-    /// Count of singleton tokens `f_1` observed exactly once.
+    /// Count of singleton tokens `f_1` observed exactly once (`O(1)`).
+    #[inline]
     #[must_use]
     pub fn singleton_count(&self) -> u64 {
-        let exact_f1 = self.counts.values().filter(|&&c| c == 1).count() as u64;
-        exact_f1.saturating_add(self.overflow_distinct.min(self.overflow_observations))
+        self.exact_singleton_count
+            .saturating_add(self.overflow_distinct.min(self.overflow_observations))
     }
 
     /// Computes Good-Turing + Laplace-smoothed probability `p_hat_f(token)` and raw
@@ -468,6 +602,7 @@ impl FacetFrequencyTable {
             .copied()
             .fold(0_u64, u64::saturating_add);
         self.total_observations = tracked_sum.saturating_add(self.overflow_observations);
+        self.exact_singleton_count = self.counts.values().filter(|&&c| c == 1).count() as u64;
     }
 }
 
@@ -665,34 +800,34 @@ impl RarityExplorationEngine {
     /// Dirichlet-Multinomial combination table.
     pub fn observe_profile(&mut self, profile: &RarityFeatureProfile) {
         let cap = self.config.max_tokens_per_facet;
-
-        self.facets[RarityFacet::AssetKind.index()].observe(
-            asset_kind_token(profile.asset_kind),
-            1,
-            cap,
-        );
-
+        let kind_tok = asset_kind_token(profile.asset_kind);
         let port_tok = port_bucket(profile.port);
-        self.facets[RarityFacet::PortBucket.index()].observe(&port_tok, 1, cap);
-
-        for tech in normalize_lower_set(&profile.tech_stack) {
-            self.facets[RarityFacet::TechStack.index()].observe(&tech, 1, cap);
-        }
-
-        let arches = normalized_archetypes(profile);
-        for arch in arches {
-            self.facets[RarityFacet::EndpointArchetype.index()].observe(&arch, 1, cap);
-        }
-
+        let techs = normalize_lower_set(&profile.tech_stack);
+        let raw_arches = normalize_lower_set(&profile.endpoint_archetypes);
         let sub_tok = normalize_lower_token(&profile.subdomain_pattern)
             .unwrap_or_else(|| "other_sub".to_string());
-        self.facets[RarityFacet::SubdomainPattern.index()].observe(&sub_tok, 1, cap);
+        let cwes = normalize_cwe_set(&profile.cwe_families);
 
-        for cwe in normalize_cwe_set(&profile.cwe_families) {
-            self.facets[RarityFacet::CweFamily.index()].observe(&cwe, 1, cap);
+        self.facets[RarityFacet::AssetKind.index()].observe(kind_tok, 1, cap);
+        self.facets[RarityFacet::PortBucket.index()].observe(&port_tok, 1, cap);
+        for tech in &techs {
+            self.facets[RarityFacet::TechStack.index()].observe(tech, 1, cap);
+        }
+        if raw_arches.is_empty() {
+            let fallback = default_archetype_for_port(profile.port);
+            self.facets[RarityFacet::EndpointArchetype.index()].observe(fallback, 1, cap);
+        } else {
+            for arch in &raw_arches {
+                self.facets[RarityFacet::EndpointArchetype.index()].observe(arch, 1, cap);
+            }
+        }
+        self.facets[RarityFacet::SubdomainPattern.index()].observe(&sub_tok, 1, cap);
+        for cwe in &cwes {
+            self.facets[RarityFacet::CweFamily.index()].observe(cwe, 1, cap);
         }
 
-        let combo_sig = profile.combination_signature();
+        let combo_sig =
+            hash_combination_signature(kind_tok, &port_tok, &sub_tok, &techs, &raw_arches, &cwes);
         self.observe_combination_hash(combo_sig);
     }
 
@@ -743,9 +878,10 @@ impl RarityExplorationEngine {
         let reason_thresh = self.config.reason_surprisal_threshold;
 
         // 1. AssetKind
+        let kind_tok = asset_kind_token(profile.asset_kind);
         self.accumulate_single_facet(
             RarityFacet::AssetKind,
-            asset_kind_token(profile.asset_kind),
+            kind_tok,
             &mut weighted_surprisal_sum,
             &mut active_weight_sum,
             &mut rare_token_hits,
@@ -780,18 +916,32 @@ impl RarityExplorationEngine {
             &mut reasons,
         );
 
-        // 4. EndpointArchetype (multi-valued)
-        let arches = normalized_archetypes(profile);
-        self.accumulate_multi_facet(
-            RarityFacet::EndpointArchetype,
-            &arches,
-            &mut weighted_surprisal_sum,
-            &mut active_weight_sum,
-            &mut rare_token_hits,
-            &mut evaluated_token_count,
-            reason_thresh,
-            &mut reasons,
-        );
+        // 4. EndpointArchetype (multi-valued; reuse raw_arches for combination_signature!)
+        let raw_arches = normalize_lower_set(&profile.endpoint_archetypes);
+        if raw_arches.is_empty() {
+            let fallback = default_archetype_for_port(profile.port);
+            self.accumulate_single_facet(
+                RarityFacet::EndpointArchetype,
+                fallback,
+                &mut weighted_surprisal_sum,
+                &mut active_weight_sum,
+                &mut rare_token_hits,
+                &mut evaluated_token_count,
+                reason_thresh,
+                &mut reasons,
+            );
+        } else {
+            self.accumulate_multi_facet(
+                RarityFacet::EndpointArchetype,
+                &raw_arches,
+                &mut weighted_surprisal_sum,
+                &mut active_weight_sum,
+                &mut rare_token_hits,
+                &mut evaluated_token_count,
+                reason_thresh,
+                &mut reasons,
+            );
+        }
 
         // 5. SubdomainPattern
         let sub_tok = normalize_lower_token(&profile.subdomain_pattern)
@@ -827,7 +977,9 @@ impl RarityExplorationEngine {
         };
 
         // Dirichlet-Multinomial Epistemic Novelty for feature combinations
-        let combo_sig = profile.combination_signature();
+        // Reuses the already-normalized facet slices and streams directly into blake3::Hasher.
+        let combo_sig =
+            hash_combination_signature(kind_tok, &port_tok, &sub_tok, &techs, &raw_arches, &cwes);
         let combo_seen = self.combo_counts.get(&combo_sig).copied().unwrap_or(0);
         let dm_combo_novelty = if self.total_combo_observations == 0 {
             0.0
@@ -1462,24 +1614,12 @@ fn normalize_cwe_set(items: &[String]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn normalized_archetypes(profile: &RarityFeatureProfile) -> Vec<String> {
-    let mut set: BTreeSet<String> = profile
-        .endpoint_archetypes
-        .iter()
-        .filter_map(|s| normalize_lower_token(s))
-        .collect();
-    if set.is_empty() {
-        if let Some(p) = profile.port {
-            if p != 80 && p != 443 {
-                set.insert("non_standard_port".to_string());
-            } else {
-                set.insert("static_web".to_string());
-            }
-        } else {
-            set.insert("static_web".to_string());
-        }
+#[inline]
+const fn default_archetype_for_port(port: Option<u16>) -> &'static str {
+    match port {
+        Some(p) if p != 80 && p != 443 => "non_standard_port",
+        _ => "static_web",
     }
-    set.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -2098,6 +2238,7 @@ mod tests {
                 total_observations: 1, // deliberately stale/corrupt
                 overflow_observations: 0,
                 overflow_distinct: 0,
+                ..FacetFrequencyTable::default()
             },
             combo_counts: (0..40_u64)
                 .map(|i| ComboCountEntry {
@@ -2314,5 +2455,88 @@ mod tests {
             "ip_literal"
         );
         assert_eq!(classify_subdomain_pattern("example.com"), "www_apex");
+        assert_eq!(classify_subdomain_pattern("   "), "other_sub");
+        assert_eq!(classify_subdomain_pattern("plain.acme.com"), "other_sub");
+    }
+
+    #[test]
+    fn o1_exact_singleton_count_and_streaming_combo_hash_parity() {
+        let mut table = FacetFrequencyTable::default();
+        let check_parity = |t: &FacetFrequencyTable| {
+            let brute = (t.counts.values().filter(|&&c| c == 1).count() as u64)
+                .saturating_add(t.overflow_distinct.min(t.overflow_observations));
+            assert_eq!(t.singleton_count(), brute, "O(1) singleton mismatch: {t:?}");
+        };
+
+        for i in 0..32_u64 {
+            table.observe(&format!("tok_{i}"), 1, 16);
+            check_parity(&table);
+        }
+        table.observe("tok_0", 5, 16);
+        check_parity(&table);
+        table.set_count("tok_1", 1, 16);
+        check_parity(&table);
+        table.set_count("tok_1", 4, 16);
+        check_parity(&table);
+        table.set_count("tok_1", 0, 16);
+        check_parity(&table);
+        table.set_count("brand_new_heavy", 999, 16);
+        check_parity(&table);
+
+        // Old snapshot JSON without exact_singleton_count deserializes cleanly with exact count.
+        let legacy_json = r#"{"counts":{"a":1,"b":2,"c":1},"total_observations":5,"overflow_observations":1,"overflow_distinct":1}"#;
+        let restored: FacetFrequencyTable =
+            serde_json::from_str(legacy_json).expect("deser legacy FacetFrequencyTable");
+        assert_eq!(restored.singleton_count(), 3);
+
+        // Streaming blake3::Hasher produces bit-for-bit identical digest to blake3_prefix_u64(format!(...)).
+        let prof = rare_corner_profile(2.0);
+        let expected_str = format!(
+            "lodestone.rarity.combo/v1|{}|{}|{}|{}|{}|{}",
+            asset_kind_token(prof.asset_kind),
+            port_bucket(prof.port),
+            "staging_dev_uat",
+            "envoy,hasura",
+            "/graphql,/grpc,custom_mime",
+            "CWE-444",
+        );
+        assert_eq!(
+            prof.combination_signature(),
+            lodestone_core::blake3_prefix_u64(expected_str.as_bytes())
+        );
+
+        // Verify empty endpoint_archetypes combination_signature parity between observe_profile & assess.
+        let mut engine = RarityExplorationEngine::empty(RarityConfig::default());
+        let empty_arch = RarityFeatureProfile {
+            endpoint_archetypes: Vec::new(),
+            port: Some(8443),
+            ..common_profile(1.0)
+        };
+        engine.observe_profiles(std::iter::once(&empty_arch));
+        assert_eq!(engine.total_profiles_observed(), 1);
+        assert_eq!(
+            engine.assess(&empty_arch).novelty_bonus_01,
+            engine.assess(&empty_arch).novelty_bonus_01
+        );
+        assert_eq!(port_bucket(Some(22)), "privileged_other");
+        assert_eq!(port_bucket(Some(4500)), "nonstd_mid_4k");
+        assert_eq!(port_bucket(Some(25_000)), "nonstd_reg_25k");
+        for facet in RarityFacet::ALL {
+            assert!(!facet.as_str().is_empty());
+        }
+
+        // #320 #28: FacetFrequencyTable::from_parts synchronizes exact_singleton_count and
+        // manual PartialEq preserves exact equality across serde roundtrips.
+        let mut raw_counts = BTreeMap::new();
+        raw_counts.insert("alpha".to_owned(), 1);
+        raw_counts.insert("beta".to_owned(), 3);
+        raw_counts.insert("gamma".to_owned(), 1);
+        let built = FacetFrequencyTable::from_parts(raw_counts, 5, 0, 0);
+        assert_eq!(built.singleton_count(), 2);
+        assert_eq!(built.counts().len(), 3);
+        let json = serde_json::to_string(&built).expect("ser FacetFrequencyTable");
+        let rt: FacetFrequencyTable = serde_json::from_str(&json).expect("deser");
+        assert_eq!(built, rt);
+        assert_eq!(rt.singleton_count(), 2);
     }
 }

@@ -97,7 +97,7 @@ pub use step_planner::{
 };
 pub use stopping::{
     behavioral_species_key, OptimalStoppingTracker, StoppingConfig, StoppingKey,
-    StoppingSketchState, MAX_SPECIES_SLOTS,
+    StoppingSketchState, MAX_SPECIES_SLOTS, MAX_STOPPING_STREAMS,
 };
 pub use transfer::{
     CwePriorRecommendation, LatentPrototype, LatentPrototypeIndex, PriorArtSummary, StackCwePrior,
@@ -107,7 +107,7 @@ pub use whittle::{
     compute_whittle_index, evolve_passive_belief, is_forward_indexable, stationary_drift_prob,
     whittle_to_urgency_multiplier, AssetKindBucket, BetaTransitionCounts, WhittleArmClassKey,
     WhittleAssetEntry, WhittleAssetState, WhittleClassEntry, WhittleConfig, WhittleEvaluation,
-    WhittleRescanIndex, WhittleSnapshot,
+    WhittleRescanIndex, WhittleSnapshot, MAX_WHITTLE_ASSETS, MAX_WHITTLE_CLASSES,
 };
 
 #[cfg(test)]

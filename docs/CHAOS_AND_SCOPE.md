@@ -1,6 +1,6 @@
 # Scope Governance, Zero-Key Chaos Streaming & Passive Discovery
 
-Accurate, fail-closed authorization boundaries and low-cost delta detection are the foundation of continuous defensive attack-surface monitoring. This guide documents `lodestone-scope`, zero-key ProjectDiscovery Chaos streaming diffs, read-only Boresight 2M cold-start seeding, C2SP Static Certificate Transparency monitoring, and lossless sibling policy compilation.
+Accurate, fail-closed authorization boundaries and low-cost delta detection are the foundation of continuous authorized pentesting and bug bounty hunting. This guide documents `lodestone-scope`, zero-key ProjectDiscovery Chaos streaming diffs, read-only Boresight 2M cold-start seeding, C2SP Static Certificate Transparency monitoring, and lossless sibling policy compilation.
 
 > **Visual Reference:** See end-to-end diagrams in [`docs/VISUAL_ARCHITECTURE.md`](VISUAL_ARCHITECTURE.md) — [Diagram 4 (Scope Ingestion, Chaos Streaming Diff and Policy Exports)](VISUAL_ARCHITECTURE.md#4-scope-ingestion-chaos-streaming-diff-and-signed-policy-exports), [Diagram 8 (Smart Auth Footprinting and 4-Lane Batch Partitioner)](VISUAL_ARCHITECTURE.md#8-smart-auth-footprinting-and-4-lane-parallel-batch-partitioner), and [Diagram 9 (Passive Discovery, Telemetry and Offline Analysis Pipeline)](VISUAL_ARCHITECTURE.md#9-passive-discovery-telemetry-and-offline-analysis-pipeline).
 

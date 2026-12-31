@@ -1300,7 +1300,11 @@ pub struct TakeoverAuditResult {
 
 /// Trusted subprocess execution specification (enforces FIDES IFC: args must be constructed
 /// from trusted scope/policy inputs).
-#[derive(Debug, Clone)]
+///
+/// Implements a custom redacting [`std::fmt::Debug`] (masking all `env` values as `"[REDACTED]"`)
+/// and [`Drop`] zeroization of `env` values so credentials such as `PDCP_API_KEY` or proxy tokens
+/// cannot leak into logs or persist in heap memory after drop.
+#[derive(Clone)]
 pub struct CommandSpec {
     /// Binary path or name.
     pub program: PathBuf,
@@ -1314,6 +1318,52 @@ pub struct CommandSpec {
     pub max_stdout_line_bytes: usize,
     /// Maximum captured stderr ring bytes (default `64 KiB` per `#12 §2.2`).
     pub max_stderr_bytes: usize,
+}
+
+impl std::fmt::Debug for CommandSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct RedactedArgs<'a>(&'a [String]);
+        impl std::fmt::Debug for RedactedArgs<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let redactor = crate::redact::SecretRedactor::new();
+                let mut list = f.debug_list();
+                for arg in self.0 {
+                    list.entry(&redactor.scrub_cow(arg));
+                }
+                list.finish()
+            }
+        }
+        struct RedactedEnv<'a>(&'a BTreeMap<String, String>);
+        impl std::fmt::Debug for RedactedEnv<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let mut m = f.debug_map();
+                for key in self.0.keys() {
+                    m.entry(key, &"[REDACTED]");
+                }
+                m.finish()
+            }
+        }
+        f.debug_struct("CommandSpec")
+            .field("program", &self.program)
+            .field("args", &RedactedArgs(&self.args))
+            .field("env", &RedactedEnv(&self.env))
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_stdout_line_bytes", &self.max_stdout_line_bytes)
+            .field("max_stderr_bytes", &self.max_stderr_bytes)
+            .finish()
+    }
+}
+
+impl Drop for CommandSpec {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for arg in &mut self.args {
+            arg.zeroize();
+        }
+        for val in self.env.values_mut() {
+            val.zeroize();
+        }
+    }
 }
 
 /// Output captured by [`CommandExecutor`] with strict `stdout` / `stderr` separation.
@@ -1434,6 +1484,10 @@ pub struct StageStats {
 }
 
 /// Runtime context supplied to [`StageAdapter::execute`].
+///
+/// Implements a custom redacting [`std::fmt::Debug`] (masking `proxy_url` credentials) and
+/// [`Drop`] zeroization of `proxy_url` so authenticated egress-proxy tokens never leak into
+/// debug output or linger in heap memory after drop.
 pub struct StageContext {
     /// Program policy governing headers, rate limits, and automation allowance.
     pub policy: Trusted<ProgramPolicy>,
@@ -1447,6 +1501,27 @@ pub struct StageContext {
     pub proxy_url: Option<String>,
     /// Optional scratch directory (`0700`) for bounded temporary lists.
     pub scratch_dir: PathBuf,
+}
+
+impl std::fmt::Debug for StageContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StageContext")
+            .field("policy", &self.policy)
+            .field("pod_budget", &self.pod_budget)
+            .field("cancelled", &self.cancel.is_cancelled())
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
+            .field("scratch_dir", &self.scratch_dir)
+            .finish()
+    }
+}
+
+impl Drop for StageContext {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(ref mut url) = self.proxy_url {
+            url.zeroize();
+        }
+    }
 }
 
 /// Mockable isolated subprocess execution trait (`lodestone-runner`).
@@ -1933,5 +2008,68 @@ mod tests {
             let back: WorkUnitStatus = serde_json::from_str(&s).expect("de");
             assert_eq!(back, st);
         }
+    }
+
+    #[test]
+    fn command_spec_and_stage_context_debug_redact_secrets_and_drop_zeroizes_safely() {
+        use crate::error::ScopeDenyReason;
+        use crate::net_guard::{ScopeAction, ScopeCandidate, ScopeDecision};
+
+        let mut env = BTreeMap::new();
+        let synthetic_key = ["pdcp", "live", "secret", "99887766"].join("_");
+        let proxy_tok = ["proxy", "256bit", "tok", "deadbeef99"].join("_");
+        let proxy_arg = format!("http://lodestone:{proxy_tok}@127.0.0.1:45555/");
+        let hdr_arg = format!("Authorization: Bearer {}", ["tok", "argv", "secret99"].join("_"));
+        env.insert("PDCP_API_KEY".to_owned(), synthetic_key.clone());
+        env.insert("GOMEMLIMIT".to_owned(), "256MiB".to_owned());
+        let spec = CommandSpec {
+            program: PathBuf::from("httpx"),
+            args: vec!["-silent".into(), "-proxy".into(), proxy_arg.clone(), "-H".into(), hdr_arg],
+            env,
+            timeout_secs: 60,
+            max_stdout_line_bytes: 1024 * 1024,
+            max_stderr_bytes: 64 * 1024,
+        };
+        let dbg = format!("{spec:?}");
+        assert!(dbg.contains("PDCP_API_KEY"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("[REDACTED_CREDS]"));
+        assert!(!dbg.contains(&synthetic_key));
+        assert!(!dbg.contains(&proxy_tok));
+        assert!(!dbg.contains("secret99"));
+        assert!(!dbg.contains("256MiB"));
+        drop(spec);
+
+        struct DummyScope;
+        impl ScopeEvaluator for DummyScope {
+            fn evaluate(&self, _: &ScopeCandidate, _: ScopeAction) -> ScopeDecision {
+                ScopeDecision::Deny {
+                    reason: ScopeDenyReason::NotInScope,
+                }
+            }
+            fn evaluate_ip(&self, _: IpAddr, _: ScopeAction) -> ScopeDecision {
+                ScopeDecision::Deny {
+                    reason: ScopeDenyReason::NotInScope,
+                }
+            }
+            fn evaluate_cname_chain(&self, _: &[String], _: ScopeAction) -> ScopeDecision {
+                ScopeDecision::Deny {
+                    reason: ScopeDenyReason::NotInScope,
+                }
+            }
+        }
+        let ctx = StageContext {
+            policy: Trusted::new(ProgramPolicy::default()),
+            scope: std::sync::Arc::new(DummyScope),
+            pod_budget: PodProfile::Small2Gb.budget(),
+            cancel: CancellationToken::new(),
+            proxy_url: Some(proxy_arg),
+            scratch_dir: PathBuf::from("/tmp/scratch"),
+        };
+        let ctx_dbg = format!("{ctx:?}");
+        assert!(ctx_dbg.contains("StageContext"));
+        assert!(ctx_dbg.contains("[REDACTED]"));
+        assert!(!ctx_dbg.contains(&proxy_tok));
+        drop(ctx);
     }
 }

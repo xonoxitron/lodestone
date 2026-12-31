@@ -1,7 +1,7 @@
 //! Prior-Art Duplicate-Collision Detector & Authorized Non-Colliding Hypothesis Pivot Engine
 //! (`CollisionAvoidanceEngine`).
 //!
-//! Strictly defensive, analytical, and authorized bug-bounty research tooling:
+//! Authorized offensive security, penetration testing, and bug-bounty research tooling:
 //! - Detects when a candidate [`Finding`] or [`Hypothesis`] collides with already-disclosed
 //!   prior art (e.g. `boresight`'s HackerOne corpus, published CVEs, or local `lodestone-store`
 //!   findings) across five bounded finite similarity axes: parameterized endpoint-template
@@ -15,7 +15,7 @@
 //!   `requires_gatekeeper_approval == true`, `requires_oracle_verification == true`, and
 //!   `auto_submit_prohibited == true` on every emitted pivot.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use lodestone_core::{
@@ -42,6 +42,9 @@ pub const DEFAULT_HIGH_COLLISION_THRESHOLD: f64 = 0.70;
 
 /// Default maximum number of top prior-art matches retained in [`CollisionAssessment`].
 pub const DEFAULT_MAX_TOP_MATCHES: usize = 10;
+
+/// Default maximum number of prior-art records retained in [`CollisionAvoidanceEngine`].
+pub const DEFAULT_MAX_CORPUS_RECORDS: usize = 50_000;
 
 /// Compile-time attestation that automated submission of pivoted findings is prohibited.
 pub const PIVOT_AUTO_SUBMIT_PROHIBITED: bool = true;
@@ -661,7 +664,7 @@ pub struct BoresightLateralHint {
     /// Optional median historical bounty USD for `target_cwe` on this stack.
     #[serde(default)]
     pub median_bounty_usd: Option<u32>,
-    /// Defensive analytical rationale explaining the distinct vulnerability class.
+    /// Analytical rationale explaining the distinct vulnerability class for authorized testing.
     pub analytical_rationale: String,
     /// Allowlisted non-destructive [`ProbeAction`] to verify the pivoted hypothesis.
     pub recommended_probe: ProbeAction,
@@ -715,7 +718,7 @@ pub struct ProposedPivotHypothesis {
     /// Explicit root-cause descriptor tokens.
     #[serde(default)]
     pub root_cause_tokens: Vec<String>,
-    /// Defensive analytical rationale.
+    /// Analytical rationale for the proposed bug-bounty research pivot.
     pub rationale: String,
     /// Allowlisted non-destructive [`ProbeAction`] for verification.
     pub recommended_probe: ProbeAction,
@@ -821,14 +824,15 @@ impl MetamorphNoveltyGate {
         );
         let same_endpoint = ep_sim >= 0.99;
 
-        let cwe_sim = cwe_similarity(input.original_cwe, input.pivot_cwe);
-        let same_cwe = match (
-            input.original_cwe.and_then(normalize_cwe_id),
-            input.pivot_cwe.and_then(normalize_cwe_id),
-        ) {
+        let orig_cwe_norm = input.original_cwe.and_then(normalize_cwe_id);
+        let pivot_cwe_norm = input.pivot_cwe.and_then(normalize_cwe_id);
+        let cwe_sim = cwe_similarity(orig_cwe_norm.as_deref(), pivot_cwe_norm.as_deref());
+        // Omitting `pivot_cwe` (`None`) must NEVER claim CWE distinctness on an identical
+        // component + endpoint against an existing colliding finding (#273 #25).
+        let same_or_unspecified_cwe = match (orig_cwe_norm.as_deref(), pivot_cwe_norm.as_deref()) {
             (Some(a), Some(b)) => a == b,
-            (None, None) => true,
-            _ => false,
+            (_, None) => true,
+            (None, Some(_)) => false,
         };
 
         let rc_overlap = plain_token_jaccard(input.original_tokens, input.pivot_tokens);
@@ -845,10 +849,10 @@ impl MetamorphNoveltyGate {
                     has_distinct_chain: false,
                 };
             }
-            if same_component && same_endpoint && same_cwe {
+            if same_component && same_endpoint && same_or_unspecified_cwe {
                 return NoveltyGateVerdict::RejectedCosmeticDuplicate {
                     explanation: format!(
-                        "cosmetic rephrasing on same component `{}` and normalized endpoint `{}` with unchanged CWE (root_cause_overlap={:.2})",
+                        "cosmetic rephrasing on same component `{}` and normalized endpoint `{}` with unchanged or omitted CWE (root_cause_overlap={:.2})",
                         input.pivot_component,
                         input.pivot_assessment.normalized_endpoint_template,
                         rc_overlap
@@ -860,7 +864,7 @@ impl MetamorphNoveltyGate {
             }
             if same_component
                 && rc_overlap >= gate.max_root_cause_overlap_with_original
-                && (same_endpoint || cwe_sim >= 0.60)
+                && (same_endpoint || cwe_sim >= 0.60 || pivot_cwe_norm.is_none())
             {
                 return NoveltyGateVerdict::RejectedCosmeticDuplicate {
                     explanation: format!(
@@ -1050,7 +1054,7 @@ impl<'a> PivotRequest<'a> {
     }
 }
 
-/// Ranked, verified non-colliding defensive research hypothesis pivot.
+/// Ranked, verified non-colliding authorized bug-bounty research hypothesis pivot.
 ///
 /// Always enforces `requires_gatekeeper_approval == true`, `requires_oracle_verification == true`,
 /// and `auto_submit_prohibited == true`.
@@ -1095,7 +1099,7 @@ pub struct NonCollidingPivot {
 }
 
 impl NonCollidingPivot {
-    /// Verifies that all mandatory defensive governance & strict collision-reduction invariants hold.
+    /// Verifies that all mandatory scope governance & strict collision-reduction invariants hold.
     #[must_use]
     pub fn verify_safety_invariants(&self, original_collision_prob: f64) -> bool {
         self.requires_gatekeeper_approval
@@ -1171,23 +1175,66 @@ pub struct PivotAdvisoryReport {
 }
 
 #[derive(Debug, Clone)]
-struct IndexedPriorArt {
+struct HotScoringEntry {
+    norm_prog_hash: u64,
+    norm_prog_empty: bool,
+    source: PriorArtSource,
+    norm_cwe_num: Option<u32>,
+    cwe_family_id: Option<u8>,
+    has_endpoint: bool,
+    norm_endpoint_hash: u64,
+    ep_bloom: u64,
+    comp_lower_hash: u64,
+    comp_bloom: u64,
+    rc_bloom: u64,
+    has_latent: bool,
+    ep_token_ids: Vec<u32>,
+    comp_token_ids: Vec<u32>,
+    rc_token_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct ColdPriorArtEntry {
     record: PriorArtRecord,
     norm_program_slug: String,
     norm_cwe: Option<String>,
     norm_endpoint: String,
-    endpoint_tokens: BTreeSet<String>,
-    component_tokens: BTreeSet<String>,
-    root_cause_tokens: BTreeSet<String>,
+    comp_lower: String,
     latent_vec_64: Option<[f32; LEJEPA_LATENT_DIM]>,
+    insert_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TopMatchEntry {
+    slot: usize,
+    similarity_score: f64,
+    cwe_match: f64,
+    endpoint_overlap: f64,
+    component_overlap: f64,
+    root_cause_overlap: f64,
+    latent_cosine: Option<f64>,
+    same_program: bool,
 }
 
 /// Multi-signal prior-art duplicate collision detector and non-colliding hypothesis pivot advisor.
 #[derive(Debug, Clone)]
 pub struct CollisionAvoidanceEngine {
     config: CollisionConfig,
-    records: BTreeMap<String, IndexedPriorArt>,
-    token_doc_freq: BTreeMap<String, usize>,
+    max_corpus_records: usize,
+    next_insert_seq: u64,
+    hot: Vec<HotScoringEntry>,
+    cold: Vec<ColdPriorArtEntry>,
+    key_to_slot: HashMap<String, usize>,
+    eviction_order: BTreeSet<(u64, String)>,
+    ep_intern: HashMap<String, u32>,
+    comp_intern: HashMap<String, u32>,
+    rc_intern: HashMap<String, u32>,
+    rc_vocab: Vec<String>,
+    rc_doc_freq: Vec<usize>,
+    rc_ln_df_plus_1: Vec<f64>,
+    evictions_since_compact: usize,
+    next_compact_vocab: usize,
+    compaction_count: u64,
 }
 
 impl Default for CollisionAvoidanceEngine {
@@ -1197,20 +1244,61 @@ impl Default for CollisionAvoidanceEngine {
 }
 
 impl CollisionAvoidanceEngine {
-    /// Creates an empty [`CollisionAvoidanceEngine`] with default weights and thresholds.
+    /// Creates an empty [`CollisionAvoidanceEngine`] with default weights, thresholds, and
+    /// bounded corpus retention ceiling ([`DEFAULT_MAX_CORPUS_RECORDS`]).
     #[must_use]
     pub fn new() -> Self {
         Self::with_config(CollisionConfig::default())
     }
 
-    /// Creates an empty [`CollisionAvoidanceEngine`] with explicit sanitized [`CollisionConfig`].
+    /// Creates an empty [`CollisionAvoidanceEngine`] with explicit sanitized [`CollisionConfig`]
+    /// and the default corpus retention ceiling ([`DEFAULT_MAX_CORPUS_RECORDS`]).
     #[must_use]
     pub fn with_config(config: CollisionConfig) -> Self {
         Self {
             config: config.sanitized(),
-            records: BTreeMap::new(),
-            token_doc_freq: BTreeMap::new(),
+            max_corpus_records: DEFAULT_MAX_CORPUS_RECORDS,
+            next_insert_seq: 0,
+            hot: Vec::new(),
+            cold: Vec::new(),
+            key_to_slot: HashMap::new(),
+            eviction_order: BTreeSet::new(),
+            ep_intern: HashMap::new(),
+            comp_intern: HashMap::new(),
+            rc_intern: HashMap::new(),
+            rc_vocab: Vec::new(),
+            rc_doc_freq: Vec::new(),
+            rc_ln_df_plus_1: Vec::new(),
+            evictions_since_compact: 0,
+            next_compact_vocab: Self::base_vocab_cap(DEFAULT_MAX_CORPUS_RECORDS),
+            compaction_count: 0,
         }
+    }
+
+    const fn base_vocab_cap(max_corpus_records: usize) -> usize {
+        let scaled = max_corpus_records.saturating_mul(16);
+        if scaled > 65_536 {
+            scaled
+        } else {
+            65_536
+        }
+    }
+
+    /// Sets the bounded corpus retention cap (clamped to `>= 1`), evicting oldest indexed records
+    /// immediately if the current corpus exceeds the new limit.
+    #[must_use]
+    pub fn with_max_corpus_records(mut self, max_corpus_records: usize) -> Self {
+        self.max_corpus_records = max_corpus_records.max(1);
+        self.next_compact_vocab = Self::base_vocab_cap(self.max_corpus_records);
+        self.evict_excess_to(self.max_corpus_records);
+        self.maybe_compact_interners();
+        self
+    }
+
+    /// Returns the active bounded corpus retention ceiling.
+    #[must_use]
+    pub const fn max_corpus_records(&self) -> usize {
+        self.max_corpus_records
     }
 
     /// Returns the active sanitized [`CollisionConfig`].
@@ -1222,11 +1310,180 @@ impl CollisionAvoidanceEngine {
     /// Returns the number of indexed prior-art records currently loaded.
     #[must_use]
     pub fn corpus_len(&self) -> usize {
-        self.records.len()
+        self.hot.len()
+    }
+
+    fn intern_ep_token(&mut self, tok: String) -> u32 {
+        if let Some(&id) = self.ep_intern.get(&tok) {
+            return id;
+        }
+        let id = u32::try_from(self.ep_intern.len()).unwrap_or(u32::MAX);
+        self.ep_intern.insert(tok, id);
+        id
+    }
+
+    fn intern_comp_token(&mut self, tok: String) -> u32 {
+        if let Some(&id) = self.comp_intern.get(&tok) {
+            return id;
+        }
+        let id = u32::try_from(self.comp_intern.len()).unwrap_or(u32::MAX);
+        self.comp_intern.insert(tok, id);
+        id
+    }
+
+    fn intern_rc_token(&mut self, tok: String) -> u32 {
+        if let Some(&id) = self.rc_intern.get(&tok) {
+            return id;
+        }
+        let id = u32::try_from(self.rc_vocab.len()).unwrap_or(u32::MAX);
+        self.rc_vocab.push(tok.clone());
+        self.rc_doc_freq.push(0);
+        self.rc_ln_df_plus_1.push(0.0);
+        self.rc_intern.insert(tok, id);
+        id
+    }
+
+    fn remove_slot(&mut self, slot: usize) {
+        let removed_hot = self.hot.swap_remove(slot);
+        let removed_cold = self.cold.swap_remove(slot);
+        self.key_to_slot.remove(&removed_cold.record.report_id);
+        self.eviction_order
+            .remove(&(removed_cold.insert_seq, removed_cold.record.report_id));
+
+        for tid in removed_hot.rc_token_ids {
+            let idx = tid as usize;
+            if let Some(df) = self.rc_doc_freq.get_mut(idx) {
+                *df = df.saturating_sub(1);
+                if let Some(ln_slot) = self.rc_ln_df_plus_1.get_mut(idx) {
+                    *ln_slot = ((*df + 1) as f64).ln();
+                }
+            }
+        }
+
+        if slot < self.cold.len() {
+            let moved_key = self.cold[slot].record.report_id.clone();
+            self.key_to_slot.insert(moved_key, slot);
+        }
+        self.evictions_since_compact = self.evictions_since_compact.saturating_add(1);
+    }
+
+    fn evict_excess_to(&mut self, target_len: usize) {
+        while self.hot.len() > target_len {
+            let Some((_, oldest_key)) = self.eviction_order.pop_first() else {
+                break;
+            };
+            if let Some(&slot) = self.key_to_slot.get(&oldest_key) {
+                self.remove_slot(slot);
+            }
+        }
+    }
+
+    fn maybe_compact_interners(&mut self) {
+        let vocab_cap = Self::base_vocab_cap(self.max_corpus_records);
+        let max_vocab = self
+            .rc_vocab
+            .len()
+            .max(self.ep_intern.len())
+            .max(self.comp_intern.len());
+        if self.evictions_since_compact == 0 || max_vocab <= self.next_compact_vocab {
+            return;
+        }
+        // Compact all three interners strictly down to live tokens in `self.cold`/`self.hot`
+        // so long-running daemons with continuous eviction never leak vocabulary RAM.
+        let mut new_ep_intern: HashMap<String, u32> = HashMap::new();
+        let mut new_comp_intern: HashMap<String, u32> = HashMap::new();
+        let mut new_rc_intern: HashMap<String, u32> = HashMap::new();
+        let mut new_rc_vocab: Vec<String> = Vec::new();
+        let mut new_rc_doc_freq: Vec<usize> = Vec::new();
+        let mut new_rc_ln_df_plus_1: Vec<f64> = Vec::new();
+
+        for (hot, cold) in self.hot.iter_mut().zip(self.cold.iter()) {
+            let ep_set = extract_endpoint_feature_tokens(&cold.norm_endpoint);
+            let mut ep_ids = Vec::with_capacity(ep_set.len());
+            let mut ep_bloom = 0_u64;
+            for tok in ep_set {
+                let id = if let Some(&id) = new_ep_intern.get(&tok) {
+                    id
+                } else {
+                    let id = u32::try_from(new_ep_intern.len()).unwrap_or(u32::MAX);
+                    new_ep_intern.insert(tok, id);
+                    id
+                };
+                ep_ids.push(id);
+                ep_bloom |= bloom_bit(id);
+            }
+            ep_ids.sort_unstable();
+            hot.ep_token_ids = ep_ids;
+            hot.ep_bloom = ep_bloom;
+
+            let comp_set = tokenize_component(&cold.record.component);
+            let mut comp_ids = Vec::with_capacity(comp_set.len());
+            let mut comp_bloom = 0_u64;
+            for tok in comp_set {
+                let id = if let Some(&id) = new_comp_intern.get(&tok) {
+                    id
+                } else {
+                    let id = u32::try_from(new_comp_intern.len()).unwrap_or(u32::MAX);
+                    new_comp_intern.insert(tok, id);
+                    id
+                };
+                comp_ids.push(id);
+                comp_bloom |= bloom_bit(id);
+            }
+            comp_ids.sort_unstable();
+            hot.comp_token_ids = comp_ids;
+            hot.comp_bloom = comp_bloom;
+
+            let rc_set =
+                build_root_cause_token_set(&cold.record.root_cause_tokens, &cold.record.title);
+            let mut rc_ids = Vec::with_capacity(rc_set.len());
+            let mut rc_bloom = 0_u64;
+            for tok in rc_set {
+                let id = if let Some(&id) = new_rc_intern.get(&tok) {
+                    id
+                } else {
+                    let id = u32::try_from(new_rc_vocab.len()).unwrap_or(u32::MAX);
+                    new_rc_vocab.push(tok.clone());
+                    new_rc_doc_freq.push(0);
+                    new_rc_ln_df_plus_1.push(0.0);
+                    new_rc_intern.insert(tok, id);
+                    id
+                };
+                let idx = id as usize;
+                if let Some(df) = new_rc_doc_freq.get_mut(idx) {
+                    *df += 1;
+                    if let Some(ln_slot) = new_rc_ln_df_plus_1.get_mut(idx) {
+                        *ln_slot = ((*df + 1) as f64).ln();
+                    }
+                }
+                rc_ids.push(id);
+                rc_bloom |= bloom_bit(id);
+            }
+            rc_ids.sort_unstable();
+            hot.rc_token_ids = rc_ids;
+            hot.rc_bloom = rc_bloom;
+        }
+
+        self.ep_intern = new_ep_intern;
+        self.comp_intern = new_comp_intern;
+        self.rc_intern = new_rc_intern;
+        self.rc_vocab = new_rc_vocab;
+        self.rc_doc_freq = new_rc_doc_freq;
+        self.rc_ln_df_plus_1 = new_rc_ln_df_plus_1;
+
+        let live_max_vocab = self
+            .rc_vocab
+            .len()
+            .max(self.ep_intern.len())
+            .max(self.comp_intern.len());
+        self.evictions_since_compact = 0;
+        self.next_compact_vocab = live_max_vocab.saturating_mul(2).max(vocab_cap);
+        self.compaction_count = self.compaction_count.saturating_add(1);
     }
 
     /// Ingests (or deterministically replaces by `report_id`) a single [`PriorArtRecord`],
-    /// updating corpus IDF token frequencies incrementally.
+    /// pre-parsing CWE/token structures, updating corpus IDF frequencies incrementally, and
+    /// enforcing the bounded `max_corpus_records` retention ceiling.
     pub fn ingest_prior_art(&mut self, record: PriorArtRecord) {
         let key = if record.report_id.trim().is_empty() {
             format!(
@@ -1246,49 +1503,106 @@ impl CollisionAvoidanceEngine {
             record.report_id.trim().to_owned()
         };
 
-        if let Some(prev) = self.records.remove(&key) {
-            for tok in &prev.root_cause_tokens {
-                if let Some(cnt) = self.token_doc_freq.get_mut(tok) {
-                    *cnt = cnt.saturating_sub(1);
-                    if *cnt == 0 {
-                        self.token_doc_freq.remove(tok);
-                    }
-                }
-            }
+        if let Some(&prev_slot) = self.key_to_slot.get(&key) {
+            self.remove_slot(prev_slot);
+        } else {
+            self.evict_excess_to(self.max_corpus_records.saturating_sub(1));
         }
 
         let norm_program_slug = normalize_program_slug(&record.program_slug);
-        let norm_cwe = record.cwe_id.as_deref().and_then(normalize_cwe_id);
+        let norm_prog_empty = norm_program_slug.is_empty();
+        let norm_prog_hash = fnv1a_hash64(norm_program_slug.as_bytes());
+
+        let norm_cwe_num = record.cwe_id.as_deref().and_then(parse_cwe_num);
+        let cwe_family_id = norm_cwe_num.and_then(cwe_family_id_from_num);
+        let norm_cwe = norm_cwe_num.map(|num| format!("CWE-{num}"));
+
+        let has_endpoint = !record.endpoint_template.trim().is_empty();
         let norm_endpoint = normalize_endpoint_template(&record.endpoint_template);
-        let endpoint_tokens = extract_endpoint_feature_tokens(&norm_endpoint);
-        let component_tokens = tokenize_component(&record.component);
-        let root_cause_tokens =
-            build_root_cause_token_set(&record.root_cause_tokens, &record.title);
+        let norm_endpoint_hash = fnv1a_hash64(norm_endpoint.as_bytes());
+
+        let ep_set = extract_endpoint_feature_tokens(&norm_endpoint);
+        let mut ep_token_ids = Vec::with_capacity(ep_set.len());
+        let mut ep_bloom = 0_u64;
+        for tok in ep_set {
+            let id = self.intern_ep_token(tok);
+            ep_token_ids.push(id);
+            ep_bloom |= bloom_bit(id);
+        }
+        ep_token_ids.sort_unstable();
+
+        let comp_lower = record.component.trim().to_ascii_lowercase();
+        let comp_lower_hash = fnv1a_hash64(comp_lower.as_bytes());
+        let comp_set = tokenize_component(&record.component);
+        let mut comp_token_ids = Vec::with_capacity(comp_set.len());
+        let mut comp_bloom = 0_u64;
+        for tok in comp_set {
+            let id = self.intern_comp_token(tok);
+            comp_token_ids.push(id);
+            comp_bloom |= bloom_bit(id);
+        }
+        comp_token_ids.sort_unstable();
+
+        let rc_set = build_root_cause_token_set(&record.root_cause_tokens, &record.title);
+        let mut rc_token_ids = Vec::with_capacity(rc_set.len());
+        let mut rc_bloom = 0_u64;
+        for tok in rc_set {
+            let id = self.intern_rc_token(tok);
+            let idx = id as usize;
+            if let Some(df) = self.rc_doc_freq.get_mut(idx) {
+                *df += 1;
+                if let Some(ln_slot) = self.rc_ln_df_plus_1.get_mut(idx) {
+                    *ln_slot = ((*df + 1) as f64).ln();
+                }
+            }
+            rc_token_ids.push(id);
+            rc_bloom |= bloom_bit(id);
+        }
+        rc_token_ids.sort_unstable();
+
         let latent_vec_64 = record
             .latent_vec_64
             .as_deref()
             .and_then(parse_finite_latent_64);
+        let has_latent = latent_vec_64.is_some();
 
-        for tok in &root_cause_tokens {
-            *self.token_doc_freq.entry(tok.clone()).or_insert(0) += 1;
-        }
-
+        let source = record.source;
         let mut normalized_record = record;
         normalized_record.report_id = key.clone();
 
-        self.records.insert(
-            key,
-            IndexedPriorArt {
-                record: normalized_record,
-                norm_program_slug,
-                norm_cwe,
-                norm_endpoint,
-                endpoint_tokens,
-                component_tokens,
-                root_cause_tokens,
-                latent_vec_64,
-            },
-        );
+        let insert_seq = self.next_insert_seq;
+        self.next_insert_seq = self.next_insert_seq.saturating_add(1);
+
+        let slot = self.hot.len();
+        self.hot.push(HotScoringEntry {
+            norm_prog_hash,
+            norm_prog_empty,
+            source,
+            norm_cwe_num,
+            cwe_family_id,
+            has_endpoint,
+            norm_endpoint_hash,
+            ep_bloom,
+            comp_lower_hash,
+            comp_bloom,
+            rc_bloom,
+            has_latent,
+            ep_token_ids,
+            comp_token_ids,
+            rc_token_ids,
+        });
+        self.cold.push(ColdPriorArtEntry {
+            record: normalized_record,
+            norm_program_slug,
+            norm_cwe,
+            norm_endpoint,
+            comp_lower,
+            latent_vec_64,
+            insert_seq,
+        });
+        self.key_to_slot.insert(key.clone(), slot);
+        self.eviction_order.insert((insert_seq, key));
+        self.maybe_compact_interners();
     }
 
     /// Ingests an iterator of [`PriorArtRecord`]s into the prior-art corpus.
@@ -1321,10 +1635,25 @@ impl CollisionAvoidanceEngine {
     #[must_use]
     pub fn assess_collision(&self, candidate: &CollisionCandidate) -> CollisionAssessment {
         let cand_prog = normalize_program_slug(&candidate.program_id);
-        let cand_cwe = candidate.cwe_id.as_deref().and_then(normalize_cwe_id);
+        let cand_prog_empty = cand_prog.is_empty();
+        let cand_prog_hash = fnv1a_hash64(cand_prog.as_bytes());
+
+        let cand_cwe_num = candidate.cwe_id.as_deref().and_then(parse_cwe_num);
+        let cand_cwe_fam = cand_cwe_num.and_then(cwe_family_id_from_num);
+        let cand_cwe_str = cand_cwe_num.map(|num| format!("CWE-{num}"));
+
+        let cand_has_endpoint = !candidate.target_url.trim().is_empty();
         let cand_endpoint = normalize_endpoint_template(&candidate.target_url);
+        let cand_endpoint_hash = fnv1a_hash64(cand_endpoint.as_bytes());
         let cand_endpoint_tokens = extract_endpoint_feature_tokens(&cand_endpoint);
+        let cand_ep_len = cand_endpoint_tokens.len();
+
+        let cand_comp_lower = candidate.component.trim().to_ascii_lowercase();
+        let cand_comp_nonempty = !cand_comp_lower.is_empty();
+        let cand_comp_hash = fnv1a_hash64(cand_comp_lower.as_bytes());
         let cand_component_tokens = tokenize_component(&candidate.component);
+        let cand_comp_len = cand_component_tokens.len();
+
         let cand_rc_tokens = build_candidate_root_cause_tokens(candidate);
         let cand_latent = candidate
             .latent_vec_64
@@ -1332,12 +1661,12 @@ impl CollisionAvoidanceEngine {
             .and_then(parse_finite_latent_64);
         let root_cause_fingerprint = compute_root_cause_fingerprint(
             &candidate.component,
-            cand_cwe.as_deref(),
+            cand_cwe_str.as_deref(),
             &cand_endpoint,
             &cand_rc_tokens,
         );
 
-        let corpus_size = self.records.len();
+        let corpus_size = self.hot.len();
         if corpus_size == 0 {
             return CollisionAssessment {
                 candidate_id: candidate.candidate_id.clone(),
@@ -1353,42 +1682,141 @@ impl CollisionAvoidanceEngine {
             };
         }
 
-        let mut scored: Vec<(CollisionMatch, BTreeSet<String>)> = Vec::with_capacity(corpus_size);
+        // Map candidate tokens to interned integer slices + 64-bit Bloom masks ONCE per query.
+        let mut cand_ep_ids = Vec::with_capacity(cand_ep_len);
+        let mut cand_ep_bloom = 0_u64;
+        for tok in &cand_endpoint_tokens {
+            if let Some(&id) = self.ep_intern.get(tok) {
+                cand_ep_ids.push(id);
+                cand_ep_bloom |= bloom_bit(id);
+            }
+        }
+        cand_ep_ids.sort_unstable();
 
-        for rec in self.records.values() {
-            let endpoint_overlap = endpoint_token_jaccard(
-                &cand_endpoint,
-                &cand_endpoint_tokens,
-                &rec.norm_endpoint,
-                &rec.endpoint_tokens,
-                !candidate.target_url.trim().is_empty(),
-                !rec.record.endpoint_template.trim().is_empty(),
-            );
-            let cwe_match = cwe_similarity(cand_cwe.as_deref(), rec.norm_cwe.as_deref());
-            let component_overlap = token_set_jaccard(
-                &cand_component_tokens,
-                &rec.component_tokens,
-                !candidate.component.trim().is_empty()
-                    && candidate
-                        .component
-                        .trim()
-                        .eq_ignore_ascii_case(rec.record.component.trim()),
-            );
+        let mut cand_comp_ids = Vec::with_capacity(cand_comp_len);
+        let mut cand_comp_bloom = 0_u64;
+        for tok in &cand_component_tokens {
+            if let Some(&id) = self.comp_intern.get(tok) {
+                cand_comp_ids.push(id);
+                cand_comp_bloom |= bloom_bit(id);
+            }
+        }
+        cand_comp_ids.sort_unstable();
+
+        // Precompute IDF constant `C = ln(N + 1) + 1` and candidate total IDF weight ONCE.
+        let n_docs = (corpus_size as f64) + 1.0;
+        let idf_c = n_docs.ln() + 1.0;
+        let mut cand_rc_ids: Vec<(u32, f64)> = Vec::with_capacity(cand_rc_tokens.len());
+        let mut cand_rc_bloom = 0_u64;
+        let mut cand_rc_total_idf = 0.0_f64;
+        for tok in &cand_rc_tokens {
+            if let Some(&id) = self.rc_intern.get(tok) {
+                let ln_df = self.rc_ln_df_plus_1.get(id as usize).copied().unwrap_or(0.0);
+                let raw_idf = idf_c - ln_df;
+                let w = if raw_idf.is_finite() && raw_idf > 0.0 {
+                    raw_idf
+                } else {
+                    1.0
+                };
+                cand_rc_total_idf += w;
+                cand_rc_ids.push((id, w));
+                cand_rc_bloom |= bloom_bit(id);
+            } else {
+                let w = if idf_c.is_finite() && idf_c > 0.0 {
+                    idf_c
+                } else {
+                    1.0
+                };
+                cand_rc_total_idf += w;
+            }
+        }
+        cand_rc_ids.sort_unstable_by_key(|&(id, _)| id);
+
+        let base_weight_no_cwe = self.config.weight_endpoint
+            + self.config.weight_root_cause
+            + self.config.weight_component;
+        let base_weight_with_cwe = base_weight_no_cwe + self.config.weight_cwe;
+        let heap_cap = self.config.max_top_matches.max(3);
+        let floor = self.config.secondary_corroboration_floor;
+
+        let mut top_entries: Vec<TopMatchEntry> = Vec::with_capacity(heap_cap + 1);
+        let mut worst_top_sim = 0.0_f64;
+        let mut above_floor_scores: Vec<f64> = Vec::new();
+        let mut best_overall_sim = 0.0_f64;
+
+        for (slot, hot) in self.hot.iter().enumerate() {
+            // 1. Endpoint template overlap (zero alloc).
+            let endpoint_overlap = if !cand_has_endpoint || !hot.has_endpoint {
+                0.0
+            } else if cand_endpoint_hash == hot.norm_endpoint_hash
+                && cand_endpoint == self.cold[slot].norm_endpoint
+            {
+                1.0
+            } else if (cand_ep_bloom & hot.ep_bloom) == 0 || cand_ep_len == 0 {
+                0.0
+            } else {
+                sorted_u32_jaccard(&cand_ep_ids, cand_ep_len, &hot.ep_token_ids)
+            };
+
+            // 2. CWE exact/family similarity (2 integer compares, zero alloc).
+            //    Omit absent CWE from `active_weight` so omitting `cwe_id: None` never dilutes
+            //    duplicate scores on identical component + endpoint (#273 #25).
+            let cwe_both_present = cand_cwe_num.is_some() && hot.norm_cwe_num.is_some();
+            let cwe_match = if cwe_both_present {
+                cwe_similarity_fast(
+                    cand_cwe_num,
+                    cand_cwe_fam,
+                    hot.norm_cwe_num,
+                    hot.cwe_family_id,
+                )
+            } else {
+                0.0
+            };
+
+            // 3. Component overlap (zero alloc).
+            let component_overlap = if cand_comp_nonempty
+                && cand_comp_hash == hot.comp_lower_hash
+                && cand_comp_lower == self.cold[slot].comp_lower
+            {
+                1.0
+            } else if (cand_comp_bloom & hot.comp_bloom) == 0 || cand_comp_len == 0 {
+                0.0
+            } else {
+                sorted_u32_jaccard(&cand_comp_ids, cand_comp_len, &hot.comp_token_ids)
+            };
+
+            // 4. Corpus-IDF weighted root-cause Jaccard (Bloom pre-reject + flat table, zero `.ln()`).
             let root_cause_overlap =
-                self.idf_weighted_jaccard(&cand_rc_tokens, &rec.root_cause_tokens);
-            let latent_cosine = match (cand_latent.as_ref(), rec.latent_vec_64.as_ref()) {
-                (Some(a), Some(b)) => bounded_cosine_similarity_64(a, b),
-                _ => None,
+                if (cand_rc_bloom & hot.rc_bloom) == 0 || cand_rc_ids.is_empty() {
+                    0.0
+                } else {
+                    self.fast_idf_weighted_jaccard(
+                        &cand_rc_ids,
+                        cand_rc_total_idf,
+                        &hot.rc_token_ids,
+                        idf_c,
+                    )
+                };
+
+            // 5. Optional bounded finite LeJEPA R^64 cosine similarity.
+            let latent_cosine = if hot.has_latent {
+                match (cand_latent.as_ref(), self.cold[slot].latent_vec_64.as_ref()) {
+                    (Some(a), Some(b)) => bounded_cosine_similarity_64(a, b),
+                    _ => None,
+                }
+            } else {
+                None
             };
 
             let mut weighted_sum = self.config.weight_endpoint * endpoint_overlap
-                + self.config.weight_cwe * cwe_match
                 + self.config.weight_root_cause * root_cause_overlap
                 + self.config.weight_component * component_overlap;
-            let mut active_weight = self.config.weight_endpoint
-                + self.config.weight_cwe
-                + self.config.weight_root_cause
-                + self.config.weight_component;
+            let mut active_weight = if cwe_both_present {
+                weighted_sum += self.config.weight_cwe * cwe_match;
+                base_weight_with_cwe
+            } else {
+                base_weight_no_cwe
+            };
 
             if let Some(cos) = latent_cosine {
                 weighted_sum += self.config.weight_latent * cos.max(0.0);
@@ -1401,68 +1829,103 @@ impl CollisionAvoidanceEngine {
                 0.0
             };
 
-            let same_program = if rec.norm_program_slug.is_empty() {
-                rec.record.source.is_cross_program_advisory()
+            let same_program = if hot.norm_prog_empty {
+                hot.source.is_cross_program_advisory()
             } else {
-                !cand_prog.is_empty() && cand_prog == rec.norm_program_slug
+                !cand_prog_empty
+                    && cand_prog_hash == hot.norm_prog_hash
+                    && cand_prog == self.cold[slot].norm_program_slug
             };
 
             let program_factor = if same_program {
                 1.0
-            } else if rec.record.source.is_cross_program_advisory() {
+            } else if hot.source.is_cross_program_advisory() {
                 0.90
             } else {
                 self.config.cross_program_discount
             };
 
             let similarity_score = sanitize_unit_f64(base_sim * program_factor, 0.0);
+            if similarity_score <= 0.0 {
+                continue;
+            }
 
-            let shared_tokens: BTreeSet<String> = cand_rc_tokens
-                .intersection(&rec.root_cause_tokens)
-                .cloned()
-                .collect();
+            if similarity_score > best_overall_sim {
+                best_overall_sim = similarity_score;
+            }
+            if similarity_score >= floor {
+                above_floor_scores.push(similarity_score);
+            }
 
-            scored.push((
-                CollisionMatch {
-                    report_id: rec.record.report_id.clone(),
-                    source: rec.record.source,
-                    similarity_score,
-                    cwe_match,
-                    endpoint_overlap,
-                    component_overlap,
-                    root_cause_overlap,
-                    latent_cosine,
-                    same_program,
-                    matched_cwe_id: rec.norm_cwe.clone(),
-                    normalized_endpoint: rec.norm_endpoint.clone(),
-                },
-                shared_tokens,
-            ));
+            // Fast register reject: skip ~99.9% of records with zero string access or allocations.
+            if top_entries.len() == heap_cap && similarity_score < worst_top_sim {
+                continue;
+            }
+
+            let entry = TopMatchEntry {
+                slot,
+                similarity_score,
+                cwe_match,
+                endpoint_overlap,
+                component_overlap,
+                root_cause_overlap,
+                latent_cosine,
+                same_program,
+            };
+            insert_top_match_sorted(&mut top_entries, entry, heap_cap, &self.cold);
+            worst_top_sim = top_entries.last().map_or(0.0, |e| e.similarity_score);
         }
 
-        scored.sort_by(|(a, _), (b, _)| {
-            b.similarity_score
-                .total_cmp(&a.similarity_score)
-                .then_with(|| a.report_id.cmp(&b.report_id))
-                .then_with(|| a.source.cmp(&b.source))
-        });
-
-        let collision_prob = self.aggregate_collision_prob(&scored);
+        let collision_prob =
+            self.aggregate_collision_prob_scores(best_overall_sim, &mut above_floor_scores);
         let verdict = self.classify_verdict(collision_prob);
 
+        // Materialize overlapping root-cause tokens strictly for the top-3 matches.
         let mut overlapping_set: BTreeSet<String> = BTreeSet::new();
-        for (m, shared) in scored.iter().take(3) {
-            if m.similarity_score >= PRIOR_ART_MATCH_COUNT_FLOOR {
-                overlapping_set.extend(shared.iter().cloned());
+        for entry in top_entries.iter().take(3) {
+            if entry.similarity_score >= PRIOR_ART_MATCH_COUNT_FLOOR {
+                let rec_ids = &self.hot[entry.slot].rc_token_ids;
+                let mut i = 0_usize;
+                let mut j = 0_usize;
+                while i < cand_rc_ids.len() && j < rec_ids.len() {
+                    let a = cand_rc_ids[i].0;
+                    let b = rec_ids[j];
+                    match a.cmp(&b) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            if let Some(tok) = self.rc_vocab.get(a as usize) {
+                                overlapping_set.insert(tok.clone());
+                            }
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
             }
         }
         let overlapping_root_causes: Vec<String> = overlapping_set.into_iter().collect();
 
-        let top_matches: Vec<CollisionMatch> = scored
+        // Materialize `CollisionMatch` (String clones) strictly for final top-K (`<= 10`).
+        let top_matches: Vec<CollisionMatch> = top_entries
             .into_iter()
             .take(self.config.max_top_matches)
-            .filter(|(m, _)| m.similarity_score > 0.0)
-            .map(|(m, _)| m)
+            .map(|e| {
+                let cold = &self.cold[e.slot];
+                CollisionMatch {
+                    report_id: cold.record.report_id.clone(),
+                    source: cold.record.source,
+                    similarity_score: e.similarity_score,
+                    cwe_match: e.cwe_match,
+                    endpoint_overlap: e.endpoint_overlap,
+                    component_overlap: e.component_overlap,
+                    root_cause_overlap: e.root_cause_overlap,
+                    latent_cosine: e.latent_cosine,
+                    same_program: e.same_program,
+                    matched_cwe_id: cold.norm_cwe.clone(),
+                    normalized_endpoint: cold.norm_endpoint.clone(),
+                }
+            })
             .collect();
 
         let novelty_gap_summary = build_novelty_gap_summary(
@@ -1499,7 +1962,7 @@ impl CollisionAvoidanceEngine {
     ///
     /// Every accepted pivot is verified against the full prior-art corpus and [`MetamorphNoveltyGate`]
     /// to guarantee `expected_collision_prob_after_pivot < assessment.collision_prob`, distinct
-    /// root-cause fingerprint, and mandatory defensive safety flags.
+    /// root-cause fingerprint, and mandatory scope-governance safety flags.
     #[must_use]
     pub fn propose_non_colliding_pivots(
         &self,
@@ -1877,11 +2340,12 @@ impl CollisionAvoidanceEngine {
                 known_prior_ids.insert(m.report_id.clone());
             }
         }
-        for rec in self.records.values() {
-            if rec.norm_program_slug == normalize_program_slug(&candidate.program_id)
-                || rec.record.source.is_cross_program_advisory()
+        let norm_cand_prog = normalize_program_slug(&candidate.program_id);
+        for cold in &self.cold {
+            if cold.norm_program_slug == norm_cand_prog
+                || cold.record.source.is_cross_program_advisory()
             {
-                known_prior_ids.insert(rec.record.report_id.clone());
+                known_prior_ids.insert(cold.record.report_id.clone());
             }
         }
 
@@ -2127,46 +2591,70 @@ impl CollisionAvoidanceEngine {
         }
     }
 
-    fn idf_weighted_jaccard(&self, a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
-        if a.is_empty() || b.is_empty() {
+    fn fast_idf_weighted_jaccard(
+        &self,
+        cand_ids: &[(u32, f64)],
+        cand_total_idf: f64,
+        rec_ids: &[u32],
+        idf_c: f64,
+    ) -> f64 {
+        if cand_ids.is_empty() || rec_ids.is_empty() {
             return 0.0;
         }
-        let n_docs = (self.records.len() as f64) + 1.0;
         let mut inter_weight = 0.0_f64;
-        let mut union_weight = 0.0_f64;
+        let mut i = 0_usize;
+        let mut j = 0_usize;
+        while i < cand_ids.len() && j < rec_ids.len() {
+            let (a_id, a_w) = cand_ids[i];
+            let b_id = rec_ids[j];
+            match a_id.cmp(&b_id) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    inter_weight += a_w;
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        if inter_weight <= 0.0 || !inter_weight.is_finite() {
+            return 0.0;
+        }
 
-        for tok in a.union(b) {
-            let df = self.token_doc_freq.get(tok).copied().unwrap_or(0) as f64;
-            let idf = (n_docs / (df + 1.0)).ln() + 1.0;
-            let w = if idf.is_finite() && idf > 0.0 {
-                idf
+        let mut rec_total_idf = 0.0_f64;
+        for &tid in rec_ids {
+            let ln_df = self.rc_ln_df_plus_1.get(tid as usize).copied().unwrap_or(0.0);
+            let raw_idf = idf_c - ln_df;
+            rec_total_idf += if raw_idf.is_finite() && raw_idf > 0.0 {
+                raw_idf
             } else {
                 1.0
             };
-            union_weight += w;
-            if a.contains(tok) && b.contains(tok) {
-                inter_weight += w;
-            }
         }
-
-        if union_weight <= 1e-12 || !inter_weight.is_finite() || !union_weight.is_finite() {
+        let union_weight = (cand_total_idf + rec_total_idf - inter_weight).max(inter_weight);
+        if union_weight <= 1e-12 || !union_weight.is_finite() {
             0.0
         } else {
             (inter_weight / union_weight).clamp(0.0, 1.0)
         }
     }
 
-    fn aggregate_collision_prob(&self, scored: &[(CollisionMatch, BTreeSet<String>)]) -> f64 {
-        let Some((top, _)) = scored.first() else {
-            return 0.0;
-        };
-        let top_s = sanitize_unit_f64(top.similarity_score, 0.0);
+    fn aggregate_collision_prob_scores(
+        &self,
+        best_overall_sim: f64,
+        above_floor_scores: &mut [f64],
+    ) -> f64 {
+        let top_s = sanitize_unit_f64(best_overall_sim, 0.0);
         if top_s <= 0.0 {
             return 0.0;
         }
-        let mut survival = (1.0 - top_s).clamp(0.0, 1.0);
-        for (m, _) in scored.iter().skip(1) {
-            let s = sanitize_unit_f64(m.similarity_score, 0.0);
+        if above_floor_scores.len() <= 1 {
+            return top_s;
+        }
+        above_floor_scores.sort_unstable_by(|a, b| b.total_cmp(a));
+        let mut survival = (1.0 - sanitize_unit_f64(above_floor_scores[0], 0.0)).clamp(0.0, 1.0);
+        for &raw_s in &above_floor_scores[1..] {
+            let s = sanitize_unit_f64(raw_s, 0.0);
             if s < self.config.secondary_corroboration_floor {
                 break;
             }
@@ -2383,10 +2871,7 @@ pub fn normalize_endpoint_template(raw: &str) -> String {
         }
     } else {
         let stripped = strip_query_and_fragment(trimmed);
-        if let Some(after_scheme) = stripped
-            .strip_prefix("https://")
-            .or_else(|| stripped.strip_prefix("http://"))
-        {
+        if let Some(after_scheme) = strip_http_scheme_ascii_case_insensitive(stripped) {
             match after_scheme.find('/') {
                 Some(idx) => after_scheme[idx..].to_owned(),
                 None => "/".to_owned(),
@@ -2415,6 +2900,17 @@ pub fn normalize_endpoint_template(raw: &str) -> String {
     } else {
         format!("/{}", segments.join("/"))
     }
+}
+
+fn strip_http_scheme_ascii_case_insensitive(s: &str) -> Option<&str> {
+    for prefix in ["https://", "http://"] {
+        if let Some(head) = s.get(..prefix.len()) {
+            if head.eq_ignore_ascii_case(prefix) {
+                return s.get(prefix.len()..);
+            }
+        }
+    }
+    None
 }
 
 fn strip_query_and_fragment(s: &str) -> &str {
@@ -2541,72 +3037,194 @@ fn endpoint_token_jaccard(
     plain_token_jaccard(toks_a, toks_b)
 }
 
+/// Zero-allocation parser extracting the canonical positive CWE number from raw text.
+fn parse_cwe_num(raw: &str) -> Option<u32> {
+    let bytes = raw.trim().as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let start = if let Some(pos) = bytes.windows(4).position(|w| {
+        w[0].eq_ignore_ascii_case(&b'c')
+            && w[1].eq_ignore_ascii_case(&b'w')
+            && w[2].eq_ignore_ascii_case(&b'e')
+            && w[3] == b'-'
+    }) {
+        pos + 4
+    } else if bytes.iter().all(u8::is_ascii_digit) {
+        0
+    } else {
+        return None;
+    };
+
+    let mut num: u32 = 0;
+    let mut has_digit = false;
+    for &b in &bytes[start..] {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        has_digit = true;
+        num = num.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    if !has_digit || num == 0 {
+        return None;
+    }
+    Some(num)
+}
+
+const fn cwe_family_id_from_num(num: u32) -> Option<u8> {
+    match num {
+        269 | 284 | 285 | 639 | 732 | 862 | 863 => Some(1),
+        287 | 288 | 290 | 294 | 306 | 307 | 345 | 347 | 384 | 522 | 613 | 640 | 798 => Some(2),
+        74 | 77 | 78 | 89 | 90 | 94 | 95 | 96 | 917 | 1336 => Some(3),
+        79 | 80 | 83 | 87 | 116 => Some(4),
+        441 | 918 => Some(5),
+        346 | 352 | 601 | 942 => Some(6),
+        22 | 23 | 36 | 73 | 98 | 434 => Some(7),
+        502 | 611 | 776 | 915 | 1321 => Some(8),
+        200 | 209 | 215 | 312 | 319 | 497 | 532 | 538 | 540 | 548 => Some(9),
+        362 | 367 | 472 | 840 | 841 => Some(10),
+        295 | 326 | 327 | 328 | 330 | 331 | 338 => Some(11),
+        16 | 276 | 350 | 668 | 923 => Some(12),
+        93 | 113 | 444 | 524 | 525 => Some(13),
+        _ => None,
+    }
+}
+
+const fn cwe_family_label_from_id(id: u8) -> Option<&'static str> {
+    match id {
+        1 => Some("access_control"),
+        2 => Some("authentication_session"),
+        3 => Some("injection"),
+        4 => Some("xss_client_injection"),
+        5 => Some("ssrf"),
+        6 => Some("redirect_csrf_cors"),
+        7 => Some("path_file_handling"),
+        8 => Some("parser_deserialization"),
+        9 => Some("info_disclosure"),
+        10 => Some("business_logic_race"),
+        11 => Some("cryptography"),
+        12 => Some("dns_cloud_misconfig"),
+        13 => Some("http_smuggling_cache"),
+        _ => None,
+    }
+}
+
+fn cwe_similarity_fast(
+    a_num: Option<u32>,
+    a_fam: Option<u8>,
+    b_num: Option<u32>,
+    b_fam: Option<u8>,
+) -> f64 {
+    match (a_num, b_num) {
+        (Some(na), Some(nb)) if na == nb => 1.0,
+        (Some(_), Some(_)) => match (a_fam, b_fam) {
+            (Some(fa), Some(fb)) if fa == fb => 0.60,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
 /// Normalizes a CWE string (e.g. `"cwe-639"`, `"639"`, `"CWE-639: IDOR"`) into canonical
 /// `"CWE-<num>"` format, returning `None` if no positive CWE number is present.
 #[must_use]
 pub fn normalize_cwe_id(raw: &str) -> Option<String> {
-    let upper = raw.trim().to_ascii_uppercase();
-    if upper.is_empty() {
-        return None;
-    }
-    let after_prefix = if let Some(idx) = upper.find("CWE-") {
-        &upper[idx + 4..]
-    } else if upper.bytes().all(|b| b.is_ascii_digit()) {
-        upper.as_str()
-    } else {
-        return None;
-    };
-    let digits: String = after_prefix
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .map(char::from)
-        .collect();
-    let num: u32 = digits.parse().ok()?;
-    if num == 0 {
-        return None;
-    }
-    Some(format!("CWE-{num}"))
+    parse_cwe_num(raw).map(|num| format!("CWE-{num}"))
 }
 
-/// Maps a normalized or raw CWE identifier into its coarse defensive weakness family label.
+/// Maps a normalized or raw CWE identifier into its coarse weakness family label.
 #[must_use]
 pub fn cwe_family(cwe: &str) -> Option<&'static str> {
-    let norm = normalize_cwe_id(cwe)?;
-    let num: u32 = norm.strip_prefix("CWE-")?.parse().ok()?;
-    let family = match num {
-        269 | 284 | 285 | 639 | 732 | 862 | 863 => "access_control",
-        287 | 288 | 290 | 294 | 306 | 307 | 345 | 347 | 384 | 522 | 613 | 640 | 798 => {
-            "authentication_session"
-        }
-        74 | 77 | 78 | 89 | 90 | 94 | 95 | 96 | 917 | 1336 => "injection",
-        79 | 80 | 83 | 87 | 116 => "xss_client_injection",
-        441 | 918 => "ssrf",
-        346 | 352 | 601 | 942 => "redirect_csrf_cors",
-        22 | 23 | 36 | 73 | 98 | 434 => "path_file_handling",
-        502 | 611 | 776 | 915 | 1321 => "parser_deserialization",
-        200 | 209 | 215 | 312 | 319 | 497 | 532 | 538 | 540 | 548 => "info_disclosure",
-        362 | 367 | 472 | 840 | 841 => "business_logic_race",
-        295 | 326 | 327 | 328 | 330 | 331 | 338 => "cryptography",
-        16 | 276 | 350 | 668 | 923 => "dns_cloud_misconfig",
-        93 | 113 | 444 | 524 | 525 => "http_smuggling_cache",
-        _ => return None,
-    };
-    Some(family)
+    let num = parse_cwe_num(cwe)?;
+    let fam_id = cwe_family_id_from_num(num)?;
+    cwe_family_label_from_id(fam_id)
 }
 
 /// Computes CWE similarity in `[0.0, 1.0]`: `1.0` for exact CWE match, `0.60` for distinct CWEs
-/// within the same defensive weakness family, and `0.0` otherwise.
+/// within the same weakness family, and `0.0` otherwise.
 #[must_use]
 pub fn cwe_similarity(a: Option<&str>, b: Option<&str>) -> f64 {
-    let (Some(na), Some(nb)) = (a.and_then(normalize_cwe_id), b.and_then(normalize_cwe_id)) else {
-        return 0.0;
-    };
-    if na == nb {
-        return 1.0;
+    let a_num = a.and_then(parse_cwe_num);
+    let b_num = b.and_then(parse_cwe_num);
+    let a_fam = a_num.and_then(cwe_family_id_from_num);
+    let b_fam = b_num.and_then(cwe_family_id_from_num);
+    cwe_similarity_fast(a_num, a_fam, b_num, b_fam)
+}
+
+const fn bloom_bit(token_id: u32) -> u64 {
+    1_u64 << (token_id & 63)
+}
+
+fn fnv1a_hash64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    match (cwe_family(&na), cwe_family(&nb)) {
-        (Some(fa), Some(fb)) if fa == fb => 0.60,
-        _ => 0.0,
+    h
+}
+
+fn sorted_u32_jaccard(a_known: &[u32], a_total_len: usize, b: &[u32]) -> f64 {
+    if a_known.is_empty() || b.is_empty() || a_total_len == 0 {
+        return 0.0;
+    }
+    let mut inter = 0_usize;
+    let mut i = 0_usize;
+    let mut j = 0_usize;
+    while i < a_known.len() && j < b.len() {
+        match a_known[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    if inter == 0 {
+        return 0.0;
+    }
+    let union = a_total_len.saturating_add(b.len()).saturating_sub(inter);
+    if union == 0 {
+        0.0
+    } else {
+        ((inter as f64) / (union as f64)).clamp(0.0, 1.0)
+    }
+}
+
+fn cmp_top_entry(
+    a: &TopMatchEntry,
+    b: &TopMatchEntry,
+    cold: &[ColdPriorArtEntry],
+) -> std::cmp::Ordering {
+    b.similarity_score
+        .total_cmp(&a.similarity_score)
+        .then_with(|| cold[a.slot].record.report_id.cmp(&cold[b.slot].record.report_id))
+        .then_with(|| cold[a.slot].record.source.cmp(&cold[b.slot].record.source))
+}
+
+fn insert_top_match_sorted(
+    top: &mut Vec<TopMatchEntry>,
+    entry: TopMatchEntry,
+    cap: usize,
+    cold: &[ColdPriorArtEntry],
+) {
+    if top.len() == cap {
+        if let Some(last) = top.last() {
+            if cmp_top_entry(&entry, last, cold) != std::cmp::Ordering::Less {
+                return;
+            }
+        }
+    }
+    let pos = top
+        .binary_search_by(|probe| cmp_top_entry(probe, &entry, cold))
+        .unwrap_or_else(|idx| idx);
+    if pos < cap {
+        top.insert(pos, entry);
+        if top.len() > cap {
+            top.pop();
+        }
     }
 }
 
@@ -3423,8 +4041,24 @@ mod tests {
             &["idor_updated"],
         ));
         assert_eq!(engine.corpus_len(), 1);
-        assert!(!engine.token_doc_freq.contains_key("xss_old"));
-        assert_eq!(engine.token_doc_freq.get("idor_updated"), Some(&1));
+        assert_eq!(
+            engine
+                .rc_intern
+                .get("xss_old")
+                .and_then(|&id| engine.rc_doc_freq.get(id as usize))
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(
+            engine
+                .rc_intern
+                .get("idor_updated")
+                .and_then(|&id| engine.rc_doc_freq.get(id as usize))
+                .copied()
+                .unwrap_or(0),
+            1
+        );
     }
 
     #[test]
@@ -5039,5 +5673,450 @@ mod tests {
                 prop_assert!((self_sim - 1.0).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn metamorph_novelty_gate_blocks_target_cwe_none_cosmetic_duplicate_bypass() {
+        let mut engine = CollisionAvoidanceEngine::new();
+        engine.ingest_prior_art(make_prior_h1(
+            "h1:7701",
+            "acme",
+            Some("CWE-639"),
+            "orders-api",
+            "/api/v1/users/10/orders",
+            "IDOR reading another user's orders",
+            &["idor", "missing_owner_check", "orders"],
+        ));
+
+        let orig = CollisionCandidate {
+            candidate_id: "cand-idor".into(),
+            program_id: "hackerone:acme".into(),
+            target_url: "https://api.acme.test/api/v1/users/99/orders".into(),
+            component: "orders-api".into(),
+            cwe_id: Some("CWE-639".into()),
+            cve_id: None,
+            rule_id: "idor".into(),
+            title: "IDOR reading another user's orders".into(),
+            severity: FindingSeverity::High,
+            root_cause_tokens: vec!["missing_owner_check".into(), "orders".into()],
+            latent_vec_64: None,
+            graph_node_id: None,
+        };
+        let orig_assessment = engine.assess_collision(&orig);
+        assert_eq!(orig_assessment.verdict, CollisionVerdict::HighCollisionDuplicate);
+
+        // Adversarial cosmetic duplicate omitting `target_cwe: None` with reworded title on the
+        // EXACT same component + normalized endpoint.
+        let bypass_hyp = ProposedPivotHypothesis {
+            hypothesis_id: "cosmetic-drop-cwe".into(),
+            target_endpoint: "https://api.acme.test/api/v1/users/42/orders".into(),
+            component: "orders-api".into(),
+            target_cwe: None,
+            title: "Unclassified data exposure defect".into(),
+            root_cause_tokens: vec!["rephrased_label".into()],
+            rationale: "Attempting to drop CWE to claim distinctness".into(),
+            recommended_probe: ProbeAction::AuthzDiffCheck,
+            latent_vec_64: None,
+        };
+
+        let advisory = engine.propose_non_colliding_pivots(
+            &orig_assessment,
+            &orig,
+            &PivotRequest::new().with_custom_hypotheses(&[bypass_hyp]),
+        );
+
+        assert!(
+            advisory.pivots.is_empty(),
+            "omitting target_cwe: None must NEVER pass MetamorphNoveltyGate as AcceptedNovel"
+        );
+        assert_eq!(advisory.rejected_pivots.len(), 1);
+        assert_eq!(
+            advisory.rejected_pivots[0].reason,
+            PivotRejectionReason::RejectedCosmeticDuplicate
+        );
+        // Also verify absent CWE is omitted from `active_weight` so similarity on identical
+        // component + endpoint is NOT diluted down to ~0.44.
+        assert!(
+            advisory.rejected_pivots[0].expected_collision_prob_after_pivot > 0.60,
+            "absent CWE must not dilute endpoint+component similarity: got {}",
+            advisory.rejected_pivots[0].expected_collision_prob_after_pivot
+        );
+    }
+
+    #[test]
+    fn collision_engine_enforces_bounded_corpus_cap_and_updates_idf_cleanly() {
+        let mut engine = CollisionAvoidanceEngine::new().with_max_corpus_records(5);
+        assert_eq!(engine.max_corpus_records(), 5);
+
+        for i in 0..8 {
+            engine.ingest_prior_art(make_prior_h1(
+                &format!("h1:{i:04}"),
+                "acme",
+                Some("CWE-639"),
+                &format!("svc-{i}"),
+                &format!("/api/v1/resource-{i}/123"),
+                &format!("Unique title token_{i}"),
+                &[&format!("tok_{i}")],
+            ));
+        }
+        assert_eq!(engine.corpus_len(), 5);
+
+        // Oldest 3 records (0..3) were evicted; newest 5 (3..8) remain searchable.
+        let evicted_cand = CollisionCandidate {
+            candidate_id: "c-evicted".into(),
+            program_id: "hackerone:acme".into(),
+            target_url: "/api/v1/resource-0/999".into(),
+            component: "svc-0".into(),
+            cwe_id: Some("CWE-89".into()),
+            cve_id: None,
+            rule_id: "r0".into(),
+            title: "Unique title token_0".into(),
+            severity: FindingSeverity::High,
+            root_cause_tokens: vec!["tok_0".into()],
+            latent_vec_64: None,
+            graph_node_id: None,
+        };
+        let a_evicted = engine.assess_collision(&evicted_cand);
+        assert_eq!(a_evicted.corpus_size_scanned, 5);
+        assert!(a_evicted.top_matches.iter().all(|m| m.report_id != "h1:0000"));
+
+        let live_cand = CollisionCandidate {
+            candidate_id: "c-live".into(),
+            program_id: "hackerone:acme".into(),
+            target_url: "/api/v1/resource-7/999".into(),
+            component: "svc-7".into(),
+            cwe_id: Some("CWE-639".into()),
+            cve_id: None,
+            rule_id: "r7".into(),
+            title: "Unique title token_7".into(),
+            severity: FindingSeverity::High,
+            root_cause_tokens: vec!["tok_7".into()],
+            latent_vec_64: None,
+            graph_node_id: None,
+        };
+        let a_live = engine.assess_collision(&live_cand);
+        assert_eq!(a_live.verdict, CollisionVerdict::HighCollisionDuplicate);
+        assert_eq!(a_live.top_matches[0].report_id, "h1:0007");
+    }
+
+    #[test]
+    fn collision_engine_top_k_materialization_and_large_corpus_scan_accuracy() {
+        let mut engine = CollisionAvoidanceEngine::new();
+        for i in 0..2_000 {
+            let cwe = match i % 5 {
+                0 => "CWE-639",
+                1 => "CWE-89",
+                2 => "CWE-79",
+                3 => "CWE-918",
+                _ => "CWE-287",
+            };
+            engine.ingest_prior_art(make_prior_h1(
+                &format!("h1:bulk-{i:05}"),
+                &format!("prog-{}", i % 20),
+                Some(cwe),
+                &format!("comp-{}", i % 50),
+                &format!("/api/v1/ns-{}/items/123", i % 100),
+                &format!("Finding in module {} with pattern {}", i % 30, i % 17),
+                &[&format!("pat_{}", i % 17)],
+            ));
+        }
+        // Inject one exact needle at the end.
+        engine.ingest_prior_art(make_prior_h1(
+            "h1:exact-needle",
+            "acme",
+            Some("CWE-918"),
+            "webhook-proxy",
+            "/internal/webhooks/555/dispatch",
+            "SSRF via unvalidated webhook callback url",
+            &["ssrf", "webhook_callback", "metadata_pivot"],
+        ));
+
+        let cand = CollisionCandidate {
+            candidate_id: "c-needle".into(),
+            program_id: "hackerone:acme".into(),
+            target_url: "https://hooks.acme.test/internal/webhooks/999/dispatch".into(),
+            component: "webhook-proxy".into(),
+            cwe_id: Some("CWE-918".into()),
+            cve_id: None,
+            rule_id: "ssrf_webhook".into(),
+            title: "SSRF via unvalidated webhook callback url".into(),
+            severity: FindingSeverity::High,
+            root_cause_tokens: vec!["webhook_callback".into(), "metadata_pivot".into()],
+            latent_vec_64: None,
+            graph_node_id: None,
+        };
+        let assessment = engine.assess_collision(&cand);
+        assert_eq!(assessment.corpus_size_scanned, 2_001);
+        assert_eq!(assessment.verdict, CollisionVerdict::HighCollisionDuplicate);
+        assert!(assessment.top_matches.len() <= DEFAULT_MAX_TOP_MATCHES);
+        assert_eq!(assessment.top_matches[0].report_id, "h1:exact-needle");
+        assert!(assessment.collision_prob >= 0.85);
+        assert!(assessment
+            .overlapping_root_causes
+            .contains(&"webhook_callback".to_owned()));
+    }
+
+    #[test]
+    fn maybe_compact_interners_compacts_evicted_tokens_and_avoids_live_vocab_thrashing() {
+        // 1. High-churn eviction stream with small live corpus triggers compaction end-to-end
+        //    across `ep_intern`, `comp_intern`, and `rc_intern`/`rc_vocab`/`rc_doc_freq`.
+        let mut engine = CollisionAvoidanceEngine::default().with_max_corpus_records(4);
+        assert_eq!(engine.compaction_count, 0);
+
+        for i in 0..140 {
+            let rc_tokens: Vec<String> = (0..500).map(|t| format!("evicttok_{i}_{t}")).collect();
+            let comp = format!("svc_{i}_alpha svc_{i}_beta");
+            let ep = format!("/api/v1/seg_{i}_a/seg_{i}_b/123");
+            engine.ingest_prior_art(PriorArtRecord {
+                report_id: format!("h1:churn-{i:04}"),
+                source: PriorArtSource::BoresightH1,
+                program_slug: "acme".into(),
+                cwe_id: Some("CWE-639".into()),
+                component: comp,
+                endpoint_template: ep,
+                title: format!("Churn report {i}"),
+                root_cause_tokens: rc_tokens,
+                latent_vec_64: None,
+                disclosed_at_unix: 1_700_000_000 + i as i64,
+            });
+        }
+        assert_eq!(engine.corpus_len(), 4);
+        assert_eq!(
+            engine.compaction_count, 1,
+            "eviction churn exceeding vocab_cap must run maybe_compact_interners exactly once"
+        );
+        assert!(
+            engine.evictions_since_compact < 20,
+            "evictions_since_compact must reset after compaction, got {}",
+            engine.evictions_since_compact
+        );
+        assert!(
+            engine.rc_vocab.len() < 10_000,
+            "compacted rc_vocab must drop evicted dead tokens (ingested >70k), got {}",
+            engine.rc_vocab.len()
+        );
+        assert!(engine.ep_intern.len() < 100);
+        assert!(engine.comp_intern.len() < 100);
+
+        // Live record #139 remains accurately searchable after interner compaction.
+        let cand_live = CollisionCandidate {
+            candidate_id: "c-after-compact".into(),
+            program_id: "hackerone:acme".into(),
+            target_url: "/api/v1/seg_139_a/seg_139_b/999".into(),
+            component: "svc_139_alpha svc_139_beta".into(),
+            cwe_id: Some("CWE-639".into()),
+            cve_id: None,
+            rule_id: "r139".into(),
+            title: "Churn report 139".into(),
+            severity: FindingSeverity::High,
+            root_cause_tokens: vec!["evicttok_139_0".into(), "evicttok_139_1".into()],
+            latent_vec_64: None,
+            graph_node_id: None,
+        };
+        let post_compact = engine.assess_collision(&cand_live);
+        assert_eq!(post_compact.top_matches[0].report_id, "h1:churn-0139");
+        assert!(post_compact.collision_prob >= 0.70);
+
+        // 2. #320 #15 exact reproducer: 100 live records x 700 tokens (> 65,536 vocab_cap)
+        //    must NEVER thrash compaction on every subsequent insert!
+        let mut live_heavy = CollisionAvoidanceEngine::new().with_max_corpus_records(100);
+        let mk_heavy = |i: usize| PriorArtRecord {
+            report_id: format!("h1:heavy-{i:04}"),
+            source: PriorArtSource::BoresightH1,
+            program_slug: "acme".into(),
+            cwe_id: Some("CWE-639".into()),
+            component: format!("heavy-svc-{i}"),
+            endpoint_template: format!("/api/heavy_{i}/items/1"),
+            title: format!("Heavy report {i}"),
+            root_cause_tokens: (0..700).map(|t| format!("htok_{i}_{t}")).collect(),
+            latent_vec_64: None,
+            disclosed_at_unix: 1_700_000_000 + i as i64,
+        };
+
+        for i in 0..100 {
+            live_heavy.ingest_prior_art(mk_heavy(i));
+        }
+        assert_eq!(
+            live_heavy.compaction_count, 0,
+            "zero evictions => zero compactions even when live vocab > vocab_cap"
+        );
+        assert!(live_heavy.rc_vocab.len() >= 70_000);
+
+        // Insert #100 triggers 1 eviction -> 1 compaction and bumps next_compact_vocab to 2x live.
+        live_heavy.ingest_prior_art(mk_heavy(100));
+        assert_eq!(live_heavy.compaction_count, 1);
+        assert_eq!(live_heavy.evictions_since_compact, 0);
+        assert!(live_heavy.next_compact_vocab >= 140_000);
+
+        // Next 40 inserts (each evicting 1 old record and adding 700 tokens) stay under 2x watermark
+        // -> ZERO additional compactions (O(1) amortized instead of O(N^2 * T) thrashing)!
+        for i in 101..141 {
+            live_heavy.ingest_prior_art(mk_heavy(i));
+        }
+        assert_eq!(
+            live_heavy.compaction_count, 1,
+            "dynamic 2x watermark must prevent compaction thrashing"
+        );
+    }
+
+    #[test]
+    fn uppercase_scheme_fallback_builder_methods_and_rejected_pivot_guard() {
+        // #320 #38: ASCII case-insensitive https:// and http:// fallback when Url::parse fails.
+        assert_eq!(
+            normalize_endpoint_template("HTTPS://api.{env}.test/v1/users/42?a=1#frag"),
+            "/v1/users/{param}"
+        );
+        assert_eq!(
+            normalize_endpoint_template("HTTP://bad host/api/v2/orders/999"),
+            "/api/v2/orders/{param}"
+        );
+        assert_eq!(
+            normalize_endpoint_template("HtTpS://api.{env}.test"),
+            "/"
+        );
+        assert_eq!(
+            normalize_endpoint_template("€€€malformed/path/123"),
+            "/€€€malformed/path/{param}"
+        );
+        assert_eq!(
+            normalize_endpoint_template("ftp://files.acme.test/archive/42"),
+            "/ftp:/files.acme.test/archive/{param}"
+        );
+
+        // Builder helpers & empty report_id auto-hashing.
+        let mut engine = CollisionAvoidanceEngine::new();
+        let mut rec = make_prior_h1(
+            "   ",
+            "acme",
+            Some("CWE-639"),
+            "orders-api",
+            "/v1/orders/42",
+            "Order IDOR",
+            &["idor", "orders"],
+        );
+        rec.report_id = String::new();
+        engine.ingest_prior_art(rec);
+        assert_eq!(engine.corpus_len(), 1);
+
+        let f = Finding {
+            finding_key: "fk_helper".into(),
+            program_id: "hackerone:acme".into(),
+            platform: Platform::HackerOne,
+            target_url: "https://api.acme.test/v1/orders/99".into(),
+            rule_id: "idor".into(),
+            matcher_name: "m1".into(),
+            title: "Order IDOR".into(),
+            severity: FindingSeverity::High,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some("CWE-639".into()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(7.5),
+            redacted_evidence: "evidence".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: 1_700_000_000,
+            last_seen_unix: 1_700_000_000,
+        };
+        let cand = CollisionCandidate::from_finding(&f)
+            .with_component("orders-api")
+            .with_root_cause_tokens(["orders", "missing_authz"])
+            .with_graph_node_id("node-orders-1");
+        assert_eq!(cand.graph_node_id.as_deref(), Some("node-orders-1"));
+        assert!(cand.root_cause_tokens.iter().any(|t| t == "missing_authz"));
+
+        let assess = engine.assess_collision(&cand);
+        let req = PivotRequest::new()
+            .with_novelty_gate(MetamorphNoveltyGate::default())
+            .with_max_pivots(2);
+        let adv = engine.propose_pivots_for_finding(&assess, &f, &req);
+        assert!(adv.pivots.len() <= 2);
+
+        // Cover `record_pivot_verdict` strict non-decreasing collision_prob guard (L2678-2687).
+        let mut accepted = BTreeMap::new();
+        let mut rejected = Vec::new();
+        record_pivot_verdict(
+            PivotVerdictContext {
+                source: PivotSource::MetamorphNoveltyGate,
+                title: "Non-reducing synthetic verdict".into(),
+                target_component: "orders-api".into(),
+                target_cwe: Some("CWE-862".into()),
+                pivot_token_set: BTreeSet::from(["authz".to_owned()]),
+                pivot_assessment: assess.clone(),
+                recommended_probe: ProbeAction::AuthzDiffCheck,
+                analytical_rationale: "synthetic guard check".into(),
+                signal_strength: 0.8,
+                chain_evidence: None,
+                original_collision_prob: assess.collision_prob,
+            },
+            NoveltyGateVerdict::AcceptedNovel {
+                collision_prob_reduction: 0.2,
+                novelty_score: 0.8,
+                root_cause_overlap: 0.1,
+            },
+            &mut accepted,
+            &mut rejected,
+        );
+        assert!(accepted.is_empty());
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(
+            rejected[0].reason,
+            PivotRejectionReason::InsufficientCollisionReduction
+        );
+
+        // Cover helper dispatch arms for chain CWE/probe/severity/path sanitization.
+        assert_eq!(severity_from_label("critical"), FindingSeverity::Critical);
+        assert_eq!(severity_from_label("high"), FindingSeverity::High);
+        assert_eq!(severity_from_label("medium"), FindingSeverity::Medium);
+        assert_eq!(severity_from_label("low"), FindingSeverity::Low);
+        assert_eq!(severity_from_label("other"), FindingSeverity::Info);
+
+        assert_eq!(
+            infer_chain_target_cwe("oauth_token_chain").as_deref(),
+            Some("CWE-287")
+        );
+        assert_eq!(
+            infer_chain_target_cwe("bola_privilege_chain").as_deref(),
+            Some("CWE-863")
+        );
+        assert_eq!(
+            infer_chain_target_cwe("sast_exec_chain").as_deref(),
+            Some("CWE-94")
+        );
+        assert_eq!(
+            infer_chain_target_cwe("cors_reflect_chain").as_deref(),
+            Some("CWE-942")
+        );
+        assert_eq!(
+            infer_chain_target_cwe("generic_chain").as_deref(),
+            Some("CWE-284")
+        );
+
+        assert_eq!(
+            infer_chain_probe_action("jwt_chain"),
+            ProbeAction::JwtOauthCheck
+        );
+        assert_eq!(
+            infer_chain_probe_action("authz_chain"),
+            ProbeAction::AuthzDiffCheck
+        );
+        assert_eq!(
+            infer_chain_probe_action("cors_chain"),
+            ProbeAction::CorsOriginCheck
+        );
+        assert_eq!(
+            infer_chain_probe_action("cname_takeover"),
+            ProbeAction::TakeoverAudit
+        );
+        assert_eq!(
+            infer_chain_probe_action("ironforge_chain"),
+            ProbeAction::WhiteboxStaticBridge
+        );
+        assert_eq!(
+            infer_chain_probe_action("generic_chain"),
+            ProbeAction::HttpFingerprint
+        );
+        assert_eq!(sanitize_path_segment("///..."), "node");
+        assert_eq!(sanitize_path_segment("API::v1/test"), "api-v1-test");
     }
 }

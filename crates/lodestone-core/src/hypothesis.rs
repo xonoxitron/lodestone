@@ -418,6 +418,14 @@ impl OracleProofReceipt {
         &self.repro_recipe
     }
 
+    /// Applies an additional scrubbing transformation to `repro_recipe` in place.
+    ///
+    /// `repro_recipe` is intentionally excluded from the deterministic `receipt_id` hash so
+    /// disclosure-grade scrubbing preserves receipt verification invariants.
+    pub fn scrub_repro_recipe_with(&mut self, scrub: impl FnOnce(&str) -> String) {
+        self.repro_recipe = scrub(&self.repro_recipe);
+    }
+
     /// UNIX timestamp (seconds) when the receipt was minted.
     #[must_use]
     pub const fn issued_at_unix(&self) -> i64 {
@@ -1002,5 +1010,102 @@ mod tests {
                 prop_assert!(p > 0.0 && p < 1.0);
             }
         }
+    }
+
+    #[test]
+    fn oracle_proof_receipt_scrub_repro_recipe_with_preserves_receipt_id() {
+        let mut proof = valid_proof(3, true);
+        proof.repro_recipe = "curl -sS 'https://api.example.com/v1?x=custom_token'".into();
+        let mut receipt = OracleProofReceipt::from_verified_triplet(
+            OracleKind::HttpDifferentialReplay,
+            &proof,
+        )
+        .expect("receipt");
+        let id_before = receipt.receipt_id().to_owned();
+        receipt.scrub_repro_recipe_with(|s| s.replace("custom_token", "<REDACTED>"));
+        assert_eq!(receipt.receipt_id(), id_before);
+        assert!(receipt.repro_recipe().contains("<REDACTED>"));
+        assert!(!receipt.repro_recipe().contains("custom_token"));
+        assert!(receipt.verify_invariants().is_ok());
+
+        // Accessor & validation error branch coverage (`#317`).
+        assert_eq!(receipt.oracle_kind(), OracleKind::HttpDifferentialReplay);
+        assert_eq!(receipt.positive_passes(), 3);
+        assert_eq!(receipt.total_positive_attempts(), 3);
+        assert!(!receipt.is_flaky_warning());
+        assert_eq!(receipt.evidence_sha256().len(), 64);
+        assert_eq!(receipt.transcript_blake3().len(), 64);
+        assert!(receipt.issued_at_unix() > 0);
+
+        let mut bad_attempts = valid_proof(3, true);
+        bad_attempts.total_positive_attempts = 2;
+        assert!(OracleProofReceipt::from_verified_triplet(
+            OracleKind::HttpDifferentialReplay,
+            &bad_attempts
+        )
+        .is_err());
+
+        let mut bad_scope = valid_proof(3, true);
+        bad_scope.scope_allowed = false;
+        assert!(OracleProofReceipt::from_verified_triplet(
+            OracleKind::HttpDifferentialReplay,
+            &bad_scope
+        )
+        .is_err());
+
+        let mut bad_sha = valid_proof(3, true);
+        bad_sha.evidence_sha256 = "short".into();
+        assert!(OracleProofReceipt::from_verified_triplet(
+            OracleKind::HttpDifferentialReplay,
+            &bad_sha
+        )
+        .is_err());
+
+        let mut bad_b3 = valid_proof(3, true);
+        bad_b3.transcript_blake3 = "short".into();
+        assert!(OracleProofReceipt::from_verified_triplet(
+            OracleKind::HttpDifferentialReplay,
+            &bad_b3
+        )
+        .is_err());
+
+        // HypothesisLedger get/get_mut & terminal-state transition error coverage.
+        let mut ledger = HypothesisLedger::new();
+        let mut h = Hypothesis::new("h1:acme", "https://api.acme.test", "CWE-639", 0.5, 1);
+        let hid = ledger.insert(h.clone());
+        assert!(ledger.get(&hid).is_some());
+        if let Some(hm) = ledger.get_mut(&hid) {
+            hm.mark_blocked_compliance();
+            assert_eq!(hm.state.as_str(), "blocked_compliance");
+            // Probing a terminal hypothesis returns InvalidHypothesisTransition.
+            assert!(hm
+                .apply_probe_observation(&ProbeObservation {
+                    action_hash: 99,
+                    action: ProbeAction::HttpFingerprint,
+                    likelihood_ratio: 1.5,
+                    latent_shift_l2: None,
+                    note: String::new(),
+                })
+                .is_err());
+            // Promoting a terminal hypothesis returns InvalidHypothesisTransition.
+            assert!(hm.promote_corroborated(receipt).is_err());
+        }
+        // Budget exhaustion path on final probe.
+        let st = h
+            .apply_probe_observation(&ProbeObservation {
+                action_hash: 1,
+                action: ProbeAction::HttpFingerprint,
+                likelihood_ratio: 1.0,
+                latent_shift_l2: None,
+                note: String::new(),
+            })
+            .expect("probe");
+        assert_eq!(st, HypothesisState::BudgetExhausted);
+        assert_eq!(st.as_str(), "budget_exhausted");
+        assert_eq!(HypothesisState::Candidate.as_str(), "candidate");
+        assert_eq!(HypothesisState::Probing.as_str(), "probing");
+        assert_eq!(HypothesisState::AwaitingOracle.as_str(), "awaiting_oracle");
+        assert_eq!(HypothesisState::Corroborated.as_str(), "corroborated");
+        assert_eq!(HypothesisState::Refuted.as_str(), "refuted");
     }
 }

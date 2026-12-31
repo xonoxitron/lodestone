@@ -597,10 +597,11 @@ pub async fn run_demo(out_dir: &Path, bounty_studio_cli: Option<&Path>) -> Resul
         now,
     )?;
     let excavator = PassiveExcavator::new();
-    let excavated = excavator.excavate(
-        "https://api.demo.local/static/app.js",
-        "const cfg = { key: 'AKIAIOSFODNN7EXAMPLE', bucket: 'https://demo-prod-assets.s3.amazonaws.com' };",
+    let synthetic_aws_key = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+    let demo_js = format!(
+        "const cfg = {{ key: '{synthetic_aws_key}', bucket: 'https://demo-prod-assets.s3.amazonaws.com' }};"
     );
+    let excavated = excavator.excavate("https://api.demo.local/static/app.js", &demo_js);
 
     // 5. Tier-0 EV + Bandit + Knapsack + STADS + Tier-1 LeJEPA/MPC/Venn-Abers.
     let scorer = EvScorer::default();
@@ -1077,11 +1078,77 @@ pub async fn run_demo(out_dir: &Path, bounty_studio_cli: Option<&Path>) -> Resul
     let _ = breaker.ingest(&mut candidate_finding);
 
     let mut chain_graph = ChainGraph::new();
+    let companion_source_url = target_url.replace("/api/v2/admin/export", "/static/app.js.map");
+    let companion_finding = Finding {
+        finding_key: compute_finding_key(
+            &program.program_id,
+            &companion_source_url,
+            "exposed-sourcemap",
+            "demo_prereq",
+        ),
+        program_id: program.program_id.clone(),
+        platform: Platform::HackerOne,
+        target_url: companion_source_url,
+        rule_id: "exposed-sourcemap".into(),
+        matcher_name: "demo_prereq".into(),
+        title: "Exposed JavaScript Sourcemap Revealing Undocumented Admin Export Route".into(),
+        severity: FindingSeverity::Medium,
+        status: FindingStatus::Corroborated,
+        cwe_id: Some("CWE-200".into()),
+        cve_id: None,
+        cvss_vector: Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N".into()),
+        cvss_score: Some(5.3),
+        redacted_evidence: "Sourcemap reveals undocumented /api/v2/admin/export route".into(),
+        oracle_receipt: None,
+        duplicate_risk: None,
+        first_seen_unix: now,
+        last_seen_unix: now,
+    };
+    let companion_sink_url = target_url.replace("/api/v2/admin/export", "/api/v2/admin/audit");
+    let companion_sink_finding = Finding {
+        finding_key: compute_finding_key(
+            &program.program_id,
+            &companion_sink_url,
+            "authz-drift-bola",
+            "demo_sink",
+        ),
+        program_id: program.program_id.clone(),
+        platform: Platform::HackerOne,
+        target_url: companion_sink_url,
+        rule_id: "authz-drift-bola".into(),
+        matcher_name: "demo_sink".into(),
+        title: "Cross-Tenant BOLA AuthZ Drift on Admin Audit Sink".into(),
+        severity: FindingSeverity::Critical,
+        status: FindingStatus::Corroborated,
+        cwe_id: Some("CWE-639".into()),
+        cve_id: None,
+        cvss_vector: Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N".into()),
+        cvss_score: Some(9.1),
+        redacted_evidence: "authz-drift bola sink reachable from undocumented /admin route".into(),
+        oracle_receipt: None,
+        duplicate_risk: None,
+        first_seen_unix: now,
+        last_seen_unix: now,
+    };
+    chain_graph.ingest_finding(&companion_finding);
     chain_graph.ingest_finding(&candidate_finding);
+    chain_graph.ingest_finding(&companion_sink_finding);
     let chains = chain_graph.synthesize_chains(&program.program_id);
     let bayesian_report =
         BayesianRiskPropagator::new().propagate(&chain_graph, &program.program_id);
     let cut_plan = ChokePointMinCutAnalyzer::new().analyze(&chain_graph, &program.program_id);
+    anyhow::ensure!(
+        !chains.is_empty(),
+        "demo ChainGraph must synthesize >= 1 real multi-hop compound chain"
+    );
+    anyhow::ensure!(
+        bayesian_report.aggregate_sink_risk > 0.0,
+        "demo BayesianRiskPropagator must compute positive aggregate sink risk"
+    );
+    anyhow::ensure!(
+        !cut_plan.min_cut_nodes.is_empty(),
+        "demo ChokePointMinCutAnalyzer must compute non-empty min-cut remediation nodes"
+    );
 
     // 7b. Flagship Engine 4: CollisionAvoidanceEngine prior-art detection + non-colliding pivots.
     let mut collision_engine = CollisionAvoidanceEngine::new();

@@ -741,4 +741,57 @@ mod tests {
             Some("tenant-alpha-canary")
         ));
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_auth_response_differ_invariants_and_zero_secret_leak(
+            owner_status in 200_u16..505_u16,
+            peer_status in 200_u16..505_u16,
+            owner_body in ".{0,128}",
+            peer_body in ".{0,128}",
+            canary in "[a-z0-9_-]{0,20}",
+        ) {
+            let differ = AuthResponseDiffer::new();
+            let secret_hdr = "bearer_prop_secret_token_999888";
+            let owner_profile = make_profile("user_a", secret_hdr, &[&canary]);
+            let peer_profile = make_profile("user_b", "peer_prop_secret_777666", &[]);
+            let input = AuthDiffInput {
+                url: "https://api.acme.test/v1/resource".into(),
+                method: "GET".into(),
+                owner_profile,
+                owner_snapshot: RoleResponseSnapshot {
+                    role_name: "user_a".into(),
+                    status_code: owner_status,
+                    headers: BTreeMap::new(),
+                    body: owner_body,
+                    replay_status_code: Some(owner_status),
+                    replay_body: None,
+                },
+                peer_profile: Some(peer_profile),
+                peer_snapshot: Some(RoleResponseSnapshot {
+                    role_name: "user_b".into(),
+                    status_code: peer_status,
+                    headers: BTreeMap::new(),
+                    body: peer_body.clone(),
+                    replay_status_code: Some(peer_status),
+                    replay_body: Some(peer_body),
+                }),
+                unauth_snapshot: None,
+                origin_baseline: None,
+                latent_leak_ratio: None,
+            };
+
+            let verdicts = differ.compare(&input);
+            proptest::prop_assert_eq!(verdicts.len(), 1);
+            let v = &verdicts[0];
+            proptest::prop_assert!(v.json_schema_jaccard.is_finite());
+            proptest::prop_assert!((0.0..=1.0).contains(&v.json_schema_jaccard));
+            if !(200..300).contains(&owner_status) || !(200..300).contains(&peer_status) {
+                proptest::prop_assert_eq!(v.classification.as_str(), "denied_clean");
+            }
+            let rendered = serde_json::to_string(&verdicts).expect("serialize");
+            proptest::prop_assert!(!rendered.contains(secret_hdr));
+            proptest::prop_assert!(!rendered.contains("peer_prop_secret_777666"));
+        }
+    }
 }

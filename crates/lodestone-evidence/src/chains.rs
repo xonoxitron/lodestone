@@ -43,6 +43,12 @@ pub const OAM_EXPORT_SCHEMA: &str = "lodestone.oam-graph/v1";
 /// Unbreakable structural capacity used inside the Dinic vertex-split flow network.
 const FLOW_INF: u64 = u64::MAX / 4;
 
+/// Maximum finite remediation effort unit allowed for any single remediable vertex (`1..=1_000_000_000`).
+///
+/// Kept orders of magnitude below [`FLOW_INF`] so parallel finite-capacity vertices can never
+/// collide with the infinite-capacity sentinel.
+const MAX_FINITE_REMEDIATION_EFFORT: u64 = 1_000_000_000;
+
 /// Maximum path segment prefixes indexed per URL node for `O(1)` SAST route matching.
 const MAX_INDEXED_PATH_PREFIXES: usize = 16;
 
@@ -411,11 +417,9 @@ impl BayesianRiskPropagator {
             }
         }
 
-        // Build local predecessor & successor lists with sanitized p_uv in (0, 1).
-        let mut preds: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        // Kahn's topological check on active edges to report exact `is_acyclic` status.
         let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut indegree = vec![0_usize; n];
-
         for (local_u, &global_u) in prog_indices.iter().enumerate() {
             if excluded_local[local_u] {
                 continue;
@@ -427,40 +431,21 @@ impl BayesianRiskPropagator {
                 if excluded_local[local_v] {
                     continue;
                 }
-                let p_uv = edge.effective_prob();
-                preds[local_v].push((local_u, p_uv));
                 succs[local_u].push(local_v);
                 indegree[local_v] += 1;
             }
         }
 
-        let mut base_prior = vec![0.0_f64; n];
-        for (local_i, &global_i) in prog_indices.iter().enumerate() {
-            if excluded_local[local_i] {
-                base_prior[local_i] = 0.0;
-                continue;
-            }
-            let node = &graph.nodes[global_i];
-            if node.is_synthetic_hub {
-                base_prior[local_i] = 0.0;
-            } else if node.capabilities.iter().any(|c| c.is_entry_capability()) {
-                base_prior[local_i] = self.config.entry_prior;
-            } else {
-                base_prior[local_i] = self.config.leak_prob;
-            }
-        }
-
-        // Kahn's topological sort to identify DAG vs cyclic subgraphs.
         let mut queue: VecDeque<usize> = VecDeque::new();
         for (i, &deg) in indegree.iter().enumerate() {
             if deg == 0 {
                 queue.push_back(i);
             }
         }
-        let mut topo_order = Vec::with_capacity(n);
+        let mut visited_count = 0_usize;
         let mut rem_indeg = indegree;
         while let Some(u) = queue.pop_front() {
-            topo_order.push(u);
+            visited_count += 1;
             for &v in &succs[u] {
                 rem_indeg[v] = rem_indeg[v].saturating_sub(1);
                 if rem_indeg[v] == 0 {
@@ -468,61 +453,24 @@ impl BayesianRiskPropagator {
                 }
             }
         }
+        let is_acyclic = visited_count == n;
 
-        let is_acyclic = topo_order.len() == n;
-        let mut probs = vec![0.0_f64; n];
-        let mut iterations = 0_usize;
-        let mut converged = true;
-
-        if is_acyclic {
-            iterations = usize::from(n > 0);
-            for &v in &topo_order {
-                if excluded_local[v] {
-                    probs[v] = 0.0;
-                    continue;
-                }
-                let mut survival = (1.0 - base_prior[v]).clamp(0.0, 1.0);
-                for &(u, p_uv) in &preds[v] {
-                    survival *= (1.0 - probs[u] * p_uv).clamp(0.0, 1.0);
-                }
-                probs[v] = (1.0 - survival).clamp(0.0, 1.0);
-            }
-        } else {
-            // Cyclic subgraph: monotone Gauss-Seidel fixed-point iteration starting from base priors
-            // (converges monotonically upward to the least fixed point in [0, 1] by Knaster-Tarski).
-            for i in 0..n {
-                probs[i] = if excluded_local[i] {
-                    0.0
+        let (probs, iterations, converged) =
+            if let Some(compact) = CompactNoisyOrGraph::from_chain_graph(graph, program_id, &self.config) {
+                let mut scratch = compact.new_scratch();
+                scratch.excluded.copy_from_slice(&excluded_local);
+                let (max_scc_iters, all_converged) = compact.eval_all_probs_with_stats(&mut scratch);
+                let iters = if n == 0 {
+                    0
+                } else if is_acyclic {
+                    1
                 } else {
-                    base_prior[i]
+                    max_scc_iters.max(1)
                 };
-            }
-            converged = false;
-            for iter_idx in 0..self.config.max_iterations {
-                iterations = iter_idx + 1;
-                let mut max_delta = 0.0_f64;
-                for v in 0..n {
-                    if excluded_local[v] {
-                        probs[v] = 0.0;
-                        continue;
-                    }
-                    let mut survival = (1.0 - base_prior[v]).clamp(0.0, 1.0);
-                    for &(u, p_uv) in &preds[v] {
-                        survival *= (1.0 - probs[u] * p_uv).clamp(0.0, 1.0);
-                    }
-                    let next_p = (1.0 - survival).clamp(0.0, 1.0);
-                    let delta = (next_p - probs[v]).abs();
-                    if delta > max_delta {
-                        max_delta = delta;
-                    }
-                    probs[v] = next_p;
-                }
-                if max_delta <= self.config.convergence_eps {
-                    converged = true;
-                    break;
-                }
-            }
-        }
+                (scratch.probs, iters, is_acyclic || all_converged)
+            } else {
+                (vec![0.0_f64; n], 0, true)
+            };
 
         let mut node_marginals = BTreeMap::new();
         let mut high_impact_sinks = Vec::new();
@@ -584,6 +532,783 @@ impl BayesianRiskPropagator {
             iterations,
             converged,
         }
+    }
+}
+
+/// Reusable scratch buffers for zero-allocation [`CompactNoisyOrGraph`] evaluations.
+#[derive(Debug, Clone)]
+pub(crate) struct CompactNoisyOrScratch {
+    pub(crate) excluded: Vec<bool>,
+    pub(crate) probs: Vec<f64>,
+    scc_ext_surv: Vec<f64>,
+    scc_indeg: Vec<usize>,
+    scc_queue: Vec<usize>,
+    scc_topo: Vec<usize>,
+}
+
+impl CompactNoisyOrScratch {
+    pub(crate) fn new(node_count: usize, max_cyclic_scc_len: usize) -> Self {
+        Self {
+            excluded: vec![false; node_count],
+            probs: vec![0.0_f64; node_count],
+            scc_ext_surv: vec![1.0_f64; max_cyclic_scc_len],
+            scc_indeg: vec![0_usize; max_cyclic_scc_len],
+            scc_queue: Vec::with_capacity(max_cyclic_scc_len),
+            scc_topo: Vec::with_capacity(max_cyclic_scc_len),
+        }
+    }
+}
+
+/// Strongly connected component stored in topological condensation order inside
+/// [`CompactNoisyOrGraph`].
+#[derive(Debug, Clone)]
+enum CompactScc {
+    /// Single vertex with no self-loop: every effective predecessor resides in an earlier SCC,
+    /// so compromise probability is evaluated in one exact `O(indeg(v))` pass.
+    AcyclicSingle(usize),
+    /// Directed simple cycle `v_0 -> v_1 -> ... -> v_{m-1} -> v_0` (every member has exact
+    /// internal in-degree and out-degree 1, covering 100% of single-finding `host -> url ->
+    /// finding -> host` 3-cycles): solved in exact `O(m)` closed form (zero iterations!) when
+    /// active, and in one linear `O(m)` pass when broken by exclusion.
+    SimpleCycle(Box<SimpleCycleSccData>),
+    /// General multi-cycle strongly connected component with vertices sorted in ascending local
+    /// index order and predecessors split into finalized external vs. in-SCC internal CSRs.
+    Cyclic(Box<CyclicSccData>),
+}
+
+#[derive(Debug, Clone)]
+struct SimpleCycleSccData {
+    /// Cycle vertices ordered in forward cycle direction `members[i-1] -> members[i]`.
+    members: Vec<usize>,
+    /// Transition probability of the cycle edge `members[(i + m - 1) % m] -> members[i]`.
+    in_edge_probs: Vec<f64>,
+    /// External predecessors CSR over `0..members.len()`.
+    ext_pred_offsets: Vec<usize>,
+    ext_pred_nodes: Vec<usize>,
+    ext_pred_probs: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct CyclicSccData {
+    members: Vec<usize>,
+    ext_pred_offsets: Vec<usize>,
+    ext_pred_nodes: Vec<usize>,
+    ext_pred_probs: Vec<f64>,
+    int_pred_offsets: Vec<usize>,
+    int_pred_members: Vec<usize>,
+    int_pred_probs: Vec<f64>,
+    int_succ_offsets: Vec<usize>,
+    int_succ_members: Vec<usize>,
+}
+
+/// Iterative Tarjan's Strongly Connected Components (`O(V + E)`, stack-safe on deep graphs).
+///
+/// Emits SCCs in topological condensation DAG order (every cross-SCC edge `u -> v` has
+/// `scc(u)` strictly before `scc(v)`). Vertices within each SCC are sorted ascending.
+fn tarjan_scc_topological(n: usize, succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut index_counter = 0_usize;
+    let mut indices = vec![usize::MAX; n];
+    let mut lowlink = vec![0_usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
+    let mut dfs_stack: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+
+    for start in 0..n {
+        if indices[start] != usize::MAX {
+            continue;
+        }
+        indices[start] = index_counter;
+        lowlink[start] = index_counter;
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        dfs_stack.push((start, 0));
+
+        while let Some((v, next_e)) = dfs_stack.last_mut() {
+            let v = *v;
+            if *next_e < succs[v].len() {
+                let w = succs[v][*next_e];
+                *next_e += 1;
+                if indices[w] == usize::MAX {
+                    indices[w] = index_counter;
+                    lowlink[w] = index_counter;
+                    index_counter += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    dfs_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(indices[w]);
+                }
+            } else {
+                if lowlink[v] == indices[v] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        comp.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    comp.sort_unstable();
+                    sccs.push(comp);
+                }
+                let _ = dfs_stack.pop();
+                if let Some(&(parent, _)) = dfs_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+            }
+        }
+    }
+
+    sccs.reverse();
+    sccs
+}
+
+/// Compact flat-CSR Noisy-OR Bayesian attack-graph evaluator constructed directly from
+/// [`ChainGraph`] internals without `export_oam()`.
+///
+/// Uses Tarjan SCC condensation over the effective dependency graph (`O(V + E)` once) and
+/// backward-closed `can_reach_sink` pruning so acyclic singletons evaluate in 1 exact pass,
+/// disconnected cycles outside `can_reach_sink` are skipped, exclusion-broken cycles inside
+/// cyclic SCCs automatically collapse to exact 1-pass topological evaluation, and bounded
+/// Gauss-Seidel fixed-point iteration runs strictly inside active cyclic SCCs with exact
+/// mathematical parity to [`BayesianRiskPropagator::propagate_excluding_nodes`].
+#[derive(Debug, Clone)]
+pub(crate) struct CompactNoisyOrGraph {
+    node_count: usize,
+    pred_offsets: Vec<usize>,
+    pred_nodes: Vec<usize>,
+    pred_probs: Vec<f64>,
+    base_prior: Vec<f64>,
+    sink_indices: Vec<usize>,
+    sccs: Vec<CompactScc>,
+    sink_scc_indices: Vec<usize>,
+    max_cyclic_scc_len: usize,
+    id_to_local: HashMap<String, usize>,
+    max_iterations: usize,
+    convergence_eps: f64,
+}
+
+impl CompactNoisyOrGraph {
+    /// Builds a flat-CSR Tarjan-SCC evaluator for `program_id` directly from `graph`'s internal
+    /// adjacency lists and node metadata. Returns `None` if `program_id` has no nodes in `graph`.
+    pub(crate) fn from_chain_graph(
+        graph: &ChainGraph,
+        program_id: &str,
+        config: &BayesianRiskConfig,
+    ) -> Option<Self> {
+        let prog_indices = graph.program_nodes.get(program_id)?;
+        let n = prog_indices.len();
+
+        let leak_prob = sanitize_prob_f64(config.leak_prob, 0.0, 0.0, 0.5);
+        let entry_prior = sanitize_prob_f64(config.entry_prior, 1.0, 1e-6, 1.0);
+        let max_iterations = config.max_iterations.clamp(1, 256);
+        let convergence_eps = if config.convergence_eps.is_finite() && config.convergence_eps > 0.0
+        {
+            config.convergence_eps
+        } else {
+            1e-9
+        };
+
+        let mut global_to_local: HashMap<usize, usize> = HashMap::with_capacity(n);
+        let mut id_to_local: HashMap<String, usize> = HashMap::with_capacity(n);
+        let mut base_prior = vec![0.0_f64; n];
+        let mut sink_indices = Vec::new();
+
+        for (local_i, &global_i) in prog_indices.iter().enumerate() {
+            global_to_local.insert(global_i, local_i);
+            let idx_node = &graph.nodes[global_i];
+            id_to_local.insert(idx_node.node.node_id.clone(), local_i);
+            if idx_node.is_synthetic_hub {
+                base_prior[local_i] = 0.0;
+            } else {
+                if idx_node
+                    .capabilities
+                    .iter()
+                    .any(|c| c.is_entry_capability())
+                {
+                    base_prior[local_i] = entry_prior;
+                } else {
+                    base_prior[local_i] = leak_prob;
+                }
+                if idx_node
+                    .capabilities
+                    .iter()
+                    .any(|c| c.is_high_impact_sink())
+                {
+                    sink_indices.push(local_i);
+                }
+            }
+        }
+
+        // Build effective dependency CSR in exact `local_u = 0..n` order.
+        // Vertices with `base_prior[v] >= 1.0` evaluate to `1.0` (active) or `0.0` (excluded)
+        // independent of all predecessors, so incoming edges to them carry zero dependency and
+        // can be omitted — immediately breaking entry-finding host/url cycles without changing
+        // any marginal probability.
+        let mut indegree = vec![0_usize; n];
+        let mut total_edges = 0_usize;
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (local_u, &global_u) in prog_indices.iter().enumerate() {
+            for edge in &graph.adj[global_u] {
+                if let Some(&local_v) = global_to_local.get(&edge.dst) {
+                    if base_prior[local_v] >= 1.0 {
+                        continue;
+                    }
+                    indegree[local_v] += 1;
+                    succs[local_u].push(local_v);
+                    total_edges += 1;
+                }
+            }
+        }
+
+        let mut pred_offsets = vec![0_usize; n + 1];
+        for i in 0..n {
+            pred_offsets[i + 1] = pred_offsets[i] + indegree[i];
+        }
+        let mut pred_nodes = vec![0_usize; total_edges];
+        let mut pred_probs = vec![0.0_f64; total_edges];
+        let mut write_pos = pred_offsets[..n].to_vec();
+
+        for (local_u, &global_u) in prog_indices.iter().enumerate() {
+            for edge in &graph.adj[global_u] {
+                if let Some(&local_v) = global_to_local.get(&edge.dst) {
+                    if base_prior[local_v] >= 1.0 {
+                        continue;
+                    }
+                    let pos = write_pos[local_v];
+                    pred_nodes[pos] = local_u;
+                    pred_probs[pos] = edge.effective_prob();
+                    write_pos[local_v] = pos + 1;
+                }
+            }
+        }
+
+        // Reverse BFS from high-impact sinks over effective dependencies to isolate the
+        // backward-closed subset of nodes that can influence `aggregate_sink_risk`.
+        let mut can_reach_sink = vec![false; n];
+        let mut rev_q = VecDeque::new();
+        for &s in &sink_indices {
+            if !can_reach_sink[s] {
+                can_reach_sink[s] = true;
+                rev_q.push_back(s);
+            }
+        }
+        while let Some(v) = rev_q.pop_front() {
+            let start = pred_offsets[v];
+            let end = pred_offsets[v + 1];
+            for &u in &pred_nodes[start..end] {
+                if !can_reach_sink[u] {
+                    can_reach_sink[u] = true;
+                    rev_q.push_back(u);
+                }
+            }
+        }
+
+        // Condense strongly connected components once in O(V + E) topological DAG order.
+        let raw_sccs = tarjan_scc_topological(n, &succs);
+        let mut member_pos = vec![usize::MAX; n];
+        let mut sccs = Vec::with_capacity(raw_sccs.len());
+        let mut sink_scc_indices = Vec::new();
+        let mut max_cyclic_scc_len = 0_usize;
+
+        for members in raw_sccs {
+            let Some(&first_v) = members.first() else {
+                continue;
+            };
+            let reaches_sink = can_reach_sink[first_v];
+            let scc_idx = sccs.len();
+
+            let is_acyclic_single = if members.len() == 1 {
+                let start = pred_offsets[first_v];
+                let end = pred_offsets[first_v + 1];
+                !pred_nodes[start..end].contains(&first_v)
+            } else {
+                false
+            };
+
+            if is_acyclic_single {
+                sccs.push(CompactScc::AcyclicSingle(first_v));
+            } else {
+                let m = members.len();
+                max_cyclic_scc_len = max_cyclic_scc_len.max(m);
+                for (j, &v) in members.iter().enumerate() {
+                    member_pos[v] = j;
+                }
+
+                let mut ext_pred_offsets = Vec::with_capacity(m + 1);
+                let mut ext_pred_nodes = Vec::new();
+                let mut ext_pred_probs = Vec::new();
+                let mut int_pred_offsets = Vec::with_capacity(m + 1);
+                let mut int_pred_members = Vec::new();
+                let mut int_pred_probs = Vec::new();
+                let mut int_succ_lists: Vec<Vec<usize>> = vec![Vec::new(); m];
+
+                ext_pred_offsets.push(0);
+                int_pred_offsets.push(0);
+
+                for (j, &v) in members.iter().enumerate() {
+                    let start = pred_offsets[v];
+                    let end = pred_offsets[v + 1];
+                    for k in start..end {
+                        let u = pred_nodes[k];
+                        let p = pred_probs[k];
+                        let pos_u = member_pos[u];
+                        if pos_u != usize::MAX {
+                            int_pred_members.push(pos_u);
+                            int_pred_probs.push(p);
+                            int_succ_lists[pos_u].push(j);
+                        } else {
+                            ext_pred_nodes.push(u);
+                            ext_pred_probs.push(p);
+                        }
+                    }
+                    ext_pred_offsets.push(ext_pred_nodes.len());
+                    int_pred_offsets.push(int_pred_members.len());
+                }
+
+                let mut int_succ_offsets = Vec::with_capacity(m + 1);
+                let mut int_succ_members = Vec::with_capacity(int_pred_members.len());
+                int_succ_offsets.push(0);
+                for succ_list in int_succ_lists {
+                    int_succ_members.extend(succ_list);
+                    int_succ_offsets.push(int_succ_members.len());
+                }
+
+                for &v in &members {
+                    member_pos[v] = usize::MAX;
+                }
+
+                // Detect a simple directed cycle (every member has exact internal in-degree 1
+                // inside this SCC -> by strong connectivity it is a single directed cycle of
+                // length `m` solvable in exact `O(m)` closed form with zero fixed-point sweeps!).
+                let is_simple_cycle = (0..m)
+                    .all(|j| int_pred_offsets[j + 1] - int_pred_offsets[j] == 1);
+
+                if is_simple_cycle {
+                    // Walk forward `0 -> succ -> ...` to order cycle vertices in exact edge order.
+                    let mut ordered_pos = Vec::with_capacity(m);
+                    let mut cur = 0_usize;
+                    let mut seen_cycle = vec![false; m];
+                    let mut valid_cycle = true;
+                    for _ in 0..m {
+                        if seen_cycle[cur] {
+                            valid_cycle = false;
+                            break;
+                        }
+                        seen_cycle[cur] = true;
+                        ordered_pos.push(cur);
+                        let ss = int_succ_offsets[cur];
+                        let se = int_succ_offsets[cur + 1];
+                        if se - ss != 1 {
+                            valid_cycle = false;
+                            break;
+                        }
+                        cur = int_succ_members[ss];
+                    }
+                    if valid_cycle && cur == 0 && ordered_pos.len() == m {
+                        let mut cyc_members = Vec::with_capacity(m);
+                        let mut in_edge_probs = Vec::with_capacity(m);
+                        let mut cyc_ext_offsets = Vec::with_capacity(m + 1);
+                        let mut cyc_ext_nodes = Vec::with_capacity(ext_pred_nodes.len());
+                        let mut cyc_ext_probs = Vec::with_capacity(ext_pred_probs.len());
+                        cyc_ext_offsets.push(0);
+
+                        for &j in &ordered_pos {
+                            cyc_members.push(members[j]);
+                            let ps = int_pred_offsets[j];
+                            in_edge_probs.push(int_pred_probs[ps]);
+                            let es = ext_pred_offsets[j];
+                            let ee = ext_pred_offsets[j + 1];
+                            cyc_ext_nodes.extend_from_slice(&ext_pred_nodes[es..ee]);
+                            cyc_ext_probs.extend_from_slice(&ext_pred_probs[es..ee]);
+                            cyc_ext_offsets.push(cyc_ext_nodes.len());
+                        }
+
+                        sccs.push(CompactScc::SimpleCycle(Box::new(SimpleCycleSccData {
+                            members: cyc_members,
+                            in_edge_probs,
+                            ext_pred_offsets: cyc_ext_offsets,
+                            ext_pred_nodes: cyc_ext_nodes,
+                            ext_pred_probs: cyc_ext_probs,
+                        })));
+                    } else {
+                        sccs.push(CompactScc::Cyclic(Box::new(CyclicSccData {
+                            members,
+                            ext_pred_offsets,
+                            ext_pred_nodes,
+                            ext_pred_probs,
+                            int_pred_offsets,
+                            int_pred_members,
+                            int_pred_probs,
+                            int_succ_offsets,
+                            int_succ_members,
+                        })));
+                    }
+                } else {
+                    sccs.push(CompactScc::Cyclic(Box::new(CyclicSccData {
+                        members,
+                        ext_pred_offsets,
+                        ext_pred_nodes,
+                        ext_pred_probs,
+                        int_pred_offsets,
+                        int_pred_members,
+                        int_pred_probs,
+                        int_succ_offsets,
+                        int_succ_members,
+                    })));
+                }
+            }
+
+            if reaches_sink {
+                sink_scc_indices.push(scc_idx);
+            }
+        }
+
+        Some(Self {
+            node_count: n,
+            pred_offsets,
+            pred_nodes,
+            pred_probs,
+            base_prior,
+            sink_indices,
+            sccs,
+            sink_scc_indices,
+            max_cyclic_scc_len,
+            id_to_local,
+            max_iterations,
+            convergence_eps,
+        })
+    }
+
+    pub(crate) fn local_index(&self, node_id: &str) -> Option<usize> {
+        self.id_to_local.get(node_id).copied()
+    }
+
+    pub(crate) fn new_scratch(&self) -> CompactNoisyOrScratch {
+        CompactNoisyOrScratch::new(self.node_count, self.max_cyclic_scc_len)
+    }
+
+    #[inline]
+    fn eval_scc(&self, scc: &CompactScc, scratch: &mut CompactNoisyOrScratch) -> (usize, bool) {
+        match scc {
+            CompactScc::AcyclicSingle(v) => {
+                let v = *v;
+                if scratch.excluded[v] {
+                    scratch.probs[v] = 0.0;
+                    return (1, true);
+                }
+                let bp = self.base_prior[v];
+                if bp >= 1.0 {
+                    scratch.probs[v] = 1.0;
+                    return (1, true);
+                }
+                let mut survival = (1.0 - bp).clamp(0.0, 1.0);
+                let start = self.pred_offsets[v];
+                let end = self.pred_offsets[v + 1];
+                for k in start..end {
+                    let u = self.pred_nodes[k];
+                    survival *= (1.0 - scratch.probs[u] * self.pred_probs[k]).clamp(0.0, 1.0);
+                }
+                scratch.probs[v] = (1.0 - survival).clamp(0.0, 1.0);
+                (1, true)
+            }
+            CompactScc::SimpleCycle(cycle) => {
+                let m = cycle.members.len();
+                let mut first_excluded: Option<usize> = None;
+                let mut any_external_drive = false;
+
+                for (i, &v) in cycle.members.iter().enumerate() {
+                    if scratch.excluded[v] {
+                        scratch.probs[v] = 0.0;
+                        scratch.scc_ext_surv[i] = 1.0;
+                        if first_excluded.is_none() {
+                            first_excluded = Some(i);
+                        }
+                    } else {
+                        let bp = self.base_prior[v];
+                        let mut surv = (1.0 - bp).clamp(0.0, 1.0);
+                        let es = cycle.ext_pred_offsets[i];
+                        let ee = cycle.ext_pred_offsets[i + 1];
+                        for k in es..ee {
+                            let u = cycle.ext_pred_nodes[k];
+                            surv *=
+                                (1.0 - scratch.probs[u] * cycle.ext_pred_probs[k]).clamp(0.0, 1.0);
+                        }
+                        scratch.scc_ext_surv[i] = surv;
+                        if surv < 1.0 {
+                            any_external_drive = true;
+                        }
+                    }
+                }
+
+                if !any_external_drive {
+                    for &v in &cycle.members {
+                        scratch.probs[v] = 0.0;
+                    }
+                    return (1, true);
+                }
+
+                if let Some(ex_i) = first_excluded {
+                    // Exclusion broke the directed cycle into a directed path: 1 exact O(m) pass.
+                    let mut prev_p = 0.0_f64;
+                    for step in 1..m {
+                        let i = (ex_i + step) % m;
+                        let v = cycle.members[i];
+                        if scratch.excluded[v] {
+                            scratch.probs[v] = 0.0;
+                            prev_p = 0.0;
+                        } else {
+                            let surv = scratch.scc_ext_surv[i]
+                                * (1.0 - prev_p * cycle.in_edge_probs[i]).clamp(0.0, 1.0);
+                            let p = (1.0 - surv).clamp(0.0, 1.0);
+                            scratch.probs[v] = p;
+                            prev_p = p;
+                        }
+                    }
+                    return (1, true);
+                }
+
+                // Exact closed-form affine fixed point around the active cycle:
+                // P(v_0) = a * P(v_0) + b  =>  P(v_0) = b / (1 - a).
+                let mut a = 1.0_f64;
+                let mut b = 0.0_f64;
+                for step in 1..=m {
+                    let i = if step == m { 0 } else { step };
+                    let s = scratch.scc_ext_surv[i];
+                    let sp = s * cycle.in_edge_probs[i];
+                    a *= sp;
+                    b = (1.0 - s) + sp * b;
+                }
+                let denom = 1.0 - a;
+                let p0 = if denom > 1e-15 {
+                    (b / denom).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                scratch.probs[cycle.members[0]] = p0;
+                let mut prev_p = p0;
+                for i in 1..m {
+                    let s = scratch.scc_ext_surv[i];
+                    let p = (1.0
+                        - s * (1.0 - prev_p * cycle.in_edge_probs[i]).clamp(0.0, 1.0))
+                    .clamp(0.0, 1.0);
+                    scratch.probs[cycle.members[i]] = p;
+                    prev_p = p;
+                }
+                (1, true)
+            }
+            CompactScc::Cyclic(cyc) => {
+                let members = &cyc.members;
+                let ext_pred_offsets = &cyc.ext_pred_offsets;
+                let ext_pred_nodes = &cyc.ext_pred_nodes;
+                let ext_pred_probs = &cyc.ext_pred_probs;
+                let int_pred_offsets = &cyc.int_pred_offsets;
+                let int_pred_members = &cyc.int_pred_members;
+                let int_pred_probs = &cyc.int_pred_probs;
+                let int_succ_offsets = &cyc.int_succ_offsets;
+                let int_succ_members = &cyc.int_succ_members;
+                let m = members.len();
+                let mut any_excluded = false;
+                let mut active_count = 0_usize;
+                let mut any_external_drive = false;
+
+                for (j, &v) in members.iter().enumerate() {
+                    if scratch.excluded[v] {
+                        scratch.probs[v] = 0.0;
+                        scratch.scc_ext_surv[j] = 1.0;
+                        any_excluded = true;
+                    } else {
+                        active_count += 1;
+                        let bp = self.base_prior[v];
+                        let mut surv = (1.0 - bp).clamp(0.0, 1.0);
+                        let es = ext_pred_offsets[j];
+                        let ee = ext_pred_offsets[j + 1];
+                        for k in es..ee {
+                            let u = ext_pred_nodes[k];
+                            surv *= (1.0 - scratch.probs[u] * ext_pred_probs[k]).clamp(0.0, 1.0);
+                        }
+                        scratch.scc_ext_surv[j] = surv;
+                        if surv < 1.0 {
+                            any_external_drive = true;
+                        }
+                    }
+                }
+
+                // If every active member has zero base prior and zero incoming external risk,
+                // the exact least fixed point is identically 0.0 in O(|SCC|).
+                if active_count == 0 || !any_external_drive {
+                    for &v in members {
+                        scratch.probs[v] = 0.0;
+                    }
+                    return (1, true);
+                }
+
+                // If node exclusion removed one or more SCC vertices, check whether all cycles
+                // inside this SCC were broken; if so, evaluate active vertices in 1 exact
+                // topological pass (100% isomorphic to `BayesianRiskPropagator` DAG mode).
+                if any_excluded {
+                    scratch.scc_queue.clear();
+                    scratch.scc_topo.clear();
+                    for j in 0..m {
+                        if scratch.excluded[members[j]] {
+                            scratch.scc_indeg[j] = usize::MAX;
+                            continue;
+                        }
+                        let mut deg = 0_usize;
+                        let ps = int_pred_offsets[j];
+                        let pe = int_pred_offsets[j + 1];
+                        for &pred_j in &int_pred_members[ps..pe] {
+                            if !scratch.excluded[members[pred_j]] {
+                                deg += 1;
+                            }
+                        }
+                        scratch.scc_indeg[j] = deg;
+                        if deg == 0 {
+                            scratch.scc_queue.push(j);
+                        }
+                    }
+                    let mut head = 0_usize;
+                    while head < scratch.scc_queue.len() {
+                        let u_j = scratch.scc_queue[head];
+                        head += 1;
+                        scratch.scc_topo.push(u_j);
+                        let ss = int_succ_offsets[u_j];
+                        let se = int_succ_offsets[u_j + 1];
+                        for &w_j in &int_succ_members[ss..se] {
+                            if !scratch.excluded[members[w_j]] {
+                                scratch.scc_indeg[w_j] = scratch.scc_indeg[w_j].saturating_sub(1);
+                                if scratch.scc_indeg[w_j] == 0 {
+                                    scratch.scc_queue.push(w_j);
+                                }
+                            }
+                        }
+                    }
+                    if scratch.scc_topo.len() == active_count {
+                        for idx in 0..scratch.scc_topo.len() {
+                            let j = scratch.scc_topo[idx];
+                            let v = members[j];
+                            let mut surv = scratch.scc_ext_surv[j];
+                            let ps = int_pred_offsets[j];
+                            let pe = int_pred_offsets[j + 1];
+                            for k in ps..pe {
+                                let u = members[int_pred_members[k]];
+                                surv *=
+                                    (1.0 - scratch.probs[u] * int_pred_probs[k]).clamp(0.0, 1.0);
+                            }
+                            scratch.probs[v] = (1.0 - surv).clamp(0.0, 1.0);
+                        }
+                        return (1, true);
+                    }
+                }
+
+                // Active subgraph of this SCC still contains a cycle: run monotone Gauss-Seidel
+                // fixed-point iteration strictly over active members in ascending local order.
+                for &v in members {
+                    scratch.probs[v] = if scratch.excluded[v] {
+                        0.0
+                    } else {
+                        self.base_prior[v]
+                    };
+                }
+                let mut iters_used = 0_usize;
+                let mut converged = false;
+                for iter_idx in 0..self.max_iterations {
+                    iters_used = iter_idx + 1;
+                    let mut max_delta = 0.0_f64;
+                    for (j, &v) in members.iter().enumerate() {
+                        if scratch.excluded[v] {
+                            continue;
+                        }
+                        let mut surv = scratch.scc_ext_surv[j];
+                        let ps = int_pred_offsets[j];
+                        let pe = int_pred_offsets[j + 1];
+                        for k in ps..pe {
+                            let u = members[int_pred_members[k]];
+                            surv *= (1.0 - scratch.probs[u] * int_pred_probs[k]).clamp(0.0, 1.0);
+                        }
+                        let next_p = (1.0 - surv).clamp(0.0, 1.0);
+                        let delta = (next_p - scratch.probs[v]).abs();
+                        if delta > max_delta {
+                            max_delta = delta;
+                        }
+                        scratch.probs[v] = next_p;
+                    }
+                    if max_delta <= self.convergence_eps {
+                        converged = true;
+                        break;
+                    }
+                }
+                (iters_used, converged)
+            }
+        }
+    }
+
+    /// Evaluates marginal compromise probabilities for ALL `0..node_count` local vertices into
+    /// `scratch.probs` using `scratch.excluded`, returning `(max_scc_iterations, all_converged)`.
+    pub(crate) fn eval_all_probs_with_stats(
+        &self,
+        scratch: &mut CompactNoisyOrScratch,
+    ) -> (usize, bool) {
+        let mut max_iters = 0_usize;
+        let mut all_converged = true;
+        for scc in &self.sccs {
+            let (iters, conv) = self.eval_scc(scc, scratch);
+            if iters > max_iters {
+                max_iters = iters;
+            }
+            all_converged &= conv;
+        }
+        (max_iters, all_converged)
+    }
+
+    /// Evaluates marginal compromise probabilities for ALL `0..node_count` local vertices into
+    /// `scratch.probs` using `scratch.excluded`.
+    pub(crate) fn eval_all_probs(&self, scratch: &mut CompactNoisyOrScratch) {
+        let _ = self.eval_all_probs_with_stats(scratch);
+    }
+
+    /// Computes $\sum_{t \in T} P(t)$ directly from already-evaluated `probs`.
+    pub(crate) fn sum_sinks(&self, probs: &[f64]) -> f64 {
+        self.sink_indices.iter().map(|&s| probs[s]).sum()
+    }
+
+    /// Evaluates aggregate sink risk $\sum_{t \in T} P_{G \setminus \text{excluded}}(t)$ using
+    /// only the backward-closed `sink_scc_indices` Tarjan condensation subset and zero allocations.
+    pub(crate) fn aggregate_sink_risk(&self, scratch: &mut CompactNoisyOrScratch) -> f64 {
+        if self.sink_indices.is_empty() {
+            return 0.0;
+        }
+        for &scc_idx in &self.sink_scc_indices {
+            let _ = self.eval_scc(&self.sccs[scc_idx], scratch);
+        }
+        self.sum_sinks(&scratch.probs)
+    }
+
+    /// Zero-allocation coalition evaluation helper for `ShapleyChainAttributor`.
+    pub(crate) fn aggregate_sink_risk_for_players(
+        &self,
+        excluded_players: &[bool],
+        player_to_local: &[Option<usize>],
+        scratch: &mut CompactNoisyOrScratch,
+    ) -> f64 {
+        for (&is_ex, &opt_loc) in excluded_players.iter().zip(player_to_local.iter()) {
+            if is_ex {
+                if let Some(loc) = opt_loc {
+                    scratch.excluded[loc] = true;
+                }
+            }
+        }
+        let risk = self.aggregate_sink_risk(scratch);
+        for (&is_ex, &opt_loc) in excluded_players.iter().zip(player_to_local.iter()) {
+            if is_ex {
+                if let Some(loc) = opt_loc {
+                    scratch.excluded[loc] = false;
+                }
+            }
+        }
+        risk
     }
 }
 
@@ -689,14 +1414,41 @@ impl DinicNetwork {
         });
     }
 
-    fn max_flow(&mut self, source: usize, sink: usize) -> u64 {
+    fn has_infinite_path(&self, source: usize, sink: usize) -> bool {
+        let n = self.adj.len();
+        if source >= n || sink >= n {
+            return false;
+        }
+        let mut visited = vec![false; n];
+        let mut queue = VecDeque::new();
+        visited[source] = true;
+        queue.push_back(source);
+        while let Some(u) = queue.pop_front() {
+            if u == sink {
+                return true;
+            }
+            for edge in &self.adj[u] {
+                if edge.cap >= FLOW_INF && !visited[edge.to] {
+                    visited[edge.to] = true;
+                    queue.push_back(edge.to);
+                }
+            }
+        }
+        false
+    }
+
+    fn max_flow(&mut self, source: usize, sink: usize) -> Option<u128> {
+        if self.has_infinite_path(source, sink) {
+            return None;
+        }
+
         let n = self.adj.len();
         let mut level = vec![-1_i32; n];
         let mut iter = vec![0_usize; n];
         let mut queue = VecDeque::with_capacity(n);
         let mut path_nodes: Vec<usize> = Vec::new();
         let mut path_edges: Vec<usize> = Vec::new();
-        let mut total_flow = 0_u64;
+        let mut total_flow = 0_u128;
 
         loop {
             level.fill(-1);
@@ -765,6 +1517,9 @@ impl DinicNetwork {
                 if bottleneck == 0 || bottleneck == u64::MAX {
                     break;
                 }
+                if bottleneck >= FLOW_INF {
+                    return None;
+                }
 
                 for (step, &ei) in path_edges.iter().enumerate() {
                     let u = path_nodes[step];
@@ -774,14 +1529,11 @@ impl DinicNetwork {
                     self.adj[v][rev].cap = self.adj[v][rev].cap.saturating_add(bottleneck);
                 }
 
-                total_flow = total_flow.saturating_add(bottleneck);
-                if total_flow >= FLOW_INF {
-                    return total_flow;
-                }
+                total_flow = total_flow.saturating_add(u128::from(bottleneck));
             }
         }
 
-        total_flow
+        Some(total_flow)
     }
 
     fn residual_reachable(&self, source: usize) -> Vec<bool> {
@@ -837,9 +1589,6 @@ impl ChokePointMinCutAnalyzer {
     /// single-node counterfactual Bayesian risk drops $\Delta R(v)$ to emit a ranked [`RemediationCutPlan`].
     #[must_use]
     pub fn analyze(&self, graph: &ChainGraph, program_id: &str) -> RemediationCutPlan {
-        let propagator = BayesianRiskPropagator::with_config(self.config.bayesian.clone());
-        let baseline = propagator.propagate(graph, program_id);
-
         let Some(prog_indices) = graph.program_nodes.get(program_id) else {
             return RemediationCutPlan {
                 program_id: program_id.to_owned(),
@@ -855,6 +1604,28 @@ impl ChokePointMinCutAnalyzer {
         };
 
         let n = prog_indices.len();
+        let Some(compact) =
+            CompactNoisyOrGraph::from_chain_graph(graph, program_id, &self.config.bayesian)
+        else {
+            return RemediationCutPlan {
+                program_id: program_id.to_owned(),
+                min_cut_nodes: Vec::new(),
+                min_cut_canonical_keys: Vec::new(),
+                total_cut_effort: 0,
+                complete_cut_possible: true,
+                baseline_sink_risk: 0.0,
+                residual_sink_risk: 0.0,
+                risk_eliminated_pct: 0.0,
+                choke_point_rankings: Vec::new(),
+            };
+        };
+
+        // Evaluate baseline probabilities ONCE into a flat Vec (no BTreeMap<String, f64> churn).
+        let mut scratch = compact.new_scratch();
+        compact.eval_all_probs(&mut scratch);
+        let baseline_probs = scratch.probs.clone();
+        let baseline_sink_risk = compact.sum_sinks(&baseline_probs);
+
         let mut global_to_local: HashMap<usize, usize> = HashMap::with_capacity(n);
         let mut entries = Vec::new();
         let mut sinks = Vec::new();
@@ -891,8 +1662,8 @@ impl ChokePointMinCutAnalyzer {
                 min_cut_canonical_keys: Vec::new(),
                 total_cut_effort: 0,
                 complete_cut_possible: true,
-                baseline_sink_risk: baseline.aggregate_sink_risk,
-                residual_sink_risk: baseline.aggregate_sink_risk,
+                baseline_sink_risk,
+                residual_sink_risk: baseline_sink_risk,
                 risk_eliminated_pct: 0.0,
                 choke_point_rankings: Vec::new(),
             };
@@ -927,25 +1698,27 @@ impl ChokePointMinCutAnalyzer {
         }
 
         let max_flow = dinic.max_flow(super_source, super_sink);
-        let complete_cut_possible = max_flow < FLOW_INF;
+        let complete_cut_possible = max_flow.is_some();
 
         let mut min_cut_local = Vec::new();
+        let mut in_min_cut = vec![false; n];
         let mut min_cut_nodes = Vec::new();
         let mut min_cut_canonical_keys = Vec::new();
-        let mut min_cut_set = BTreeSet::new();
 
-        if complete_cut_possible && max_flow > 0 {
-            let reachable = dinic.residual_reachable(super_source);
-            for (local_i, &global_i) in prog_indices.iter().enumerate() {
-                if vertex_caps[local_i] < FLOW_INF
-                    && reachable[2 * local_i]
-                    && !reachable[2 * local_i + 1]
-                {
-                    min_cut_local.push(local_i);
-                    let node_id = graph.nodes[global_i].node.node_id.clone();
-                    min_cut_canonical_keys.push(graph.nodes[global_i].node.canonical_key.clone());
-                    min_cut_set.insert(node_id.clone());
-                    min_cut_nodes.push(node_id);
+        if let Some(flow) = max_flow {
+            if flow > 0 {
+                let reachable = dinic.residual_reachable(super_source);
+                for (local_i, &global_i) in prog_indices.iter().enumerate() {
+                    if vertex_caps[local_i] < FLOW_INF
+                        && reachable[2 * local_i]
+                        && !reachable[2 * local_i + 1]
+                    {
+                        min_cut_local.push(local_i);
+                        in_min_cut[local_i] = true;
+                        min_cut_nodes.push(graph.nodes[global_i].node.node_id.clone());
+                        min_cut_canonical_keys
+                            .push(graph.nodes[global_i].node.canonical_key.clone());
+                    }
                 }
             }
         }
@@ -958,15 +1731,20 @@ impl ChokePointMinCutAnalyzer {
             0
         };
 
-        let post_cut = if min_cut_set.is_empty() {
-            baseline.clone()
+        let residual_sink_risk = if min_cut_local.is_empty() {
+            baseline_sink_risk
         } else {
-            propagator.propagate_excluding_nodes(graph, program_id, &min_cut_set)
+            for &i in &min_cut_local {
+                scratch.excluded[i] = true;
+            }
+            let r = compact.aggregate_sink_risk(&mut scratch);
+            for &i in &min_cut_local {
+                scratch.excluded[i] = false;
+            }
+            r
         };
-        let risk_eliminated_pct = if baseline.aggregate_sink_risk > 1e-12 {
-            ((baseline.aggregate_sink_risk - post_cut.aggregate_sink_risk).max(0.0)
-                / baseline.aggregate_sink_risk
-                * 100.0)
+        let risk_eliminated_pct = if baseline_sink_risk > 1e-12 {
+            ((baseline_sink_risk - residual_sink_risk).max(0.0) / baseline_sink_risk * 100.0)
                 .clamp(0.0, 100.0)
         } else {
             0.0
@@ -980,20 +1758,13 @@ impl ChokePointMinCutAnalyzer {
             .filter(|&i| reach_from_s[i] && reach_to_t[i] && vertex_caps[i] < FLOW_INF)
             .collect();
 
-        // Always prioritize min-cut members first, then highest baseline marginal probability.
+        // Always prioritize min-cut members first (`O(1)` bool array lookup), then highest
+        // baseline marginal probability (`O(1)` flat slice lookup).
         candidates.sort_by(|&a, &b| {
-            let a_cut = min_cut_local.contains(&a);
-            let b_cut = min_cut_local.contains(&b);
-            let a_p = baseline
-                .node_marginals
-                .get(&graph.nodes[prog_indices[a]].node.node_id)
-                .copied()
-                .unwrap_or(0.0);
-            let b_p = baseline
-                .node_marginals
-                .get(&graph.nodes[prog_indices[b]].node.node_id)
-                .copied()
-                .unwrap_or(0.0);
+            let a_cut = in_min_cut[a];
+            let b_cut = in_min_cut[b];
+            let a_p = baseline_probs[a];
+            let b_p = baseline_probs[b];
             b_cut
                 .cmp(&a_cut)
                 .then_with(|| b_p.total_cmp(&a_p))
@@ -1006,16 +1777,17 @@ impl ChokePointMinCutAnalyzer {
         });
         candidates.truncate(self.config.max_counterfactual_candidates);
 
+        // Reuse ONE flat `probs` + `excluded` buffer across all counterfactual evaluations.
         let mut choke_point_rankings = Vec::with_capacity(candidates.len());
         for local_i in candidates {
             let idx_node = &graph.nodes[prog_indices[local_i]];
-            let node_id = idx_node.node.node_id.clone();
-            let mut single_excl = BTreeSet::new();
-            single_excl.insert(node_id.clone());
-            let cf_report = propagator.propagate_excluding_nodes(graph, program_id, &single_excl);
-            let risk_drop = (baseline.aggregate_sink_risk - cf_report.aggregate_sink_risk).max(0.0);
-            let risk_drop_pct = if baseline.aggregate_sink_risk > 1e-12 {
-                (risk_drop / baseline.aggregate_sink_risk * 100.0).clamp(0.0, 100.0)
+            scratch.excluded[local_i] = true;
+            let cf_sink_risk = compact.aggregate_sink_risk(&mut scratch);
+            scratch.excluded[local_i] = false;
+
+            let risk_drop = (baseline_sink_risk - cf_sink_risk).max(0.0);
+            let risk_drop_pct = if baseline_sink_risk > 1e-12 {
+                (risk_drop / baseline_sink_risk * 100.0).clamp(0.0, 100.0)
             } else {
                 0.0
             };
@@ -1023,12 +1795,12 @@ impl ChokePointMinCutAnalyzer {
             let roi_score = risk_drop / (effort as f64);
 
             choke_point_rankings.push(ChokePointRanking {
-                node_id,
+                node_id: idx_node.node.node_id.clone(),
                 canonical_key: idx_node.node.canonical_key.clone(),
                 kind: idx_node.node.kind.clone(),
                 layer: idx_node.layer,
                 remediation_effort: effort,
-                in_min_cut: min_cut_set.contains(&idx_node.node.node_id),
+                in_min_cut: in_min_cut[local_i],
                 counterfactual_risk_drop: risk_drop,
                 counterfactual_risk_drop_pct: risk_drop_pct,
                 roi_score,
@@ -1049,11 +1821,142 @@ impl ChokePointMinCutAnalyzer {
             min_cut_canonical_keys,
             total_cut_effort,
             complete_cut_possible,
-            baseline_sink_risk: baseline.aggregate_sink_risk,
-            residual_sink_risk: post_cut.aggregate_sink_risk,
+            baseline_sink_risk,
+            residual_sink_risk,
             risk_eliminated_pct,
             choke_point_rankings,
         }
+    }
+
+    /// Lightweight player selection returning the exact `(node_id, canonical_key)` set that
+    /// [`ChokePointMinCutAnalyzer::analyze`] would emit in `choke_point_rankings`, skipping all
+    /// per-candidate counterfactual propagations (and skipping Dinic max-flow whenever all
+    /// `S->T` remediable candidates already fit within `max_counterfactual_candidates`).
+    pub(crate) fn select_remediable_players(
+        &self,
+        graph: &ChainGraph,
+        program_id: &str,
+    ) -> Vec<(String, String)> {
+        let Some(prog_indices) = graph.program_nodes.get(program_id) else {
+            return Vec::new();
+        };
+        let n = prog_indices.len();
+        let mut global_to_local: HashMap<usize, usize> = HashMap::with_capacity(n);
+        let mut entries = Vec::new();
+        let mut sinks = Vec::new();
+        let mut vertex_caps = vec![FLOW_INF; n];
+
+        for (local_i, &global_i) in prog_indices.iter().enumerate() {
+            global_to_local.insert(global_i, local_i);
+            let idx_node = &graph.nodes[global_i];
+            if idx_node.is_synthetic_hub {
+                vertex_caps[local_i] = FLOW_INF;
+                continue;
+            }
+            if idx_node
+                .capabilities
+                .iter()
+                .any(|c| c.is_entry_capability())
+            {
+                entries.push(local_i);
+            }
+            if idx_node
+                .capabilities
+                .iter()
+                .any(|c| c.is_high_impact_sink())
+            {
+                sinks.push(local_i);
+            }
+            vertex_caps[local_i] = self.resolve_remediation_capacity(idx_node);
+        }
+
+        if entries.is_empty() || sinks.is_empty() {
+            return Vec::new();
+        }
+
+        let mut fwd_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (local_u, &global_u) in prog_indices.iter().enumerate() {
+            for edge in &graph.adj[global_u] {
+                if let Some(&local_v) = global_to_local.get(&edge.dst) {
+                    fwd_adj[local_u].push(local_v);
+                    rev_adj[local_v].push(local_u);
+                }
+            }
+        }
+
+        let reach_from_s = bfs_reach(&fwd_adj, &entries);
+        let reach_to_t = bfs_reach(&rev_adj, &sinks);
+
+        let mut candidates: Vec<usize> = (0..n)
+            .filter(|&i| reach_from_s[i] && reach_to_t[i] && vertex_caps[i] < FLOW_INF)
+            .collect();
+
+        if candidates.len() > self.config.max_counterfactual_candidates {
+            // Only invoke Dinic min-cut + baseline marginals when truncation is actually needed.
+            let super_source = 2 * n;
+            let super_sink = 2 * n + 1;
+            let mut dinic = DinicNetwork::new(2 * n + 2);
+            for (local_i, &cap) in vertex_caps.iter().enumerate() {
+                dinic.add_edge(2 * local_i, 2 * local_i + 1, cap);
+            }
+            for &s in &entries {
+                dinic.add_edge(super_source, 2 * s, FLOW_INF);
+            }
+            for &t in &sinks {
+                dinic.add_edge(2 * t + 1, super_sink, FLOW_INF);
+            }
+            for (local_u, neighbors) in fwd_adj.iter().enumerate() {
+                for &local_v in neighbors {
+                    dinic.add_edge(2 * local_u + 1, 2 * local_v, FLOW_INF);
+                }
+            }
+            let max_flow = dinic.max_flow(super_source, super_sink);
+            let mut in_min_cut = vec![false; n];
+            if let Some(flow) = max_flow {
+                if flow > 0 {
+                    let reachable = dinic.residual_reachable(super_source);
+                    for local_i in 0..n {
+                        if vertex_caps[local_i] < FLOW_INF
+                            && reachable[2 * local_i]
+                            && !reachable[2 * local_i + 1]
+                        {
+                            in_min_cut[local_i] = true;
+                        }
+                    }
+                }
+            }
+
+            let mut baseline_probs = vec![0.0_f64; n];
+            if let Some(compact) =
+                CompactNoisyOrGraph::from_chain_graph(graph, program_id, &self.config.bayesian)
+            {
+                let mut scratch = compact.new_scratch();
+                compact.eval_all_probs(&mut scratch);
+                baseline_probs = scratch.probs;
+            }
+
+            candidates.sort_by(|&a, &b| {
+                in_min_cut[b]
+                    .cmp(&in_min_cut[a])
+                    .then_with(|| baseline_probs[b].total_cmp(&baseline_probs[a]))
+                    .then_with(|| {
+                        graph.nodes[prog_indices[a]]
+                            .node
+                            .node_id
+                            .cmp(&graph.nodes[prog_indices[b]].node.node_id)
+                    })
+            });
+            candidates.truncate(self.config.max_counterfactual_candidates);
+        }
+
+        candidates
+            .into_iter()
+            .map(|local_i| {
+                let node = &graph.nodes[prog_indices[local_i]].node;
+                (node.node_id.clone(), node.canonical_key.clone())
+            })
+            .collect()
     }
 
     fn resolve_remediation_capacity(&self, idx_node: &IndexedNode) -> u64 {
@@ -1070,10 +1973,10 @@ impl ChokePointMinCutAnalyzer {
                     .get(&idx_node.node.canonical_key)
             })
         {
-            return ov.clamp(1, FLOW_INF - 1);
+            return ov.clamp(1, MAX_FINITE_REMEDIATION_EFFORT);
         }
         if let Some(explicit) = idx_node.remediation_effort {
-            return explicit.clamp(1, FLOW_INF - 1);
+            return explicit.clamp(1, MAX_FINITE_REMEDIATION_EFFORT);
         }
         let kind = idx_node.node.kind.as_str();
         match kind {
@@ -1465,6 +2368,31 @@ impl ChainGraph {
         self.adj.iter().map(Vec::len).sum()
     }
 
+    /// Returns `(node_id, canonical_key)` for every non-synthetic node belonging to `program_id`.
+    pub(crate) fn non_synthetic_program_node_keys(&self, program_id: &str) -> Vec<(String, String)> {
+        let Some(prog_indices) = self.program_nodes.get(program_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(prog_indices.len());
+        for &idx in prog_indices {
+            let idx_node = &self.nodes[idx];
+            if !idx_node.is_synthetic_hub {
+                out.push((
+                    idx_node.node.node_id.clone(),
+                    idx_node.node.canonical_key.clone(),
+                ));
+            }
+        }
+        out
+    }
+
+    /// Looks up the `canonical_key` for an indexed `node_id` in `O(1)`.
+    pub(crate) fn canonical_key_for_node(&self, node_id: &str) -> Option<&str> {
+        self.id_to_idx
+            .get(node_id)
+            .map(|&idx| self.nodes[idx].node.canonical_key.as_str())
+    }
+
     /// Adds or updates a [`GraphNode`] in the inferred layer, automatically pruning nodes
     /// whose `scope_distance > config.max_scope_distance` (`>= 2` by default).
     pub fn add_node(&mut self, node: GraphNode) -> bool {
@@ -1617,7 +2545,7 @@ impl ChainGraph {
         if self.nodes[idx].is_synthetic_hub {
             return false;
         }
-        self.nodes[idx].remediation_effort = Some(effort.clamp(1, FLOW_INF - 1));
+        self.nodes[idx].remediation_effort = Some(effort.clamp(1, MAX_FINITE_REMEDIATION_EFFORT));
         true
     }
 
@@ -1815,7 +2743,7 @@ impl ChainGraph {
         };
 
         let mut matching_indices: HashSet<usize> = HashSet::new();
-        if route_norm.contains(':') || route_norm.contains('{') {
+        if route_norm.contains(':') || route_norm.contains('{') || route_norm.contains('*') {
             if let Some(prog_list) = self.program_nodes.get(&sink.program_id) {
                 for &idx in prog_list {
                     let node = &self.nodes[idx];
@@ -2096,15 +3024,22 @@ impl ChainGraph {
         }
 
         let max_hops = self.config.max_hops;
-        let num_nodes = self.nodes.len();
+        let prog_indices = self.program_nodes.get(program_id)?;
+        let local_n = prog_indices.len();
+        let mut global_to_local: HashMap<usize, usize> = HashMap::with_capacity(local_n);
+        for (local_i, &global_i) in prog_indices.iter().enumerate() {
+            global_to_local.insert(global_i, local_i);
+        }
+        let &src_local = global_to_local.get(&src)?;
 
-        // Pareto-optimal hop-bounded Dijkstra: states are popped in non-decreasing order of cost,
-        // so any pop of `u` with `hops >= best_hops[u]` is strictly dominated and skipped in O(1).
-        let mut best_hops: Vec<u16> = vec![u16::MAX; num_nodes];
-        let mut states: Vec<(usize, Option<usize>)> = Vec::new();
+        // Pareto-optimal hop-bounded Dijkstra sized strictly to `program_id`'s local subgraph:
+        // states are popped in non-decreasing order of cost, so any pop of `u` with
+        // `hops >= best_hops[local_u]` is strictly dominated and skipped in O(1).
+        let mut best_hops: Vec<u16> = vec![u16::MAX; local_n];
+        let mut states: Vec<(usize, usize, Option<usize>)> = Vec::new();
         let mut heap: BinaryHeap<Reverse<(u64, u8, usize)>> = BinaryHeap::new();
 
-        states.push((src, None));
+        states.push((src, src_local, None));
         heap.push(Reverse((0, 0, 0)));
 
         let mut expanded = 0_usize;
@@ -2114,11 +3049,11 @@ impl ChainGraph {
             if expanded >= self.config.max_nodes_expanded {
                 break;
             }
-            let u = states[sid].0;
-            if u16::from(hops) >= best_hops[u] {
+            let (u, u_local, _) = states[sid];
+            if u16::from(hops) >= best_hops[u_local] {
                 continue;
             }
-            best_hops[u] = u16::from(hops);
+            best_hops[u_local] = u16::from(hops);
             expanded += 1;
 
             if u == dst {
@@ -2133,18 +3068,19 @@ impl ChainGraph {
             let next_hops = hops.saturating_add(1);
             for edge in &self.adj[u] {
                 let v = edge.dst;
+                let Some(&v_local) = global_to_local.get(&v) else {
+                    continue;
+                };
                 let v_node = &self.nodes[v];
-                if v_node.node.program_id != program_id
-                    || v_node.node.scope_distance > self.config.max_scope_distance
-                {
+                if v_node.node.scope_distance > self.config.max_scope_distance {
                     continue;
                 }
-                if u16::from(next_hops) >= best_hops[v] {
+                if u16::from(next_hops) >= best_hops[v_local] {
                     continue;
                 }
                 let next_cost = cost.saturating_add(u64::from(edge.weight_millis));
                 let next_sid = states.len();
-                states.push((v, Some(sid)));
+                states.push((v, v_local, Some(sid)));
                 heap.push(Reverse((next_cost, next_hops, next_sid)));
             }
         }
@@ -2152,7 +3088,7 @@ impl ChainGraph {
         let (final_cost, mut cur_sid) = goal_state?;
         let mut rev = Vec::new();
         loop {
-            let (node_idx, prev_sid) = states[cur_sid];
+            let (node_idx, _, prev_sid) = states[cur_sid];
             rev.push(node_idx);
             match prev_sid {
                 Some(ps) => cur_sid = ps,
@@ -2208,12 +3144,18 @@ impl ChainGraph {
             return Vec::new();
         }
 
+        let local_n = prog_indices.len();
+        let mut global_to_local: HashMap<usize, usize> = HashMap::with_capacity(local_n);
+        for (local_i, &global_i) in prog_indices.iter().enumerate() {
+            global_to_local.insert(global_i, local_i);
+        }
+
         let mut dedup_chains: BTreeMap<String, ChainFinding> = BTreeMap::new();
         let mut matched_curated_pairs: HashSet<(usize, usize)> = HashSet::new();
 
         // 1. Multi-source Pareto-hop capability-automaton Dijkstra per active curated spec:
         //    finds globally minimum-cost valid 2- or 3-step paths to every reachable sink in ONE
-        //    flat-array pass (zero HashMaps, zero O(S*V) blowup on dense org graphs).
+        //    program-local flat-array pass (zero O(S*V) blowup on multi-program graphs).
         for spec in CURATED_CHAIN_SPECS {
             let req_mask = spec
                 .required_sequence
@@ -2241,6 +3183,8 @@ impl ChainGraph {
 
             self.search_curated_spec_multi_source(
                 program_id,
+                local_n,
+                &global_to_local,
                 &spec_sources,
                 spec,
                 &mut dedup_chains,
@@ -2248,14 +3192,15 @@ impl ChainGraph {
             );
         }
 
-        // 2. General cross-layer escalation synthesis using reusable epoch-stamped flat scratch buffers.
+        // 2. General cross-layer escalation synthesis using reusable epoch-stamped Pareto
+        //    `(node, hops)` flat scratch buffers sized strictly to `local_n`.
         //    Skipped in O(1) unless the program spans >= 2 distinct intelligence layers AND has a sink.
         if prog_layer_mask.count_ones() >= 2 && prog_has_sink {
-            let mut scratch = FlatDijkstraScratch::new(self.nodes.len());
+            let mut scratch = FlatDijkstraScratch::new(local_n);
             let cross_layer_source_cap = self.config.max_chains_per_program.max(64);
             for &src in entry_sources.iter().take(cross_layer_source_cap) {
-                scratch.run_bounded(self, src, program_id);
-                for &dst in &scratch.visited {
+                scratch.run_bounded(self, src, &global_to_local);
+                for &(dst, dst_local) in &scratch.visited {
                     if dst == src || matched_curated_pairs.contains(&(src, dst)) {
                         continue;
                     }
@@ -2269,7 +3214,7 @@ impl ChainGraph {
                         continue;
                     }
                     let Some(path) =
-                        scratch.reconstruct(src, dst, usize::from(self.config.max_hops))
+                        scratch.reconstruct(src, dst_local, usize::from(self.config.max_hops))
                     else {
                         continue;
                     };
@@ -2281,7 +3226,7 @@ impl ChainGraph {
                     if layers.len() >= 2 {
                         let cap_seq = collect_ordered_caps(&self.nodes, &path);
                         if cap_seq.len() >= 2 {
-                            let total_cost = scratch.dist[dst];
+                            let total_cost = scratch.dist[dst_local];
                             let (score, sev) = cross_layer_score(&layers, &cap_seq, total_cost);
                             let chain = self.build_chain_finding(
                                 program_id,
@@ -2312,9 +3257,12 @@ impl ChainGraph {
         results
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_curated_spec_multi_source(
         &self,
         program_id: &str,
+        local_n: usize,
+        global_to_local: &HashMap<usize, usize>,
         spec_sources: &[usize],
         spec: &CuratedChainSpec,
         dedup_chains: &mut BTreeMap<String, ChainFinding>,
@@ -2326,14 +3274,14 @@ impl ChainGraph {
         let max_hops = self.config.max_hops;
         let chain_cap = self.config.max_chains_per_program.max(1);
 
-        // Flat 2-origin Pareto table `best_origins[node * num_steps + step]`:
-        // since pops are monotone in cost, storing up to 2 distinct `(origin_src, best_hops)`
-        // pairs per `(node, step)` keeps hub expansion strictly `O(1)` while ensuring a
-        // self-bouncing multi-tagged source `A` can never starve a distinct source `B` from
-        // traversing a shared synthetic org hub to reach `A`.
+        // Flat 2-origin Pareto table `best_origins[local_node * num_steps + step]` sized strictly
+        // to `local_n` (not all programs in `self.nodes`): since pops are monotone in cost,
+        // storing up to 2 distinct `(origin_src, best_hops)` pairs per `(node, step)` keeps hub
+        // expansion strictly `O(1)` while ensuring a self-bouncing multi-tagged source `A` can
+        // never starve a distinct source `B` from traversing a shared synthetic org hub to reach `A`.
         let mut best_origins: Vec<[(usize, u16); 2]> =
-            vec![[(usize::MAX, u16::MAX); 2]; self.nodes.len() * num_steps];
-        let mut states: Vec<(usize, Option<usize>, usize)> =
+            vec![[(usize::MAX, u16::MAX); 2]; local_n * num_steps];
+        let mut states: Vec<(usize, usize, Option<usize>, usize)> =
             Vec::with_capacity(spec_sources.len() * 2);
         let mut heap: BinaryHeap<Reverse<(u64, u8, usize, usize)>> = BinaryHeap::new();
 
@@ -2343,9 +3291,12 @@ impl ChainGraph {
             if seq.is_empty() || (self.nodes[src].cap_mask & seq[0].bit()) == 0 {
                 continue;
             }
+            let Some(&src_local) = global_to_local.get(&src) else {
+                continue;
+            };
             let init_step = 1;
             let sid = states.len();
-            states.push((src, None, src));
+            states.push((src, src_local, None, src));
             heap.push(Reverse((0, 0, init_step, sid)));
         }
 
@@ -2360,8 +3311,8 @@ impl ChainGraph {
             if expanded >= expansion_budget || emitted_for_spec >= chain_cap {
                 break;
             }
-            let (u, _, origin_src) = states[sid];
-            let slot = u * num_steps + step;
+            let (u, u_local, _, origin_src) = states[sid];
+            let slot = u_local * num_steps + step;
             if !record_origin_visit(&mut best_origins[slot], origin_src, u16::from(hops)) {
                 continue;
             }
@@ -2372,7 +3323,7 @@ impl ChainGraph {
                     let mut rev = Vec::new();
                     let mut cur = sid;
                     loop {
-                        let (node_idx, prev_sid, _) = states[cur];
+                        let (node_idx, _, prev_sid, _) = states[cur];
                         rev.push(node_idx);
                         match prev_sid {
                             Some(ps) => cur = ps,
@@ -2412,21 +3363,22 @@ impl ChainGraph {
             let next_hops = hops.saturating_add(1);
             for edge in &self.adj[u] {
                 let v = edge.dst;
+                let Some(&v_local) = global_to_local.get(&v) else {
+                    continue;
+                };
                 let v_node = &self.nodes[v];
-                if v_node.node.program_id != program_id
-                    || v_node.node.scope_distance > self.config.max_scope_distance
-                {
+                if v_node.node.scope_distance > self.config.max_scope_distance {
                     continue;
                 }
                 let next_step = advance_capability_step(step, v_node.cap_mask, seq);
-                let next_slot = v * num_steps + next_step;
+                let next_slot = v_local * num_steps + next_step;
                 if origin_slot_dominated(&best_origins[next_slot], origin_src, u16::from(next_hops))
                 {
                     continue;
                 }
                 let next_cost = cost.saturating_add(u64::from(edge.weight_millis));
                 let next_sid = states.len();
-                states.push((v, Some(sid), origin_src));
+                states.push((v, v_local, Some(sid), origin_src));
                 heap.push(Reverse((next_cost, next_hops, next_step, next_sid)));
             }
         }
@@ -2707,24 +3659,31 @@ impl ChainGraph {
     }
 }
 
-/// Reusable epoch-stamped flat-`Vec` Dijkstra scratch buffer (`O(1)` lookup, zero per-source allocs).
+/// Reusable epoch-stamped Pareto `(node, hops)` flat-`Vec` Dijkstra scratch buffer
+/// (`O(1)` dominance pruning, zero per-source allocations, exact `max_hops` compliance).
 struct FlatDijkstraScratch {
     epoch: u32,
-    seen_epoch: Vec<u32>,
+    best_hops_epoch: Vec<u32>,
+    best_hops: Vec<u16>,
+    goal_epoch: Vec<u32>,
     dist: Vec<u64>,
-    parent: Vec<usize>,
-    visited: Vec<usize>,
+    goal_state: Vec<usize>,
+    visited: Vec<(usize, usize)>,
+    states: Vec<(usize, usize, Option<usize>)>,
     heap: BinaryHeap<Reverse<(u64, u8, usize)>>,
 }
 
 impl FlatDijkstraScratch {
-    fn new(num_nodes: usize) -> Self {
+    fn new(local_nodes: usize) -> Self {
         Self {
             epoch: 0,
-            seen_epoch: vec![0; num_nodes],
-            dist: vec![u64::MAX; num_nodes],
-            parent: vec![usize::MAX; num_nodes],
+            best_hops_epoch: vec![0; local_nodes],
+            best_hops: vec![u16::MAX; local_nodes],
+            goal_epoch: vec![0; local_nodes],
+            dist: vec![u64::MAX; local_nodes],
+            goal_state: vec![usize::MAX; local_nodes],
             visited: Vec::new(),
+            states: Vec::new(),
             heap: BinaryHeap::new(),
         }
     }
@@ -2732,77 +3691,108 @@ impl FlatDijkstraScratch {
     fn reset(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.seen_epoch.fill(0);
+            self.best_hops_epoch.fill(0);
+            self.goal_epoch.fill(0);
             self.epoch = 1;
         }
         self.visited.clear();
+        self.states.clear();
         self.heap.clear();
     }
 
-    fn run_bounded(&mut self, graph: &ChainGraph, start: usize, program_id: &str) {
+    fn run_bounded(
+        &mut self,
+        graph: &ChainGraph,
+        start: usize,
+        global_to_local: &HashMap<usize, usize>,
+    ) {
         self.reset();
+        let Some(&start_local) = global_to_local.get(&start) else {
+            return;
+        };
         let ep = self.epoch;
-        self.seen_epoch[start] = ep;
-        self.dist[start] = 0;
-        self.parent[start] = start;
-        self.visited.push(start);
-        self.heap.push(Reverse((0, 0, start)));
+        let max_hops = graph.config.max_hops;
+        self.states.push((start, start_local, None));
+        self.heap.push(Reverse((0, 0, 0)));
 
         let mut expanded = 0_usize;
-        while let Some(Reverse((cost, hops, u))) = self.heap.pop() {
+        while let Some(Reverse((cost, hops, sid))) = self.heap.pop() {
             if expanded >= graph.config.max_nodes_expanded {
                 break;
             }
-            if self.seen_epoch[u] == ep && cost > self.dist[u] {
+            let (u, u_local, _) = self.states[sid];
+            let prev_best_hops = if self.best_hops_epoch[u_local] == ep {
+                self.best_hops[u_local]
+            } else {
+                u16::MAX
+            };
+            if u16::from(hops) >= prev_best_hops {
                 continue;
             }
+            self.best_hops_epoch[u_local] = ep;
+            self.best_hops[u_local] = u16::from(hops);
             expanded += 1;
 
-            if hops >= graph.config.max_hops {
+            // Because heap pops are non-decreasing in `cost` and every pushed state satisfies
+            // `hops <= max_hops`, the first pop of `u` is guaranteed to be a globally minimum-cost
+            // bounded path with an immutable parent chain in `self.states`.
+            if self.goal_epoch[u_local] != ep {
+                self.goal_epoch[u_local] = ep;
+                self.dist[u_local] = cost;
+                self.goal_state[u_local] = sid;
+                self.visited.push((u, u_local));
+            }
+
+            if hops >= max_hops {
                 continue;
             }
 
             let next_hops = hops.saturating_add(1);
             for edge in &graph.adj[u] {
                 let v = edge.dst;
+                let Some(&v_local) = global_to_local.get(&v) else {
+                    continue;
+                };
                 let v_node = &graph.nodes[v];
-                if v_node.node.program_id != program_id
-                    || v_node.node.scope_distance > graph.config.max_scope_distance
+                if v_node.node.scope_distance > graph.config.max_scope_distance {
+                    continue;
+                }
+                if self.best_hops_epoch[v_local] == ep
+                    && u16::from(next_hops) >= self.best_hops[v_local]
                 {
                     continue;
                 }
                 let next_cost = cost.saturating_add(u64::from(edge.weight_millis));
-                let first_visit = self.seen_epoch[v] != ep;
-                if first_visit || next_cost < self.dist[v] {
-                    if first_visit {
-                        self.seen_epoch[v] = ep;
-                        self.visited.push(v);
-                    }
-                    self.dist[v] = next_cost;
-                    self.parent[v] = u;
-                    self.heap.push(Reverse((next_cost, next_hops, v)));
-                }
+                let next_sid = self.states.len();
+                self.states.push((v, v_local, Some(sid)));
+                self.heap.push(Reverse((next_cost, next_hops, next_sid)));
             }
         }
     }
 
-    fn reconstruct(&self, start: usize, dst: usize, max_hops: usize) -> Option<Vec<usize>> {
-        if self.seen_epoch[dst] != self.epoch {
+    fn reconstruct(&self, start: usize, dst_local: usize, max_hops: usize) -> Option<Vec<usize>> {
+        if self.goal_epoch[dst_local] != self.epoch {
             return None;
         }
-        let mut rev = vec![dst];
-        let mut cur = dst;
-        let mut steps = 0_usize;
-        while cur != start {
-            cur = self.parent[cur];
-            if cur == usize::MAX {
-                return None;
+        let mut cur_sid = self.goal_state[dst_local];
+        let mut rev = Vec::new();
+        let mut edges_taken = 0_usize;
+        loop {
+            let (node_idx, _, prev_sid) = self.states[cur_sid];
+            rev.push(node_idx);
+            match prev_sid {
+                Some(ps) => {
+                    edges_taken += 1;
+                    if edges_taken > max_hops {
+                        return None;
+                    }
+                    cur_sid = ps;
+                }
+                None => break,
             }
-            rev.push(cur);
-            steps += 1;
-            if steps > max_hops {
-                return None;
-            }
+        }
+        if rev.last().copied() != Some(start) {
+            return None;
         }
         rev.reverse();
         Some(rev)
@@ -3236,16 +4226,14 @@ fn normalize_route_pattern(raw: &str) -> Option<String> {
         return None;
     }
     let lower = no_query.to_ascii_lowercase();
-    let with_slash = if lower.starts_with('/') {
-        lower
-    } else {
-        format!("/{lower}")
-    };
-    let collapsed = if with_slash.len() > 1 {
-        with_slash.trim_end_matches('/').to_owned()
-    } else {
-        with_slash
-    };
+    let mut collapsed = String::with_capacity(lower.len() + 1);
+    for seg in lower.split('/').filter(|s| !s.is_empty()) {
+        collapsed.push('/');
+        collapsed.push_str(seg);
+    }
+    if collapsed.is_empty() {
+        collapsed.push('/');
+    }
     Some(collapsed)
 }
 
@@ -5043,5 +6031,840 @@ mod tests {
             proptest::prop_assert!(plan.residual_sink_risk.abs() < 1e-12);
             proptest::prop_assert!((plan.risk_eliminated_pct - 100.0).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn normalize_route_pattern_and_ironforge_wildcard_star_matching() {
+        assert_eq!(normalize_route_pattern("///"), Some("/".to_owned()));
+        assert_eq!(normalize_route_pattern("//"), Some("/".to_owned()));
+        assert_eq!(normalize_route_pattern("/"), Some("/".to_owned()));
+        assert_eq!(
+            normalize_route_pattern("/api/*/admin///?debug=1#top"),
+            Some("/api/*/admin".to_owned())
+        );
+
+        let prog = "h1:wildcard-star";
+        let mut g = ChainGraph::new();
+        let url_id = deterministic_node_id(prog, "url", "https://api.acme.test/api/v2/admin/export");
+        assert!(g.add_node_with_capabilities(
+            GraphNode {
+                node_id: url_id.clone(),
+                program_id: prog.into(),
+                kind: "url".into(),
+                canonical_key: "https://api.acme.test/api/v2/admin/export".into(),
+                scope_distance: 0,
+                hop_depth: 0,
+                metadata_json: "{}".into(),
+            },
+            GraphLayer::ExternalAsm,
+            &[CapabilityTag::UndocumentedRoute],
+        ));
+
+        g.ingest_ironforge_sink(&IronforgeSinkSignal {
+            program_id: prog.into(),
+            signal_id: "sig_star_admin".into(),
+            repo_canonical: "repo:github.com/acme/api".into(),
+            route_pattern: "/api/*/admin".into(),
+            sink_kind: "authz_drift".into(),
+            cwe_id: Some("CWE-862".into()),
+            file_path: "src/admin.rs".into(),
+            line: 42,
+            confidence: 0.90,
+        });
+
+        let sink_id = deterministic_node_id(prog, "sast_sink", "sig_star_admin");
+        let path = g.shortest_path(prog, &url_id, &sink_id);
+        assert!(
+            path.is_some(),
+            "wildcard `*` route pattern `/api/*/admin` must match `/api/v2/admin/export`"
+        );
+    }
+
+    #[test]
+    fn flat_dijkstra_scratch_pareto_hops_preserves_bounded_paths_and_enforces_max_hops() {
+        let prog = "h1:pareto-hops";
+        let mut g = ChainGraph::with_config(ChainSynthConfig {
+            max_hops: 3,
+            ..ChainSynthConfig::default()
+        });
+        // Cross-layer graph where `S -> X -> Y -> M` is cheaper (cost 30, 3 hops) than
+        // `S -> M` (cost 100, 1 hop), and `M -> T` (cost 10, 1 hop) reaches sink `T` in IronforgeSast.
+        // Without Pareto `(node, hops)` tracking, the 3-hop path to `M` blocks `S -> M -> T` (2 hops)!
+        let s = deterministic_node_id(prog, "finding", "src_entry");
+        let x = deterministic_node_id(prog, "url", "hop_x");
+        let y = deterministic_node_id(prog, "url", "hop_y");
+        let m = deterministic_node_id(prog, "url", "mid_m");
+        let t = deterministic_node_id(prog, "sast_sink", "sink_t");
+        let too_far = deterministic_node_id(prog, "sast_sink", "sink_far");
+
+        for (id, key, kind, layer, caps) in [
+            (
+                &s,
+                "src_entry",
+                "finding",
+                GraphLayer::ExternalAsm,
+                vec![CapabilityTag::CorsOriginReflection],
+            ),
+            (&x, "hop_x", "url", GraphLayer::ExternalAsm, vec![]),
+            (&y, "hop_y", "url", GraphLayer::ExternalAsm, vec![]),
+            (&m, "mid_m", "url", GraphLayer::ExternalAsm, vec![]),
+            (
+                &t,
+                "sink_t",
+                "sast_sink",
+                GraphLayer::IronforgeSast,
+                vec![CapabilityTag::SastCodeExecSink],
+            ),
+            (
+                &too_far,
+                "sink_far",
+                "sast_sink",
+                GraphLayer::IronforgeSast,
+                vec![CapabilityTag::SastCodeExecSink],
+            ),
+        ] {
+            assert!(g.add_node_with_capabilities(
+                GraphNode {
+                    node_id: id.clone(),
+                    program_id: prog.into(),
+                    kind: kind.into(),
+                    canonical_key: key.into(),
+                    scope_distance: 0,
+                    hop_depth: 0,
+                    metadata_json: "{}".into(),
+                },
+                layer,
+                &caps,
+            ));
+        }
+
+        for (u, v, w) in [
+            (&s, &x, 10_u32),
+            (&x, &y, 10),
+            (&y, &m, 10),
+            (&s, &m, 100),
+            (&m, &t, 10),
+            (&t, &too_far, 10),
+        ] {
+            assert!(g.add_edge(GraphEdge {
+                src_node_id: u.clone(),
+                dst_node_id: v.clone(),
+                relation: "LINK".into(),
+                weight_millis: w,
+            }));
+        }
+
+        let chains = g.synthesize_chains(prog);
+        assert!(
+            chains
+                .iter()
+                .any(|c| c.member_finding_ids.contains(&"sink_t".to_owned())),
+            "Pareto `(node, hops)` FlatDijkstraScratch must recover valid 2-hop cross-layer path S->M->T"
+        );
+        // `S -> M -> T -> too_far` is 3 hops (allowed), while adding one more hop exceeds max_hops=3.
+        let prog_indices = g.program_nodes.get(prog).expect("prog");
+        let mut g2l = HashMap::new();
+        for (li, &gi) in prog_indices.iter().enumerate() {
+            g2l.insert(gi, li);
+        }
+        let s_idx = g.id_to_idx[&s];
+        let t_local = g2l[&g.id_to_idx[&t]];
+        let mut scratch = FlatDijkstraScratch::new(prog_indices.len());
+        scratch.run_bounded(&g, s_idx, &g2l);
+        let path_t = scratch
+            .reconstruct(s_idx, t_local, 3)
+            .expect("S->M->T must reconstruct within max_hops=3");
+        assert_eq!(path_t.len(), 3); // S, M, T (2 edges)
+        assert_eq!(scratch.dist[t_local], 110);
+    }
+
+    #[test]
+    fn compact_noisy_or_graph_and_min_cut_match_bayesian_propagator_on_cyclic_and_dag_graphs() {
+        let prog = "h1:compact-parity";
+        let mut g = ChainGraph::new();
+        let f1 = Finding {
+            finding_key: "fk_a".into(),
+            program_id: prog.into(),
+            platform: Platform::HackerOne,
+            target_url: "https://app.acme.test/api/v1/profile".into(),
+            rule_id: "info_leak_uuid".into(),
+            matcher_name: "m1".into(),
+            title: "UUID info leak".into(),
+            severity: FindingSeverity::Medium,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some("CWE-200".into()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(5.3),
+            redacted_evidence: "info_leak".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: 1_700_000_000,
+            last_seen_unix: 1_700_000_000,
+        };
+        let f2 = Finding {
+            finding_key: "fk_b".into(),
+            program_id: prog.into(),
+            platform: Platform::HackerOne,
+            target_url: "https://api.acme.test/api/v1/orders/42".into(),
+            rule_id: "bola_idor".into(),
+            matcher_name: "m2".into(),
+            title: "BOLA cross-tenant read".into(),
+            severity: FindingSeverity::High,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some("CWE-639".into()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(8.2),
+            redacted_evidence: "bola".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: 1_700_000_010,
+            last_seen_unix: 1_700_000_010,
+        };
+        g.ingest_finding(&f1);
+        g.ingest_finding(&f2);
+
+        let cfg = BayesianRiskConfig::default();
+        let prop = BayesianRiskPropagator::with_config(cfg.clone());
+        let ref_base = prop.propagate(&g, prog);
+
+        let compact = CompactNoisyOrGraph::from_chain_graph(&g, prog, &cfg).expect("compact");
+        let mut scratch = compact.new_scratch();
+        let fast_base = compact.aggregate_sink_risk(&mut scratch);
+        assert!((fast_base - ref_base.aggregate_sink_risk).abs() < 1e-12);
+
+        // Verify single-node counterfactual drops match `BayesianRiskPropagator` exactly.
+        let plan = ChokePointMinCutAnalyzer::new().analyze(&g, prog);
+        assert!((plan.baseline_sink_risk - ref_base.aggregate_sink_risk).abs() < 1e-12);
+        for rank in &plan.choke_point_rankings {
+            let mut excl = BTreeSet::new();
+            excl.insert(rank.node_id.clone());
+            let cf = prop.propagate_excluding_nodes(&g, prog, &excl);
+            let expected_drop = (ref_base.aggregate_sink_risk - cf.aggregate_sink_risk).max(0.0);
+            assert!(
+                (rank.counterfactual_risk_drop - expected_drop).abs() < 1e-8,
+                "counterfactual drop mismatch for {}: got {}, expected {}",
+                rank.node_id,
+                rank.counterfactual_risk_drop,
+                expected_drop
+            );
+        }
+    }
+
+    #[test]
+    fn dinic_parallel_large_effort_overrides_never_collide_with_flow_inf() {
+        let prog = "h1:dinic-flow-inf";
+        let mut g = ChainGraph::new();
+        let e1 = deterministic_node_id(prog, "finding", "e1");
+        let e2 = deterministic_node_id(prog, "finding", "e2");
+        let t = deterministic_node_id(prog, "sast_sink", "sink");
+
+        for (id, key, kind, caps) in [
+            (&e1, "e1", "finding", vec![CapabilityTag::ExposedSourcemap]),
+            (&e2, "e2", "finding", vec![CapabilityTag::OpenRedirect]),
+            (&t, "sink", "sast_sink", vec![CapabilityTag::AuthzDriftSink]),
+        ] {
+            assert!(g.add_node_with_capabilities(
+                GraphNode {
+                    node_id: id.clone(),
+                    program_id: prog.into(),
+                    kind: kind.into(),
+                    canonical_key: key.into(),
+                    scope_distance: 0,
+                    hop_depth: 0,
+                    metadata_json: "{}".into(),
+                },
+                GraphLayer::ExternalAsm,
+                &caps,
+            ));
+        }
+        assert!(g.add_edge_with_probability(
+            GraphEdge {
+                src_node_id: e1.clone(),
+                dst_node_id: t.clone(),
+                relation: "MAPS_TO_REPO".into(),
+                weight_millis: 50,
+            },
+            0.80,
+        ));
+        assert!(g.add_edge_with_probability(
+            GraphEdge {
+                src_node_id: e2.clone(),
+                dst_node_id: t.clone(),
+                relation: "MAPS_TO_REPO".into(),
+                weight_millis: 50,
+            },
+            0.80,
+        ));
+
+        // Previously `FLOW_INF / 2 + 1` on two parallel paths summed to `>= FLOW_INF` and
+        // falsely reported `complete_cut_possible = false` with an empty cut.
+        let huge = FLOW_INF / 2 + 1;
+        assert!(g.set_node_remediation_effort(&e1, huge));
+        assert!(g.set_node_remediation_effort(&e2, u64::MAX));
+        assert!(!g.set_node_remediation_effort("missing-node", 10));
+
+        let mut effort_overrides = BTreeMap::new();
+        effort_overrides.insert(e1.clone(), huge);
+        effort_overrides.insert(e2.clone(), huge);
+        effort_overrides.insert("sink".into(), huge);
+
+        let analyzer = ChokePointMinCutAnalyzer::with_config(MinCutConfig {
+            effort_overrides,
+            ..MinCutConfig::default()
+        });
+        let plan = analyzer.analyze(&g, prog);
+        assert!(
+            plan.complete_cut_possible,
+            "finite parallel overrides must never collide with FLOW_INF"
+        );
+        assert_eq!(plan.min_cut_nodes.len(), 1);
+        assert_eq!(plan.min_cut_nodes[0], t);
+        assert_eq!(plan.total_cut_effort, MAX_FINITE_REMEDIATION_EFFORT);
+        assert!(plan.residual_sink_risk.abs() < 1e-12);
+
+        // Two parallel independent entry->sink pairs, each capped at MAX_FINITE_REMEDIATION_EFFORT,
+        // must sum cleanly to `2 * MAX_FINITE_REMEDIATION_EFFORT`.
+        let t2 = deterministic_node_id(prog, "sast_sink", "sink2");
+        assert!(g.add_node_with_capabilities(
+            GraphNode {
+                node_id: t2.clone(),
+                program_id: prog.into(),
+                kind: "sast_sink".into(),
+                canonical_key: "sink2".into(),
+                scope_distance: 0,
+                hop_depth: 0,
+                metadata_json: "{}".into(),
+            },
+            GraphLayer::IronforgeSast,
+            &[CapabilityTag::SastCodeExecSink],
+        ));
+        assert!(g.add_edge_with_probability(
+            GraphEdge {
+                src_node_id: e2.clone(),
+                dst_node_id: t2.clone(),
+                relation: "MAPS_TO_REPO".into(),
+                weight_millis: 50,
+            },
+            0.80,
+        ));
+        let mut overrides2 = BTreeMap::new();
+        overrides2.insert(e1.clone(), huge);
+        overrides2.insert(e2.clone(), huge);
+        overrides2.insert(t.clone(), huge);
+        overrides2.insert(t2.clone(), huge);
+        let plan2 = ChokePointMinCutAnalyzer::with_config(MinCutConfig {
+            effort_overrides: overrides2,
+            ..MinCutConfig::default()
+        })
+        .analyze(&g, prog);
+        assert!(plan2.complete_cut_possible);
+        assert_eq!(plan2.min_cut_nodes.len(), 2);
+        assert_eq!(plan2.total_cut_effort, 2 * MAX_FINITE_REMEDIATION_EFFORT);
+
+        // Direct Dinic u128 accumulation check even if two edges have raw `FLOW_INF / 2 + 1`.
+        let mut net = DinicNetwork::new(4);
+        net.add_edge(0, 1, FLOW_INF / 2 + 1);
+        net.add_edge(1, 3, FLOW_INF);
+        net.add_edge(0, 2, FLOW_INF / 2 + 1);
+        net.add_edge(2, 3, FLOW_INF);
+        let expected_u128 = u128::from(FLOW_INF / 2 + 1) * 2;
+        assert_eq!(net.max_flow(0, 3), Some(expected_u128));
+
+        // Explicit unbreakable FLOW_INF path returns `None` (`complete_cut_possible = false`).
+        let mut inf_net = DinicNetwork::new(3);
+        inf_net.add_edge(0, 1, FLOW_INF);
+        inf_net.add_edge(1, 2, FLOW_INF);
+        assert_eq!(inf_net.max_flow(0, 2), None);
+        assert!(!inf_net.has_infinite_path(99, 2));
+    }
+
+    #[test]
+    fn compact_noisy_or_tarjan_scc_isomorphic_on_dag_cyclic_disconnected_and_broken_cycles() {
+        let cfg = BayesianRiskConfig {
+            leak_prob: 0.02,
+            entry_prior: 0.85,
+            max_iterations: 128,
+            convergence_eps: 1e-13,
+        };
+        let prop = BayesianRiskPropagator::with_config(cfg.clone());
+
+        // 1. Disconnected cycle NOT reaching sink + DAG chain reaching sink (even under tiny max_iterations).
+        let prog_disc = "h1:disc-cycle";
+        let mut g_disc = ChainGraph::new();
+        let c1 = deterministic_node_id(prog_disc, "finding", "cyc1");
+        let c2 = deterministic_node_id(prog_disc, "finding", "cyc2");
+        let e = deterministic_node_id(prog_disc, "finding", "entry");
+        let m1 = deterministic_node_id(prog_disc, "url", "m1");
+        let m2 = deterministic_node_id(prog_disc, "url", "m2");
+        let s = deterministic_node_id(prog_disc, "sast_sink", "sink");
+        for (id, key, kind, caps) in [
+            (&c1, "cyc1", "finding", vec![]),
+            (&c2, "cyc2", "finding", vec![]),
+            (&e, "entry", "finding", vec![CapabilityTag::ExposedSourcemap]),
+            (&m1, "m1", "url", vec![]),
+            (&m2, "m2", "url", vec![]),
+            (&s, "sink", "sast_sink", vec![CapabilityTag::AuthzDriftSink]),
+        ] {
+            assert!(g_disc.add_node_with_capabilities(
+                GraphNode {
+                    node_id: id.clone(),
+                    program_id: prog_disc.into(),
+                    kind: kind.into(),
+                    canonical_key: key.into(),
+                    scope_distance: 0,
+                    hop_depth: 0,
+                    metadata_json: "{}".into(),
+                },
+                GraphLayer::ExternalAsm,
+                &caps,
+            ));
+        }
+        for (u, v, p) in [
+            (&c1, &c2, 0.7),
+            (&c2, &c1, 0.7),
+            (&e, &m1, 0.8),
+            (&m1, &m2, 0.6),
+            (&m2, &s, 0.9),
+        ] {
+            assert!(g_disc.add_edge_with_probability(
+                GraphEdge {
+                    src_node_id: u.clone(),
+                    dst_node_id: v.clone(),
+                    relation: "LINK".into(),
+                    weight_millis: 50,
+                },
+                p,
+            ));
+        }
+        let compact_disc =
+            CompactNoisyOrGraph::from_chain_graph(&g_disc, prog_disc, &cfg).expect("disc");
+        assert!(CompactNoisyOrGraph::from_chain_graph(&g_disc, "h1:unknown", &cfg).is_none());
+        let mut scratch_disc = compact_disc.new_scratch();
+        let fast_disc = compact_disc.aggregate_sink_risk(&mut scratch_disc);
+        let ref_disc = prop.propagate(&g_disc, prog_disc);
+        assert!(
+            (fast_disc - ref_disc.aggregate_sink_risk).abs() < 1e-12,
+            "disconnected-cycle parity failed: {fast_disc} vs {}",
+            ref_disc.aggregate_sink_risk
+        );
+        // Verify disconnected cycle SCC is NOT inside `sink_scc_indices`.
+        assert!(compact_disc
+            .sink_scc_indices
+            .iter()
+            .all(|&idx| matches!(compact_disc.sccs[idx], CompactScc::AcyclicSingle(_))));
+
+        // 2. Interlocking cyclic SCC where excluding one node leaves a cycle and excluding
+        //    another breaks ALL cycles (exact parity even under `max_iterations = 1` when broken!).
+        let prog_cyc = "h1:broken-cycle";
+        let mut g_cyc = ChainGraph::new();
+        let n_entry = deterministic_node_id(prog_cyc, "finding", "entry");
+        let n_a = deterministic_node_id(prog_cyc, "url", "a");
+        let n_b = deterministic_node_id(prog_cyc, "url", "b");
+        let n_c = deterministic_node_id(prog_cyc, "url", "c");
+        let n_d = deterministic_node_id(prog_cyc, "url", "d");
+        let n_sink = deterministic_node_id(prog_cyc, "sast_sink", "sink");
+        for (id, key, kind, caps) in [
+            (
+                &n_entry,
+                "entry",
+                "finding",
+                vec![CapabilityTag::ExposedSourcemap],
+            ),
+            (&n_a, "a", "url", vec![]),
+            (&n_b, "b", "url", vec![]),
+            (&n_c, "c", "url", vec![]),
+            (&n_d, "d", "url", vec![]),
+            (
+                &n_sink,
+                "sink",
+                "sast_sink",
+                vec![CapabilityTag::SastCodeExecSink],
+            ),
+        ] {
+            assert!(g_cyc.add_node_with_capabilities(
+                GraphNode {
+                    node_id: id.clone(),
+                    program_id: prog_cyc.into(),
+                    kind: kind.into(),
+                    canonical_key: key.into(),
+                    scope_distance: 0,
+                    hop_depth: 0,
+                    metadata_json: "{}".into(),
+                },
+                GraphLayer::ExternalAsm,
+                &caps,
+            ));
+        }
+        // Interlocking cycles: a -> b -> c -> a AND c -> d -> c, with entry -> a and c -> sink.
+        for (u, v, p) in [
+            (&n_entry, &n_a, 0.75),
+            (&n_a, &n_b, 0.65),
+            (&n_b, &n_c, 0.55),
+            (&n_c, &n_a, 0.45),
+            (&n_c, &n_d, 0.50),
+            (&n_d, &n_c, 0.40),
+            (&n_c, &n_sink, 0.85),
+        ] {
+            assert!(g_cyc.add_edge_with_probability(
+                GraphEdge {
+                    src_node_id: u.clone(),
+                    dst_node_id: v.clone(),
+                    relation: "LINK".into(),
+                    weight_millis: 50,
+                },
+                p,
+            ));
+        }
+        let compact_cyc =
+            CompactNoisyOrGraph::from_chain_graph(&g_cyc, prog_cyc, &cfg).expect("cyc");
+        let mut scratch_cyc = compact_cyc.new_scratch();
+        let all_ids = [&n_entry, &n_a, &n_b, &n_c, &n_d, &n_sink];
+        // Exhaustively check all 2^6 = 64 exclusion masks!
+        for mask in 0..(1_usize << all_ids.len()) {
+            let mut excl_set = BTreeSet::new();
+            scratch_cyc.excluded.fill(false);
+            for (bit, nid) in all_ids.iter().enumerate() {
+                if (mask & (1 << bit)) != 0 {
+                    excl_set.insert((*nid).clone());
+                    let loc = compact_cyc.local_index(nid).expect("loc");
+                    scratch_cyc.excluded[loc] = true;
+                }
+            }
+            let ref_rep = prop.propagate_excluding_nodes(&g_cyc, prog_cyc, &excl_set);
+            let fast_risk = compact_cyc.aggregate_sink_risk(&mut scratch_cyc);
+            assert!(
+                (fast_risk - ref_rep.aggregate_sink_risk).abs() < 1e-12,
+                "mask={mask:06b} sink risk mismatch: fast={fast_risk}, ref={}",
+                ref_rep.aggregate_sink_risk
+            );
+            compact_cyc.eval_all_probs(&mut scratch_cyc);
+            for nid in &all_ids {
+                let loc = compact_cyc.local_index(nid).expect("loc");
+                let ref_p = ref_rep.node_marginals[nid.as_str()];
+                assert!(
+                    (scratch_cyc.probs[loc] - ref_p).abs() < 1e-12,
+                    "mask={mask:06b} node {nid} mismatch: fast={}, ref={ref_p}",
+                    scratch_cyc.probs[loc]
+                );
+            }
+            // Also independently verify every active vertex satisfies the defining Noisy-OR
+            // fixed-point equation `P(v) == 1 - (1 - bp[v]) * prod_{u->v} (1 - P(u) * p_uv)`.
+            for v in 0..compact_cyc.node_count {
+                let expected = if scratch_cyc.excluded[v] {
+                    0.0
+                } else {
+                    let mut surv = (1.0 - compact_cyc.base_prior[v]).clamp(0.0, 1.0);
+                    let start = compact_cyc.pred_offsets[v];
+                    let end = compact_cyc.pred_offsets[v + 1];
+                    for k in start..end {
+                        let u = compact_cyc.pred_nodes[k];
+                        surv *= (1.0 - scratch_cyc.probs[u] * compact_cyc.pred_probs[k])
+                            .clamp(0.0, 1.0);
+                    }
+                    (1.0 - surv).clamp(0.0, 1.0)
+                };
+                assert!(
+                    (scratch_cyc.probs[v] - expected).abs() < 1e-12,
+                    "mask={mask:06b} node {v} violates Noisy-OR fixed point: got {}, rhs={expected}",
+                    scratch_cyc.probs[v]
+                );
+            }
+        }
+
+        // Verify SimpleCycle closed-form fixed-point residual directly on an `ingest_finding()`
+        // graph (covering both active SimpleCycle and exclusion-broken SimpleCycle!).
+        let prog_sc = "h1:simple-cycle-residual";
+        let mut g_sc = ChainGraph::new();
+        let f_entry = Finding {
+            finding_key: "fk_sc_entry".into(),
+            program_id: prog_sc.into(),
+            platform: Platform::HackerOne,
+            target_url: "https://e.acme.test/api/v1/uuids".into(),
+            rule_id: "info_leak_rule".into(),
+            matcher_name: "m1".into(),
+            title: "UUID info leak".into(),
+            severity: FindingSeverity::High,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some("CWE-200".into()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(7.5),
+            redacted_evidence: "uuid leak".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: 1_700_000_000,
+            last_seen_unix: 1_700_000_000,
+        };
+        let f_sink = Finding {
+            finding_key: "fk_sc_sink".into(),
+            program_id: prog_sc.into(),
+            platform: Platform::HackerOne,
+            target_url: "https://s.acme.test/api/v1/orders".into(),
+            rule_id: "bola_rule".into(),
+            matcher_name: "m1".into(),
+            title: "BOLA cross-tenant read".into(),
+            severity: FindingSeverity::Critical,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some("CWE-639".into()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(8.6),
+            redacted_evidence: "bola".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: 1_700_000_010,
+            last_seen_unix: 1_700_000_010,
+        };
+        g_sc.ingest_finding(&f_entry);
+        g_sc.ingest_finding(&f_sink);
+        let compact_sc =
+            CompactNoisyOrGraph::from_chain_graph(&g_sc, prog_sc, &cfg).expect("sc");
+        assert!(
+            compact_sc
+                .sccs
+                .iter()
+                .any(|s| matches!(s, CompactScc::SimpleCycle(_))),
+            "ingest_finding() host->url->finding->host 3-cycle must be condensed as SimpleCycle"
+        );
+        let mut scratch_sc = compact_sc.new_scratch();
+        // Test both active SimpleCycle and exclusion-broken SimpleCycle (excluding host of sink).
+        let sink_host_id = deterministic_node_id(prog_sc, "host", "s.acme.test");
+        let sink_host_loc = compact_sc.local_index(&sink_host_id).expect("sink host");
+        for exclude_host in [false, true] {
+            scratch_sc.excluded.fill(false);
+            scratch_sc.excluded[sink_host_loc] = exclude_host;
+            compact_sc.eval_all_probs(&mut scratch_sc);
+            for v in 0..compact_sc.node_count {
+                let expected = if scratch_sc.excluded[v] {
+                    0.0
+                } else {
+                    let mut surv = (1.0 - compact_sc.base_prior[v]).clamp(0.0, 1.0);
+                    let start = compact_sc.pred_offsets[v];
+                    let end = compact_sc.pred_offsets[v + 1];
+                    for k in start..end {
+                        let u = compact_sc.pred_nodes[k];
+                        surv *= (1.0 - scratch_sc.probs[u] * compact_sc.pred_probs[k])
+                            .clamp(0.0, 1.0);
+                    }
+                    (1.0 - surv).clamp(0.0, 1.0)
+                };
+                assert!(
+                    (scratch_sc.probs[v] - expected).abs() < 1e-13,
+                    "SimpleCycle (exclude_host={exclude_host}) node {v} fixed-point residual: got {}, rhs={expected}",
+                    scratch_sc.probs[v]
+                );
+            }
+        }
+
+        // Verify broken-cycle exact 1-pass isomorphism even when `max_iterations = 1`!
+        let strict_one_iter_cfg = BayesianRiskConfig {
+            leak_prob: 0.0,
+            entry_prior: 1.0,
+            max_iterations: 1,
+            convergence_eps: 0.25,
+        };
+        let prop_one = BayesianRiskPropagator::with_config(strict_one_iter_cfg.clone());
+        let compact_one =
+            CompactNoisyOrGraph::from_chain_graph(&g_cyc, prog_cyc, &strict_one_iter_cfg)
+                .expect("one");
+        let mut scratch_one = compact_one.new_scratch();
+        // Excluding `c` breaks BOTH cycles `a->b->c->a` and `c->d->c`.
+        let mut excl_c = BTreeSet::new();
+        excl_c.insert(n_c.clone());
+        scratch_one.excluded[compact_one.local_index(&n_c).expect("c")] = true;
+        compact_one.eval_all_probs(&mut scratch_one);
+        let ref_one = prop_one.propagate_excluding_nodes(&g_cyc, prog_cyc, &excl_c);
+        assert!(ref_one.is_acyclic);
+        for nid in &all_ids {
+            let loc = compact_one.local_index(nid).expect("loc");
+            assert!(
+                (scratch_one.probs[loc] - ref_one.node_marginals[nid.as_str()]).abs() < 1e-12
+            );
+        }
+
+        // 3. Zero-sink graph returns 0.0 immediately and deep chain is stack-safe for Tarjan SCC.
+        let mut g_nosink = ChainGraph::new();
+        let p_ns = "h1:no-sink";
+        let mut prev = None;
+        for i in 0..400 {
+            let id = deterministic_node_id(p_ns, "url", &format!("u_{i}"));
+            assert!(g_nosink.add_node(GraphNode {
+                node_id: id.clone(),
+                program_id: p_ns.into(),
+                kind: "url".into(),
+                canonical_key: format!("u_{i}"),
+                scope_distance: 0,
+                hop_depth: 0,
+                metadata_json: "{}".into(),
+            }));
+            if let Some(p_id) = prev {
+                assert!(g_nosink.add_edge(GraphEdge {
+                    src_node_id: p_id,
+                    dst_node_id: id.clone(),
+                    relation: "LINK".into(),
+                    weight_millis: 10,
+                }));
+            }
+            prev = Some(id);
+        }
+        let compact_ns =
+            CompactNoisyOrGraph::from_chain_graph(&g_nosink, p_ns, &cfg).expect("nosink");
+        let mut scratch_ns = compact_ns.new_scratch();
+        assert_eq!(compact_ns.aggregate_sink_risk(&mut scratch_ns), 0.0);
+    }
+
+    #[test]
+    fn normalize_route_pattern_collapses_consecutive_slashes_everywhere() {
+        assert_eq!(
+            normalize_route_pattern("///api///v1//"),
+            Some("/api/v1".to_owned())
+        );
+        assert_eq!(
+            normalize_route_pattern("///API///v1///users//:id//?x=1#top"),
+            Some("/api/v1/users/:id".to_owned())
+        );
+        assert_eq!(
+            normalize_route_pattern("api///v2///"),
+            Some("/api/v2".to_owned())
+        );
+        assert_eq!(normalize_route_pattern("///"), Some("/".to_owned()));
+        assert_eq!(normalize_route_pattern(""), None);
+        assert_eq!(normalize_route_pattern("   "), None);
+        assert_eq!(normalize_route_pattern("?only=query#frag"), None);
+    }
+
+    #[test]
+    fn select_remediable_players_covers_truncation_dinic_hubs_and_empty_branches() {
+        let prog = "h1:select-players";
+        let mut g = ChainGraph::new();
+        let analyzer_full = ChokePointMinCutAnalyzer::new();
+
+        // Unknown program -> empty.
+        assert!(analyzer_full
+            .select_remediable_players(&g, "h1:missing")
+            .is_empty());
+
+        // Entries with no sinks -> empty.
+        let f_only_entry = Finding {
+            finding_key: "fk_entry_only".into(),
+            program_id: prog.into(),
+            platform: Platform::HackerOne,
+            target_url: "https://e0.acme.test/app.js.map".into(),
+            rule_id: "exposed_sourcemap".into(),
+            matcher_name: "m1".into(),
+            title: "Exposed sourcemap".into(),
+            severity: FindingSeverity::Medium,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some("CWE-200".into()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(5.3),
+            redacted_evidence: "sourcemap".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: 1_700_000_000,
+            last_seen_unix: 1_700_000_000,
+        };
+        g.ingest_finding(&f_only_entry);
+        assert!(analyzer_full.select_remediable_players(&g, prog).is_empty());
+
+        // Build a multi-layer graph with 7 remediable nodes (entries -> choke -> sinks) plus
+        // synthetic org_boundary hubs so truncation (`max_counterfactual_candidates = 3`) must
+        // invoke Dinic min-cut + CompactNoisyOrGraph::eval_all_probs + priority sort!
+        let choke = deterministic_node_id(prog, "finding", "choke_mid");
+        let s1 = deterministic_node_id(prog, "sast_sink", "sink_1");
+        let s2 = deterministic_node_id(prog, "sast_sink", "sink_2");
+        assert!(g.add_node_with_capabilities(
+            GraphNode {
+                node_id: choke.clone(),
+                program_id: prog.into(),
+                kind: "finding".into(),
+                canonical_key: "choke_mid".into(),
+                scope_distance: 0,
+                hop_depth: 1,
+                metadata_json: "{}".into(),
+            },
+            GraphLayer::ExternalAsm,
+            &[CapabilityTag::UndocumentedRoute],
+        ));
+        assert!(g.set_node_remediation_effort(&choke, 5));
+
+        for (sid, key) in [(&s1, "sink_1"), (&s2, "sink_2")] {
+            assert!(g.add_node_with_capabilities(
+                GraphNode {
+                    node_id: sid.clone(),
+                    program_id: prog.into(),
+                    kind: "sast_sink".into(),
+                    canonical_key: key.into(),
+                    scope_distance: 0,
+                    hop_depth: 2,
+                    metadata_json: "{}".into(),
+                },
+                GraphLayer::IronforgeSast,
+                &[CapabilityTag::AuthzDriftSink],
+            ));
+            assert!(g.set_node_remediation_effort(sid, 40));
+            assert!(g.add_edge_with_probability(
+                GraphEdge {
+                    src_node_id: choke.clone(),
+                    dst_node_id: sid.clone(),
+                    relation: "MAPS_TO_REPO".into(),
+                    weight_millis: 50,
+                },
+                0.85,
+            ));
+        }
+
+        for i in 0..4 {
+            let e = deterministic_node_id(prog, "finding", &format!("entry_{i}"));
+            assert!(g.add_node_with_capabilities(
+                GraphNode {
+                    node_id: e.clone(),
+                    program_id: prog.into(),
+                    kind: "finding".into(),
+                    canonical_key: format!("entry_{i}"),
+                    scope_distance: 0,
+                    hop_depth: 0,
+                    metadata_json: "{}".into(),
+                },
+                GraphLayer::ExternalAsm,
+                &[CapabilityTag::ExposedSourcemap],
+            ));
+            assert!(g.set_node_remediation_effort(&e, 25));
+            assert!(g.add_edge_with_probability(
+                GraphEdge {
+                    src_node_id: e,
+                    dst_node_id: choke.clone(),
+                    relation: "LINK".into(),
+                    weight_millis: 50,
+                },
+                0.70,
+            ));
+        }
+
+        let capped = ChokePointMinCutAnalyzer::with_config(MinCutConfig {
+            max_counterfactual_candidates: 3,
+            ..MinCutConfig::default()
+        });
+        let selected = capped.select_remediable_players(&g, prog);
+        assert_eq!(selected.len(), 3);
+        assert_eq!(
+            selected[0].0, choke,
+            "truncation must prioritize Dinic min-cut choke point first"
+        );
+
+        let full_plan = capped.analyze(&g, prog);
+        let plan_ids: BTreeSet<String> = full_plan
+            .choke_point_rankings
+            .iter()
+            .map(|r| r.node_id.clone())
+            .collect();
+        let selected_ids: BTreeSet<String> = selected.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            selected_ids, plan_ids,
+            "select_remediable_players must match analyze() candidate set exactly"
+        );
     }
 }

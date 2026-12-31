@@ -9,20 +9,26 @@
 //! - [`DeterministicFallbackBackend`][] — zero-weight, 0 MB RAM fail-safe backend so every small
 //!   pod runs cleanly with zero model weights mounted.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use lodestone_core::{build_feed_http_client, read_http_body_bounded, AiError, FeedHttpClient};
-use reqwest::Method;
+use lodestone_core::{
+    build_feed_http_client, read_http_body_bounded, AiError, FeedHttpClient, SecretRedactor,
+};
+use reqwest::{Method, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 /// Minimum model file size (`1 MiB`) required by [`AsmieCliBackend`] (`#14 §4`: rejects `308 KB` `demo_micro.asmie` stub).
 pub const MIN_REAL_MODEL_BYTES: u64 = 1_048_576;
 const MAX_BACKEND_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_BACKEND_STDERR_KEEP_BYTES: usize = 16 * 1024;
+const MAX_BACKEND_STDERR_DRAIN_BYTES: usize = 1024 * 1024;
 
 /// Decision hierarchy tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -261,7 +267,7 @@ pub async fn infer_structured<T: DeserializeOwned>(
         )
         .await?;
     let json_slice = extract_json_object(&raw.json_text)?;
-    let parsed: T = serde_json::from_str(json_slice).map_err(|e| {
+    let parsed: T = serde_json::from_str(json_slice.as_ref()).map_err(|e| {
         AiError::SchemaViolation(format!(
             "{} output failed strict schema validation for {}: {e}",
             backend.backend_name(),
@@ -276,10 +282,51 @@ pub async fn infer_structured<T: DeserializeOwned>(
     })
 }
 
-fn extract_json_object(raw: &str) -> Result<&str, AiError> {
-    let trimmed = raw.trim();
+/// Strips `<think>...</think>` reasoning blocks emitted by local reasoning SLMs before JSON
+/// extraction (fail-closed to EOF on any unclosed `<think` tag).
+fn strip_think_blocks(raw: &str) -> Cow<'_, str> {
+    let lower = raw.to_ascii_lowercase();
+    if !lower.contains("<think") {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0_usize;
+    while cursor < raw.len() {
+        let Some(rel_start) = lower[cursor..].find("<think") else {
+            out.push_str(&raw[cursor..]);
+            break;
+        };
+        let start = cursor + rel_start;
+        let after_tag = start + "<think".len();
+        let next_byte = lower.as_bytes().get(after_tag).copied();
+        if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            out.push_str(&raw[cursor..after_tag]);
+            cursor = after_tag;
+            continue;
+        }
+        out.push_str(&raw[cursor..start]);
+        let Some(rel_close) = lower[after_tag..].find("</think") else {
+            // Unclosed `<think>` tag: fail closed by dropping the remainder.
+            break;
+        };
+        let close_start = after_tag + rel_close;
+        if let Some(rel_gt) = lower[close_start..].find('>') {
+            cursor = close_start + rel_gt + 1;
+        } else {
+            break;
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn extract_json_object(raw: &str) -> Result<Cow<'_, str>, AiError> {
+    let stripped = strip_think_blocks(raw);
+    let trimmed = stripped.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        return Ok(trimmed);
+        return Ok(match stripped {
+            Cow::Borrowed(_) => Cow::Borrowed(raw.trim()),
+            Cow::Owned(_) => Cow::Owned(trimmed.to_owned()),
+        });
     }
     let start = trimmed.find('{').ok_or_else(|| {
         AiError::SchemaViolation("no JSON object opening brace found in backend output".into())
@@ -292,7 +339,7 @@ fn extract_json_object(raw: &str) -> Result<&str, AiError> {
             "malformed JSON object boundaries".into(),
         ));
     }
-    Ok(&trimmed[start..=end])
+    Ok(Cow::Owned(trimmed[start..=end].to_owned()))
 }
 
 // ============================================================================
@@ -411,38 +458,123 @@ impl StructuredLlmBackend for AsmieCliBackend {
     ) -> Result<LlmRawResponse, AiError> {
         Self::validate_paths(&self.binary_path, &self.model_path)?;
         let t0 = Instant::now();
-        let prompt = format!(
+        let raw_prompt = format!(
             "{system_prompt}\nReturn ONLY valid JSON conforming strictly to this schema:\n{schema_json}\n\n{fenced_untrusted}"
         );
-        let args = self.build_args(&prompt, max_tokens);
+        let (safe_prompt, _) = SecretRedactor::new().redact_str(&raw_prompt);
+        let args = self.build_args(&safe_prompt, max_tokens);
 
         let mut cmd = Command::new(&self.binary_path);
+        cmd.env_clear();
+        for key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let output = tokio::time::timeout(self.timeout, cmd.output())
-            .await
-            .map_err(|_| AiError::Transport("asmie-cli timed out".into()))?
+        let mut child = cmd
+            .spawn()
             .map_err(|e| AiError::Transport(format!("asmie-cli spawn failed: {e}")))?;
+        let mut stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| AiError::Transport("asmie-cli stdout pipe unavailable".into()))?;
+        let mut stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| AiError::Transport("asmie-cli stderr pipe unavailable".into()))?;
 
-        if !output.status.success() {
-            let err_tail = String::from_utf8_lossy(&output.stderr);
+        let run_result = tokio::time::timeout(self.timeout, async {
+            let read_stdout = async {
+                let mut out = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                loop {
+                    let n = stdout_pipe
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|e| AiError::Transport(format!("asmie-cli stdout read: {e}")))?;
+                    if n == 0 {
+                        break;
+                    }
+                    if out.len().saturating_add(n) > MAX_BACKEND_OUTPUT_BYTES {
+                        return Err(AiError::SchemaViolation(
+                            "asmie-cli stdout exceeded 256 KiB cap".into(),
+                        ));
+                    }
+                    out.extend_from_slice(&chunk[..n]);
+                }
+                Ok::<Vec<u8>, AiError>(out)
+            };
+
+            let read_stderr = async {
+                let mut kept = Vec::new();
+                let mut total = 0_usize;
+                let mut chunk = [0_u8; 4096];
+                loop {
+                    let n = stderr_pipe
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|e| AiError::Transport(format!("asmie-cli stderr read: {e}")))?;
+                    if n == 0 {
+                        break;
+                    }
+                    total = total.saturating_add(n);
+                    if total > MAX_BACKEND_STDERR_DRAIN_BYTES {
+                        return Err(AiError::Transport(
+                            "asmie-cli stderr exceeded 1 MiB cap".into(),
+                        ));
+                    }
+                    if kept.len() < MAX_BACKEND_STDERR_KEEP_BYTES {
+                        let take = (MAX_BACKEND_STDERR_KEEP_BYTES - kept.len()).min(n);
+                        kept.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                Ok::<Vec<u8>, AiError>(kept)
+            };
+
+            let (stdout_bytes, stderr_bytes) = tokio::try_join!(read_stdout, read_stderr)?;
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| AiError::Transport(format!("asmie-cli wait failed: {e}")))?;
+            Ok::<(Vec<u8>, Vec<u8>, std::process::ExitStatus), AiError>((
+                stdout_bytes,
+                stderr_bytes,
+                status,
+            ))
+        })
+        .await;
+
+        let (stdout_bytes, stderr_bytes, status) = match run_result {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(err)) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+                return Err(AiError::Transport("asmie-cli timed out".into()));
+            }
+        };
+
+        if !status.success() {
+            let err_raw = String::from_utf8_lossy(&stderr_bytes);
+            let (err_redacted, _) = SecretRedactor::new().redact_str(&err_raw);
             return Err(AiError::Transport(format!(
                 "asmie-cli exited {:?}: {}",
-                output.status.code(),
-                err_tail.chars().take(256).collect::<String>()
+                status.code(),
+                err_redacted.chars().take(256).collect::<String>()
             )));
         }
-        if output.stdout.len() > MAX_BACKEND_OUTPUT_BYTES {
-            return Err(AiError::SchemaViolation(
-                "asmie-cli stdout exceeded 256 KiB cap".into(),
-            ));
-        }
 
-        let stdout_str = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stdout_str = String::from_utf8_lossy(&stdout_bytes).into_owned();
         let json_text = unwrap_asmie_envelope(&stdout_str)?;
         let est_tokens = (json_text.len() / 4).max(1) as u32;
 
@@ -492,6 +624,19 @@ impl RedactedApiKey {
             .ok()
             .filter(|s| !s.is_empty())
     }
+
+    fn validate_header_token(&self) -> Result<(), AiError> {
+        if self
+            .bytes
+            .iter()
+            .any(|&b| !b.is_ascii() || b <= 0x20 || b == 0x7f)
+        {
+            return Err(AiError::BackendUnavailable(
+                "API key must contain strictly printable non-whitespace ASCII bytes".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for RedactedApiKey {
@@ -538,28 +683,90 @@ pub struct OpenAiCompatBackend {
     tier: AiTier,
     api_key: Option<RedactedApiKey>,
     client: FeedHttpClient,
+    redactor: SecretRedactor,
+}
+
+fn validate_openai_compat_base_url(raw: &str) -> Result<String, AiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(AiError::BackendUnavailable(
+            "OpenAI-compat base_url must not be empty or contain query, fragment, or control/whitespace bytes"
+                .into(),
+        ));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| AiError::BackendUnavailable(format!("invalid OpenAI-compat base_url: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AiError::BackendUnavailable(format!(
+            "unsupported OpenAI-compat scheme `{}`",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AiError::BackendUnavailable(
+            "OpenAI-compat base_url must not embed userinfo credentials".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(AiError::BackendUnavailable(
+            "OpenAI-compat base_url must not contain query or fragment components".into(),
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(AiError::BackendUnavailable(
+            "OpenAI-compat base_url must include a host".into(),
+        ));
+    }
+    let base = trimmed.trim_end_matches('/').to_owned();
+    if base.ends_with("/v1/chat/completions") {
+        Ok(base)
+    } else {
+        Ok(format!("{base}/v1/chat/completions"))
+    }
+}
+
+fn normalize_allowed_remote_host(raw: &str) -> Result<String, AiError> {
+    let norm = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if norm.is_empty()
+        || norm
+            .bytes()
+            .any(|b| !b.is_ascii() || b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@'))
+    {
+        return Err(AiError::BackendUnavailable(
+            "allowed_remote_host is empty or contains invalid characters after normalization".into(),
+        ));
+    }
+    Ok(norm)
 }
 
 impl OpenAiCompatBackend {
     /// Builds an [`OpenAiCompatBackend`] backed by a pinned [`FeedHttpClient`].
     ///
     /// # Errors
-    /// Returns [`AiError::BackendUnavailable`] if `base_url` violates loopback pinning or
-    /// remote opt-in rules.
+    /// Returns [`AiError::BackendUnavailable`] if `base_url` violates loopback pinning,
+    /// remote opt-in rules, URL hygiene (no query/fragment/userinfo), or API key byte hygiene.
     pub fn new(cfg: OpenAiCompatConfig) -> Result<Self, AiError> {
-        let trimmed = cfg.base_url.trim_end_matches('/').to_owned();
-        let endpoint_url = if trimmed.ends_with("/v1/chat/completions") {
-            trimmed
-        } else {
-            format!("{trimmed}/v1/chat/completions")
-        };
+        let endpoint_url = validate_openai_compat_base_url(&cfg.base_url)?;
+        if let Some(ref key) = cfg.api_key {
+            key.validate_header_token()?;
+        }
 
         let client = if cfg.allow_remote_tier3 {
-            let host = cfg.allowed_remote_host.ok_or_else(|| {
+            let raw_host = cfg.allowed_remote_host.as_deref().ok_or_else(|| {
                 AiError::BackendUnavailable(
                     "allow_remote_tier3 requires an explicit single allowed_remote_host".into(),
                 )
             })?;
+            let host = normalize_allowed_remote_host(raw_host)?;
             build_feed_http_client([host], cfg.timeout, "lodestone-ai/0.1", false)
                 .map_err(|e| AiError::BackendUnavailable(e.to_string()))?
         } else {
@@ -583,6 +790,7 @@ impl OpenAiCompatBackend {
             tier: cfg.tier,
             api_key: cfg.api_key,
             client,
+            redactor: SecretRedactor::new(),
         })
     }
 }
@@ -635,6 +843,11 @@ impl StructuredLlmBackend for OpenAiCompatBackend {
         max_tokens: u32,
     ) -> Result<LlmRawResponse, AiError> {
         let t0 = Instant::now();
+        let raw_system = format!(
+            "{system_prompt}\nRespond strictly with JSON matching schema:\n{schema_json}"
+        );
+        let (safe_system, _) = self.redactor.redact_str(&raw_system);
+        let (safe_user, _) = self.redactor.redact_str(fenced_untrusted);
         let body = serde_json::json!({
             "model": self.model,
             "temperature": 0.0,
@@ -643,11 +856,11 @@ impl StructuredLlmBackend for OpenAiCompatBackend {
             "messages": [
                 {
                     "role": "system",
-                    "content": format!("{system_prompt}\nRespond strictly with JSON matching schema:\n{schema_json}")
+                    "content": safe_system
                 },
                 {
                     "role": "user",
-                    "content": fenced_untrusted
+                    "content": safe_user
                 }
             ]
         });
@@ -831,10 +1044,15 @@ impl StructuredLlmBackend for DeterministicFallbackBackend {
                 // (target HTTP bodies/headers) to certify `exploitable_from_evidence_alone = true`.
                 // Only trusted system-plane oracle attestation outside untrusted fences counts.
                 let trusted_sys = strip_fenced_untrusted_blocks(system_prompt).to_ascii_lowercase();
-                let has_trusted_pos = trusted_sys.contains("trusted_oracle_positive_passes=3");
-                let has_trusted_neg =
-                    trusted_sys.contains("trusted_oracle_negative_control_rejected=true");
+                let trusted_no_rubric = strip_rubric_quotes(&trusted_sys);
+                let has_trusted_pos = has_valid_trusted_oracle_passes(&trusted_no_rubric);
+                let has_trusted_neg = has_delimited_marker(
+                    &trusted_no_rubric,
+                    "trusted_oracle_negative_control_rejected=true",
+                );
                 let exploitable = has_trusted_pos && has_trusted_neg;
+                let duplicate_suspect =
+                    has_delimited_marker(&trusted_no_rubric, "duplicate_prior_art");
                 serde_json::to_value(BlindCriticVerdict {
                     exploitable_from_evidence_alone: exploitable,
                     missing_proof: if exploitable {
@@ -842,7 +1060,7 @@ impl StructuredLlmBackend for DeterministicFallbackBackend {
                     } else {
                         vec!["blind_critic_requires_trusted_oracle_receipt_or_llm_review".into()]
                     },
-                    duplicate_suspect: trusted_sys.contains("duplicate_prior_art"),
+                    duplicate_suspect,
                     confidence: if exploitable { 0.85 } else { 0.50 },
                 })
             }
@@ -859,6 +1077,89 @@ impl StructuredLlmBackend for DeterministicFallbackBackend {
             latency_us: t0.elapsed().as_micros() as u64,
         })
     }
+}
+
+/// Strips backtick-quoted ``rubric `...` `` spans so user-supplied rubric text cannot spoof
+/// trusted system-plane markers (such as `duplicate_prior_art`).
+fn strip_rubric_quotes(input: &str) -> String {
+    const TAG: &str = "rubric `";
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0_usize;
+    while cursor < input.len() {
+        let Some(rel) = input[cursor..].find(TAG) else {
+            out.push_str(&input[cursor..]);
+            break;
+        };
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        let after = start + TAG.len();
+        let Some(end_rel) = input[after..].find('`') else {
+            // Unclosed rubric quote: drop remainder fail-closed.
+            break;
+        };
+        out.push_str("rubric ``");
+        cursor = after + end_rel + 1;
+    }
+    out
+}
+
+/// Checks that `needle` appears in `haystack` bounded on both sides by non-identifier delimiters.
+fn has_delimited_marker(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut offset = 0_usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let left_ok = start == 0 || {
+            let b = bytes[start - 1];
+            !b.is_ascii_alphanumeric() && b != b'_'
+        };
+        let right_ok = end == bytes.len() || {
+            let b = bytes[end];
+            !b.is_ascii_alphanumeric() && b != b'_'
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+/// Parses delimited integer passes after `trusted_oracle_positive_passes=` and requires
+/// `2..=10` (matching `OracleProofReceipt` invariants without matching `=30` or `=1`).
+fn has_valid_trusted_oracle_passes(trusted_sys: &str) -> bool {
+    const PREFIX: &str = "trusted_oracle_positive_passes=";
+    let bytes = trusted_sys.as_bytes();
+    let mut offset = 0_usize;
+    while let Some(rel) = trusted_sys[offset..].find(PREFIX) {
+        let start = offset + rel;
+        let left_ok = start == 0 || {
+            let b = bytes[start - 1];
+            !b.is_ascii_alphanumeric() && b != b'_'
+        };
+        let val_start = start + PREFIX.len();
+        if left_ok && val_start < bytes.len() {
+            let mut val_end = val_start;
+            while val_end < bytes.len() && bytes[val_end].is_ascii_digit() {
+                val_end += 1;
+            }
+            let right_ok = val_end > val_start
+                && (val_end == bytes.len() || {
+                    let b = bytes[val_end];
+                    !b.is_ascii_alphanumeric() && b != b'_'
+                });
+            if right_ok {
+                if let Ok(passes) = trusted_sys[val_start..val_end].parse::<u32>() {
+                    if (2..=10).contains(&passes) {
+                        return true;
+                    }
+                }
+            }
+        }
+        offset = start + 1;
+    }
+    false
 }
 
 /// Strips all `<untrusted_data ...>...</untrusted_data ...>` blocks (fail-closed to EOF on
@@ -1254,5 +1555,355 @@ mod tests {
         ));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn backends_security_hardening_and_coverage_matrix() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use axum::{extract::State, routing::post, Json, Router};
+        use parking_lot::Mutex;
+        use tokio::net::TcpListener;
+
+        // #273 #9: Blank/dot/whitespace/invalid allowed_remote_host MUST fail closed!
+        for bad_host in ["", "   ", ".", "...", "[]", "[.]", "host/path", "bad host"] {
+            let res = OpenAiCompatBackend::new(OpenAiCompatConfig {
+                base_url: "https://api.example.org".into(),
+                model: "m".into(),
+                tier: AiTier::Tier3DeepReview,
+                timeout: Duration::from_secs(3),
+                api_key: None,
+                allow_remote_tier3: true,
+                allowed_remote_host: Some(bad_host.into()),
+            });
+            assert!(res.is_err(), "expected rejection for host `{bad_host}`");
+        }
+        // Trimmed, trailing-dot, uppercase remote host normalizes and matches cleanly.
+        let norm_ok = OpenAiCompatBackend::new(OpenAiCompatConfig {
+            base_url: "https://api.example.org/v1/chat/completions".into(),
+            model: "m".into(),
+            tier: AiTier::Tier3DeepReview,
+            timeout: Duration::from_secs(3),
+            api_key: Some(RedactedApiKey::new("valid-ascii-token-123")),
+            allow_remote_tier3: true,
+            allowed_remote_host: Some("  API.EXAMPLE.ORG.  ".into()),
+        })
+        .expect("normalized remote host accepted");
+        assert_eq!(norm_ok.tier(), AiTier::Tier3DeepReview);
+        assert_eq!(norm_ok.backend_name(), "openai_compat");
+        assert!(norm_ok.is_available());
+
+        // #273 #28: OpenAiCompatConfig rejects query/fragment/userinfo/control URLs & invalid API keys.
+        for bad_url in [
+            "http://127.0.0.1:8080?k=1",
+            "http://127.0.0.1:8080#frag",
+            "http://user:pass@127.0.0.1:8080",
+            "ftp://127.0.0.1:8080",
+            "http://127.0.0.1:8080\r\nX-Injected: 1",
+            "   ",
+        ] {
+            let res = OpenAiCompatBackend::new(OpenAiCompatConfig {
+                base_url: bad_url.into(),
+                model: "m".into(),
+                tier: AiTier::Tier2MicroSlm,
+                timeout: Duration::from_secs(2),
+                api_key: None,
+                allow_remote_tier3: false,
+                allowed_remote_host: None,
+            });
+            assert!(res.is_err(), "expected bad URL rejection for `{bad_url}`");
+        }
+        for bad_key in [
+            "bad\r\nkey",
+            "bad key",
+            "bad\tkey",
+            "non-ascii-\u{00e9}",
+            "del\x7fchar",
+        ] {
+            let res = OpenAiCompatBackend::new(OpenAiCompatConfig {
+                base_url: "http://127.0.0.1:8080".into(),
+                model: "m".into(),
+                tier: AiTier::Tier2MicroSlm,
+                timeout: Duration::from_secs(2),
+                api_key: Some(RedactedApiKey::new(bad_key)),
+                allow_remote_tier3: false,
+                allowed_remote_host: None,
+            });
+            assert!(res.is_err(), "expected API key rejection for `{bad_key:?}`");
+        }
+
+        // #273 #10: OpenAiCompatBackend::infer_json_raw scrubs BOTH system and user prompts.
+        let captured: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let cap_clone = Arc::clone(&captured);
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(
+                    |State(store): State<Arc<Mutex<Option<serde_json::Value>>>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        *store.lock() = Some(body);
+                        Json(serde_json::json!({
+                            "choices": [{
+                                "message": {
+                                    "content": "<think>internal {not_json} reasoning</think>{\"verdict\":\"likely_tp\",\"evidence_gaps\":[],\"confidence\":0.91}"
+                                }
+                            }],
+                            "usage": { "total_tokens": 12 }
+                        }))
+                    },
+                ),
+            )
+            .with_state(cap_clone);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let synth_aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let synth_ghp = ["ghp", "1234567890abcdefghijklmnopqrstuvwxyz"].join("_");
+        let backend = OpenAiCompatBackend::new(OpenAiCompatConfig {
+            base_url: format!("http://127.0.0.1:{}", addr.port()),
+            model: "local-reasoner".into(),
+            tier: AiTier::Tier2MicroSlm,
+            timeout: Duration::from_secs(3),
+            api_key: Some(RedactedApiKey::new("local-bearer-ok")),
+            allow_remote_tier3: false,
+            allowed_remote_host: None,
+        })
+        .expect("loopback backend");
+        let resp: LlmJsonResponse<FalsePositiveVerdict> = infer_structured(
+            &backend,
+            StructuredTask::FalsePositiveFilter,
+            "{}",
+            &format!("system context key={synth_aws}"),
+            &format!("user payload token={synth_ghp}"),
+            64,
+        )
+        .await
+        .expect("stripped <think> and parsed JSON");
+        assert_eq!(resp.parsed.verdict, "likely_tp");
+        let sent_str = captured
+            .lock()
+            .as_ref()
+            .expect("captured request")
+            .to_string();
+        assert!(!sent_str.contains(&synth_aws), "system secret leaked: {sent_str}");
+        assert!(!sent_str.contains(&synth_ghp), "user secret leaked: {sent_str}");
+        server.abort();
+
+        // #268: <think> stripping & strip_fenced_untrusted_blocks edge cases.
+        assert_eq!(
+            extract_json_object("<think>ignore {bad}</think> {\"a\":1}")
+                .expect("think stripped")
+                .as_ref(),
+            "{\"a\":1}"
+        );
+        assert_eq!(
+            extract_json_object("<thinking_note>keep</thinking_note>{\"a\":1}")
+                .expect("non-think tag preserved")
+                .as_ref(),
+            "{\"a\":1}"
+        );
+        assert!(extract_json_object("<think>unclosed {\"a\":1}").is_err());
+        assert!(extract_json_object("<think>x</think").is_err());
+        assert_eq!(
+            strip_fenced_untrusted_blocks("ok <untrusted_data>body</untrusted_data"),
+            "ok "
+        );
+
+        // #273 #29: BlindDualPassCritic accepts passes 2..=10, rejects 0, 1, 11, 30, 3x, trueish.
+        let fb = DeterministicFallbackBackend::new();
+        assert_eq!(fb.tier(), AiTier::Tier0Deterministic);
+        assert_eq!(fb.backend_name(), "deterministic_fallback");
+        assert!(fb.is_available());
+        for valid_passes in [2_u32, 3, 4, 10] {
+            let sys = format!(
+                "trusted_oracle_positive_passes={valid_passes} trusted_oracle_negative_control_rejected=true"
+            );
+            let v: BlindCriticVerdict = infer_structured(
+                &fb,
+                StructuredTask::BlindDualPassCritic,
+                "{}",
+                &sys,
+                "diff",
+                64,
+            )
+            .await
+            .expect("critic")
+            .parsed;
+            assert!(
+                v.exploitable_from_evidence_alone,
+                "expected passes={valid_passes} to certify"
+            );
+        }
+        for invalid_sys in [
+            "trusted_oracle_positive_passes=0 trusted_oracle_negative_control_rejected=true",
+            "trusted_oracle_positive_passes=1 trusted_oracle_negative_control_rejected=true",
+            "trusted_oracle_positive_passes=11 trusted_oracle_negative_control_rejected=true",
+            "trusted_oracle_positive_passes=30 trusted_oracle_negative_control_rejected=true",
+            "trusted_oracle_positive_passes=3abc trusted_oracle_negative_control_rejected=true",
+            "trusted_oracle_positive_passes=3 trusted_oracle_negative_control_rejected=trueish",
+            "fake_trusted_oracle_positive_passes=3 trusted_oracle_negative_control_rejected=true",
+        ] {
+            let v: BlindCriticVerdict = infer_structured(
+                &fb,
+                StructuredTask::BlindDualPassCritic,
+                "{}",
+                invalid_sys,
+                "diff",
+                64,
+            )
+            .await
+            .expect("critic")
+            .parsed;
+            assert!(
+                !v.exploitable_from_evidence_alone,
+                "expected invalid sys `{invalid_sys}` to fail closed"
+            );
+        }
+
+        // #268 + #273 #28: validate_paths, trait metadata, unwrap_asmie_envelope, and bounded CLI reads.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_bin = dir.path().join("nope");
+        let real_model = dir.path().join("real.asmie");
+        std::fs::write(&real_model, vec![0_u8; 1_048_576]).expect("write model");
+        assert!(AsmieCliBackend::validate_paths(&missing_bin, &real_model).is_err());
+
+        let mock_bin = dir.path().join("mock-cli");
+        std::fs::write(&mock_bin, b"#!/bin/sh\nexit 0\n").expect("write bin");
+        assert!(AsmieCliBackend::validate_paths(&mock_bin, &dir.path().join("missing.asmie")).is_err());
+        assert!(AsmieCliBackend::validate_paths(&mock_bin, dir.path()).is_err());
+
+        let asmie = AsmieCliBackend::new(&mock_bin, &real_model, Duration::from_secs(2), 1)
+            .expect("asmie");
+        assert_eq!(asmie.tier(), AiTier::Tier2MicroSlm);
+        assert_eq!(asmie.backend_name(), "asmie_cli");
+        assert!(asmie.is_available());
+
+        assert_eq!(
+            unwrap_asmie_envelope(r#"{"response":"{\"ok\":true}"}"#).expect("response"),
+            "{\"ok\":true}"
+        );
+        assert_eq!(
+            unwrap_asmie_envelope(r#"{"output":"{\"ok\":1}"}"#).expect("output"),
+            "{\"ok\":1}"
+        );
+        assert_eq!(
+            unwrap_asmie_envelope(r#"{"generated_text":"{\"ok\":2}"}"#).expect("generated"),
+            "{\"ok\":2}"
+        );
+        assert_eq!(
+            unwrap_asmie_envelope(r#"{"plain":true}"#).expect("plain"),
+            r#"{"plain":true}"#
+        );
+        assert!(unwrap_asmie_envelope("not-json").is_err());
+
+        // Non-zero exit script.
+        let err_cli = dir.path().join("err-cli");
+        std::fs::write(&err_cli, "#!/bin/sh\necho 'boom failure' >&2\nexit 7\n").expect("err cli");
+        let mut p = std::fs::metadata(&err_cli).expect("meta").permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&err_cli, p).expect("chmod");
+        let err_backend =
+            AsmieCliBackend::new(&err_cli, &real_model, Duration::from_secs(3), 1).expect("err");
+        assert!(matches!(
+            err_backend
+                .infer_json_raw(StructuredTask::FalsePositiveFilter, "{}", "s", "u", 32)
+                .await,
+            Err(AiError::Transport(_))
+        ));
+
+        // Oversized stdout (> 256 KiB) bounded read fails closed without OOM.
+        let flood_out = dir.path().join("flood-out");
+        std::fs::write(
+            &flood_out,
+            "#!/bin/sh\ndd if=/dev/zero bs=4096 count=80 2>/dev/null | tr '\\0' 'a'\n",
+        )
+        .expect("flood out");
+        let mut p2 = std::fs::metadata(&flood_out).expect("meta").permissions();
+        p2.set_mode(0o755);
+        std::fs::set_permissions(&flood_out, p2).expect("chmod");
+        let flood_backend =
+            AsmieCliBackend::new(&flood_out, &real_model, Duration::from_secs(3), 1)
+                .expect("flood");
+        assert!(matches!(
+            flood_backend
+                .infer_json_raw(StructuredTask::FalsePositiveFilter, "{}", "s", "u", 32)
+                .await,
+            Err(AiError::SchemaViolation(_))
+        ));
+
+        // Oversized stderr (> 1 MiB) bounded read fails closed without OOM.
+        let flood_err = dir.path().join("flood-err");
+        std::fs::write(
+            &flood_err,
+            "#!/bin/sh\ndd if=/dev/zero bs=4096 count=280 2>/dev/null | tr '\\0' 'e' >&2\n",
+        )
+        .expect("flood err");
+        let mut p3 = std::fs::metadata(&flood_err).expect("meta").permissions();
+        p3.set_mode(0o755);
+        std::fs::set_permissions(&flood_err, p3).expect("chmod");
+        let flood_err_backend =
+            AsmieCliBackend::new(&flood_err, &real_model, Duration::from_secs(3), 1)
+                .expect("flood err");
+        assert!(matches!(
+            flood_err_backend
+                .infer_json_raw(StructuredTask::FalsePositiveFilter, "{}", "s", "u", 32)
+                .await,
+            Err(AiError::Transport(_))
+        ));
+
+        // #320 #26: AsmieCliBackend clears parent environment (no CARGO_* vars leaked) and scrubs prompt secrets!
+        let env_check_cli = dir.path().join("env-check-cli");
+        std::fs::write(
+            &env_check_cli,
+            "#!/bin/sh\nif env | grep -q '^CARGO_'; then echo 'LEAKED_ENV' >&2; exit 9; fi\nif printf '%s' \"$*\" | grep -q 'IOSFODNN7EXAMPLE'; then echo 'LEAKED_SECRET' >&2; exit 10; fi\nprintf '%s\\n' '{\"text\":\"{\\\"verdict\\\":\\\"needs_recheck\\\",\\\"evidence_gaps\\\":[],\\\"confidence\\\":0.5}\"}'\n",
+        )
+        .expect("write env check cli");
+        let mut p4 = std::fs::metadata(&env_check_cli).expect("meta").permissions();
+        p4.set_mode(0o755);
+        std::fs::set_permissions(&env_check_cli, p4).expect("chmod");
+        let env_backend =
+            AsmieCliBackend::new(&env_check_cli, &real_model, Duration::from_secs(3), 1)
+                .expect("env backend");
+        let env_resp: LlmJsonResponse<FalsePositiveVerdict> = infer_structured(
+            &env_backend,
+            StructuredTask::FalsePositiveFilter,
+            "{}",
+            &format!("sys {synth_aws}"),
+            &format!("user {synth_ghp}"),
+            32,
+        )
+        .await
+        .expect("env cleared and prompt scrubbed");
+        assert_eq!(env_resp.parsed.verdict, "needs_recheck");
+
+        // #320 #40: `duplicate_prior_art` requires exact delimited token OUTSIDE rubric quotes!
+        let dup_rubric: BlindCriticVerdict = infer_structured(
+            &fb,
+            StructuredTask::BlindDualPassCritic,
+            "{}",
+            "Evaluate against rubric `CWE-639 duplicate_prior_art` and not_duplicate_prior_art.",
+            "diff",
+            64,
+        )
+        .await
+        .expect("rubric dup")
+        .parsed;
+        assert!(!dup_rubric.duplicate_suspect);
+        let dup_trusted: BlindCriticVerdict = infer_structured(
+            &fb,
+            StructuredTask::BlindDualPassCritic,
+            "{}",
+            "Rubric `CWE-639`. Collision flag: duplicate_prior_art.",
+            "diff",
+            64,
+        )
+        .await
+        .expect("trusted dup")
+        .parsed;
+        assert!(dup_trusted.duplicate_suspect);
     }
 }

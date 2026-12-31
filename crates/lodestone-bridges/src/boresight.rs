@@ -1023,4 +1023,74 @@ mod tests {
         assert_eq!(resolved_dir, sibling_data);
         assert_eq!(resolved_db, sibling_db);
     }
+
+    #[test]
+    fn boresight_chaos_seeder_rejects_escape_non_file_gzip_cap_and_dirty_utf8() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let subs_dir = data_dir.join("subdomains");
+        std::fs::create_dir_all(&subs_dir).expect("mkdir subs");
+        let db_path = data_dir.join("boresight.db");
+
+        let seeder = BoresightChaosSeeder::new(&data_dir, &db_path).with_max_uncompressed_bytes(64);
+        assert_eq!(seeder.data_dir(), data_dir.as_path());
+        assert_eq!(seeder.db_path(), db_path.as_path());
+        assert!(matches!(
+            seeder.list_program_assets(),
+            Err(BridgeError::Unavailable(_))
+        ));
+
+        // 1. Non-regular file (directory named `dirhandle.txt.gz`) -> InvalidInput.
+        std::fs::create_dir_all(subs_dir.join("dirhandle.txt.gz")).expect("mkdir fake gz");
+        assert!(matches!(
+            seeder.seed_handle("dirhandle", None),
+            Err(BridgeError::InvalidInput(_))
+        ));
+
+        // 2. Symlink escaping subdomains dir -> InvalidInput.
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.txt.gz");
+            std::fs::write(&outside, b"x").expect("write outside");
+            std::os::unix::fs::symlink(&outside, subs_dir.join("escape.txt.gz"))
+                .expect("symlink");
+            assert!(matches!(
+                seeder.seed_handle("escape", None),
+                Err(BridgeError::InvalidInput(_))
+            ));
+        }
+
+        // 3. Uncompressed gzip cap exceeded -> CapExceeded.
+        let mut enc_big = GzEncoder::new(Vec::new(), Compression::fast());
+        enc_big
+            .write_all(b"a.acme.example\nb.acme.example\nc.acme.example\nd.acme.example\ne.acme.example\n")
+            .expect("write big");
+        std::fs::write(subs_dir.join("bigcap.txt.gz"), enc_big.finish().expect("fin"))
+            .expect("write bigcap");
+        assert!(matches!(
+            seeder.seed_handle("bigcap", None),
+            Err(BridgeError::CapExceeded(_))
+        ));
+
+        // 4. Invalid UTF-8 & blank lines are safely dropped while valid host is accepted.
+        let seeder_ok = BoresightChaosSeeder::new(&data_dir, &db_path);
+        let mut enc_dirty = GzEncoder::new(Vec::new(), Compression::fast());
+        enc_dirty
+            .write_all(b"\n\xff\xfeinvalid\napi.acme.example\nnot a host!\n")
+            .expect("write dirty");
+        std::fs::write(
+            subs_dir.join("dirty.txt.gz"),
+            enc_dirty.finish().expect("fin"),
+        )
+        .expect("write dirty gz");
+        let res = seeder_ok
+            .seed_handle("dirty", None)
+            .expect("seed dirty");
+        assert_eq!(res.accepted_count, 1);
+        assert_eq!(res.dirty_lines_dropped, 2);
+
+        // Exercise BoresightBridge Debug impl.
+        let bridge = BoresightBridge::from_root(tmp.path());
+        assert!(format!("{bridge:?}").contains("BoresightBridge"));
+    }
 }

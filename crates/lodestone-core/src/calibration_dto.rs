@@ -679,5 +679,28 @@ mod tests {
         assert_eq!(base, short_unclosed);
         assert_eq!(base, tiny_unclosed);
         assert_eq!(base, angle_tail);
+
+        // HTML5 `--!>` comment close (`L241-246`) & `<style>` raw text skipping & AuthProfile Debug (`L353-359`).
+        let with_html5_comment =
+            tag_skeleton_simhash64("<div><!-- html5 --!><style>.a{color:red}</style><span>ok</span></div>");
+        let with_style =
+            tag_skeleton_simhash64("<div><style>.b{color:blue}</style><span>ok</span></div>");
+        assert_eq!(with_html5_comment, with_style);
+        assert_ne!(tag_skeleton_simhash64("plain text fallback"), 0);
+        assert_ne!(tag_skeleton_simhash64(""), 0);
+
+        let mut hdrs = BTreeMap::new();
+        let secret_val = ["Bearer", "auth_profile_secret_99"].join(" ");
+        hdrs.insert("Authorization".to_owned(), Zeroizing::new(secret_val.clone()));
+        let prof = AuthProfile {
+            role_name: "user_a".into(),
+            headers: hdrs,
+            owner_canaries: vec!["canary-a".into()],
+        };
+        let dbg = format!("{prof:?}");
+        assert!(dbg.contains("AuthProfile"));
+        assert!(dbg.contains("Authorization"));
+        assert!(dbg.contains("owner_canary_count: 1"));
+        assert!(!dbg.contains(&secret_val));
     }
 }

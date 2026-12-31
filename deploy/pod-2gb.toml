@@ -53,3 +53,11 @@ cycle_interval_secs = 60
 pause_on_start = false
 # MUST remain false in production (loopback simulation is strictly for offline demos/tests)
 allow_loopback_sim = false
+# Authorized active ProjectDiscovery stages (fail-closed off by default; opt in via config or --authorized-active)
+enable_active_scanners = false
+active_scan_templates = []
+active_scan_tags = []
+active_scan_severities = ["medium", "high", "critical"]
+active_max_rps = 5.0
+active_crawl_depth = 2
+active_top_ports = 100

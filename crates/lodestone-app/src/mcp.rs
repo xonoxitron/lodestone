@@ -16,7 +16,7 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 use lodestone_core::{
     now_unix_secs, CapabilitySinkPolicy, FidesLabel, ScopeAction, ScopeCandidate, ScopeEvaluator,
-    SinkKind, StateStore,
+    SecretRedactor, SinkKind, StateStore,
 };
 use lodestone_evidence::{
     verify_evidence_bundle, verifying_key_from_hex, CollisionCandidate, LabeledFacet,
@@ -290,7 +290,7 @@ impl McpServer {
                         ),
                     ));
                 }
-                match self.dispatch_tool(name, &args).await {
+                match Box::pin(self.dispatch_tool(name, &args)).await {
                     Ok(structured) => {
                         let text = serde_json::to_string_pretty(&structured)
                             .unwrap_or_else(|_| "{}".into());
@@ -303,13 +303,16 @@ impl McpServer {
                             }),
                         ))
                     }
-                    Err(err) => Some(rpc_result(
-                        req_id,
-                        json!({
-                            "content": [{ "type": "text", "text": format!("error: {err}") }],
-                            "isError": true
-                        }),
-                    )),
+                    Err(err) => {
+                        let safe_err = SecretRedactor::new().scrub(&err.to_string());
+                        Some(rpc_result(
+                            req_id,
+                            json!({
+                                "content": [{ "type": "text", "text": format!("error: {safe_err}") }],
+                                "isError": true
+                            }),
+                        ))
+                    }
                 }
             }
             _ => Some(rpc_error(
@@ -377,21 +380,42 @@ impl McpServer {
     }
 
     fn is_forbidden_sensitive_path(&self, canonical_path: &Path) -> bool {
+        if let Ok(data_dir_canon) = std::fs::canonicalize(&self.daemon.config.data_dir) {
+            if canonical_path.starts_with(&data_dir_canon) {
+                return true;
+            }
+        }
         if let Ok(key_canon) = std::fs::canonicalize(self.daemon.config.signing_key_path()) {
             if canonical_path == key_canon {
                 return true;
             }
         }
-        if let Some(fname) = canonical_path.file_name().and_then(|s| s.to_str()) {
-            if fname.eq_ignore_ascii_case("lodestone-signing.key")
-                || fname.ends_with(".db")
-                || fname.ends_with(".db-wal")
-                || fname.ends_with(".db-shm")
-            {
-                return true;
-            }
-        }
-        false
+        let Some(fname) = canonical_path.file_name().and_then(|s| s.to_str()) else {
+            return true;
+        };
+        let lower = fname.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "lodestone-signing.key"
+                | "ui-session.csrf"
+                | "steering-state.json"
+                | "gatekeeper-ledger.json"
+        ) || [
+            ".sqlite",
+            ".sqlite3",
+            ".sqlite-wal",
+            ".sqlite-shm",
+            ".sqlite3-wal",
+            ".sqlite3-shm",
+            ".db",
+            ".db-wal",
+            ".db-shm",
+            ".key",
+            ".pem",
+            ".csrf",
+        ]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
     }
 
     async fn dispatch_tool(&self, name: &str, args: &Value) -> Result<Value> {
@@ -437,7 +461,20 @@ impl McpServer {
                 let ranked = self.daemon.rank_targets_enriched(limit).await?;
                 Ok(json!({ "count": ranked.len(), "rankings": ranked }))
             }
-            "scorecard" => Ok(serde_json::to_value(self.daemon.scorecard())?),
+            "scorecard" => {
+                let include_fdr = match args.get("fdr") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => bail!("`fdr` must be a boolean when provided"),
+                };
+                if include_fdr {
+                    Ok(serde_json::to_value(
+                        self.daemon.scorecard_with_fdr(None).await?,
+                    )?)
+                } else {
+                    Ok(serde_json::to_value(self.daemon.scorecard())?)
+                }
+            }
             "hypotheses_list" => {
                 let program_id = args.get("program_id").and_then(Value::as_str);
                 let limit = clamp_mcp_limit(args.get("limit").and_then(Value::as_u64), 50);
@@ -472,22 +509,36 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("missing `bundle_path` argument"))?;
                 let confined = self.resolve_confined_path(raw_path, true)?;
+                if let Some(ws_root) = self.workspace_canonical.as_ref() {
+                    let candidate = Path::new(raw_path);
+                    let joined = if candidate.is_absolute() {
+                        candidate.to_path_buf()
+                    } else {
+                        ws_root.join(candidate)
+                    };
+                    if let Ok(meta) = std::fs::symlink_metadata(&joined) {
+                        if meta.file_type().is_symlink() {
+                            bail!("`bundle_path` must not be a symlink");
+                        }
+                    }
+                }
                 if self.is_forbidden_sensitive_path(&confined) {
                     bail!("refusing to read sensitive daemon key or store file via MCP");
                 }
-                let meta = std::fs::symlink_metadata(&confined)?;
-                if !meta.file_type().is_file() {
-                    bail!("`bundle_path` must be a regular file");
-                }
-                let file = std::fs::File::open(&confined)?;
-                let mut raw_bytes = Vec::new();
-                file.take((MAX_MCP_FRAME_BYTES as u64) + 1)
-                    .read_to_end(&mut raw_bytes)?;
-                if raw_bytes.len() > MAX_MCP_FRAME_BYTES {
-                    bail!("evidence bundle exceeds {MAX_MCP_FRAME_BYTES} byte limit");
-                }
-                let content = String::from_utf8(raw_bytes)?;
-                let bundle: lodestone_core::EvidenceBundleV1 = serde_json::from_str(&content)?;
+                let content = crate::config::read_regular_file_utf8_bounded(
+                    &confined,
+                    MAX_MCP_FRAME_BYTES,
+                    "evidence bundle",
+                )
+                .map_err(|err| {
+                    if err.to_string().contains("not valid UTF-8") {
+                        anyhow::anyhow!("invalid EvidenceBundleV1 JSON payload")
+                    } else {
+                        err
+                    }
+                })?;
+                let bundle: lodestone_core::EvidenceBundleV1 = serde_json::from_str(&content)
+                    .map_err(|_| anyhow::anyhow!("invalid EvidenceBundleV1 JSON payload"))?;
                 let expected_pk = match args.get("expected_pubkey_hex").and_then(Value::as_str) {
                     Some(hex_str) if !hex_str.trim().is_empty() => {
                         Some(verifying_key_from_hex(hex_str)?)
@@ -619,12 +670,6 @@ impl McpServer {
                             }
                         }
                         let parsed: Vec<LabeledFacet> = serde_json::from_value(raw.clone())?;
-                        if parsed.len() > MAX_MCP_QUERY_LIMIT {
-                            bail!(
-                                "`facets` count {} exceeds MAX_MCP_QUERY_LIMIT ({MAX_MCP_QUERY_LIMIT})",
-                                parsed.len()
-                            );
-                        }
                         Some(parsed)
                     }
                 };
@@ -946,6 +991,16 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Opt
     Ok(Some(text))
 }
 
+fn is_lsp_header_line(trimmed: &str) -> bool {
+    let Some((key, _)) = trimmed.split_once(':') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 fn is_ndjson_candidate_line(trimmed: &str) -> bool {
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         return true;
@@ -953,8 +1008,29 @@ fn is_ndjson_candidate_line(trimmed: &str) -> bool {
     if serde_json::from_str::<Value>(trimmed).is_ok() {
         return true;
     }
-    // Only treat lines carrying an HTTP/LSP header separator (`Name: value`) as LSP headers.
-    !trimmed.contains(':')
+    // Only enter LSP header parsing mode when the line starts with a valid ASCII header token
+    // (`[A-Za-z0-9-]+`) followed immediately by `:` (e.g. `Content-Length: 42`).
+    !is_lsp_header_line(trimmed)
+}
+
+fn parse_lsp_header_line(h: &str, content_length: &mut Option<usize>) -> Result<()> {
+    if let Some((k, v)) = h.split_once(':') {
+        if k.trim().eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                bail!("duplicate Content-Length header rejected fail-closed");
+            }
+            let val = v.trim();
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("invalid Content-Length `{val}` (unsigned ASCII digits only)");
+            }
+            let parsed: usize = val.parse()?;
+            if parsed > MAX_MCP_FRAME_BYTES {
+                bail!("Content-Length {parsed} exceeds {MAX_MCP_FRAME_BYTES} limit");
+            }
+            *content_length = Some(parsed);
+        }
+    }
+    Ok(())
 }
 
 fn read_next_frame<R: BufRead>(reader: &mut R) -> Result<Option<(String, bool)>> {
@@ -962,14 +1038,12 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> Result<Option<(String, bool)>>
         let Some(line) = read_bounded_line(reader, MAX_MCP_FRAME_BYTES)? else {
             return Ok(None);
         };
-        let trimmed = line.trim();
+        let line_no_bom = line.trim_start_matches('\u{feff}');
+        let trimmed = line_no_bom.trim();
         if trimmed.is_empty() {
             continue;
         }
         if is_ndjson_candidate_line(trimmed) {
-            if trimmed.len() > MAX_MCP_FRAME_BYTES {
-                bail!("MCP NDJSON frame exceeds {MAX_MCP_FRAME_BYTES} byte limit");
-            }
             return Ok(Some((trimmed.to_owned(), false)));
         }
         // Parse LSP headers (`Content-Length: N`) with strict header line & count bounds.
@@ -977,10 +1051,10 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> Result<Option<(String, bool)>>
             bail!("MCP LSP header line exceeds {MAX_MCP_HEADER_LINE_BYTES} byte limit");
         }
         let mut content_length: Option<usize> = None;
-        let mut header_line = line;
+        let mut header_line = line_no_bom.to_owned();
         let mut header_count = 0_usize;
         loop {
-            let h = header_line.trim();
+            let h = header_line.trim_start_matches('\u{feff}').trim();
             if h.is_empty() {
                 break;
             }
@@ -988,22 +1062,7 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> Result<Option<(String, bool)>>
             if header_count > MAX_MCP_HEADER_LINES {
                 bail!("MCP LSP header count exceeds {MAX_MCP_HEADER_LINES} limit");
             }
-            if let Some((k, v)) = h.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("content-length") {
-                    if content_length.is_some() {
-                        bail!("duplicate Content-Length header rejected fail-closed");
-                    }
-                    let val = v.trim();
-                    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                        bail!("invalid Content-Length `{val}` (unsigned ASCII digits only)");
-                    }
-                    let parsed: usize = val.parse()?;
-                    if parsed > MAX_MCP_FRAME_BYTES {
-                        bail!("Content-Length {parsed} exceeds {MAX_MCP_FRAME_BYTES} limit");
-                    }
-                    content_length = Some(parsed);
-                }
-            }
+            parse_lsp_header_line(h, &mut content_length)?;
             let Some(next_line) = read_bounded_line(reader, MAX_MCP_HEADER_LINE_BYTES)? else {
                 return Ok(None);
             };
@@ -1064,24 +1123,22 @@ async fn read_next_frame_async<R: AsyncBufRead + Unpin>(
         let Some(line) = read_bounded_line_async(reader, MAX_MCP_FRAME_BYTES).await? else {
             return Ok(None);
         };
-        let trimmed = line.trim();
+        let line_no_bom = line.trim_start_matches('\u{feff}');
+        let trimmed = line_no_bom.trim();
         if trimmed.is_empty() {
             continue;
         }
         if is_ndjson_candidate_line(trimmed) {
-            if trimmed.len() > MAX_MCP_FRAME_BYTES {
-                bail!("MCP NDJSON frame exceeds {MAX_MCP_FRAME_BYTES} byte limit");
-            }
             return Ok(Some((trimmed.to_owned(), false)));
         }
         if line.len() > MAX_MCP_HEADER_LINE_BYTES {
             bail!("MCP LSP header line exceeds {MAX_MCP_HEADER_LINE_BYTES} byte limit");
         }
         let mut content_length: Option<usize> = None;
-        let mut header_line = line;
+        let mut header_line = line_no_bom.to_owned();
         let mut header_count = 0_usize;
         loop {
-            let h = header_line.trim();
+            let h = header_line.trim_start_matches('\u{feff}').trim();
             if h.is_empty() {
                 break;
             }
@@ -1089,22 +1146,7 @@ async fn read_next_frame_async<R: AsyncBufRead + Unpin>(
             if header_count > MAX_MCP_HEADER_LINES {
                 bail!("MCP LSP header count exceeds {MAX_MCP_HEADER_LINES} limit");
             }
-            if let Some((k, v)) = h.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("content-length") {
-                    if content_length.is_some() {
-                        bail!("duplicate Content-Length header rejected fail-closed");
-                    }
-                    let val = v.trim();
-                    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                        bail!("invalid Content-Length `{val}` (unsigned ASCII digits only)");
-                    }
-                    let parsed: usize = val.parse()?;
-                    if parsed > MAX_MCP_FRAME_BYTES {
-                        bail!("Content-Length {parsed} exceeds {MAX_MCP_FRAME_BYTES} limit");
-                    }
-                    content_length = Some(parsed);
-                }
-            }
+            parse_lsp_header_line(h, &mut content_length)?;
             let Some(next_line) =
                 read_bounded_line_async(reader, MAX_MCP_HEADER_LINE_BYTES).await?
             else {
@@ -1208,12 +1250,12 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 
 fn tool_definitions(profile: McpProfile) -> Vec<Value> {
     let mut tools = vec![
-        tool_spec("doctor", "Inspect all 16 PD binaries, 12 sibling security suite tools, cgroup watchdog, and CVD readiness.", true, json!({"type": "object", "properties": {}})),
+        tool_spec("doctor", "Inspect all 16 PD binaries, 11 sibling public security suite tools, cgroup watchdog, and CVD readiness.", true, json!({"type": "object", "properties": {}})),
         tool_spec("scope_list", "List active authorized bug bounty programs in SQLite store.", true, json!({"type": "object", "properties": {}})),
         tool_spec("scope_eval", "Evaluate a host, URL, or IP against the fail-closed CompiledScopeAst.", true, json!({"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}, "action": {"type": "string"}}})),
         tool_spec("chaos_status", "Show tracked Chaos public dataset programs, watermarks, and compressed hash counts.", true, json!({"type": "object", "properties": {}})),
         tool_spec("rank_targets", "Rank top targets with Tier-0 EV, contextual bandit, Whittle urgency, Rarity, Value-per-Step (VoS), and Collision assessments.", true, json!({"type": "object", "properties": {"limit": {"type": "integer"}}})),
-        tool_spec("scorecard", "Return LeJEPA/Venn-Abers Brier, BSS, ECE, STADS pod-hours saved, and auto-demotion status.", true, json!({"type": "object", "properties": {}})),
+        tool_spec("scorecard", "Return LeJEPA/Venn-Abers Brier, BSS, ECE, STADS pod-hours saved, and auto-demotion status (set `fdr: true` to include Frontier 6 fleet e-BH FDR certificate and Page e-CUSUM compliance stress).", true, json!({"type": "object", "properties": {"fdr": {"type": "boolean"}}})),
         tool_spec("hypotheses_list", "List tracked HypothesisLedger FSM nodes.", true, json!({"type": "object", "properties": {"program_id": {"type": "string"}, "limit": {"type": "integer"}}})),
         tool_spec("findings_list", "List secret-redacted corroborated/human-review findings with ChainGraph chains, Noisy-OR Bayesian risk, and Dinic min-cut analysis.", true, json!({"type": "object", "properties": {"program_id": {"type": "string"}, "limit": {"type": "integer"}, "oam": {"type": "boolean"}}})),
         tool_spec("verify_evidence", "Offline fail-closed verification of a sealed RFC 6962 Merkle v2 + Ed25519 evidence bundle.", true, json!({"type": "object", "required": ["bundle_path"], "properties": {"bundle_path": {"type": "string"}, "expected_pubkey_hex": {"type": "string"}}})),
@@ -1891,5 +1933,824 @@ mod tests {
         oversized.push(b'\n');
         let mut big_cursor = Cursor::new(oversized);
         assert!(read_next_frame(&mut big_cursor).is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_framing_async_and_sync_lsp_bom_malformed_and_error_bounds() {
+        use std::io::Cursor as StdCursor;
+        use tokio::io::BufReader as TokioBufReader;
+
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().join("data");
+        let daemon = DaemonState::open(cfg).await.expect("open");
+
+        // 1. Async multi-frame LSP stream (with Content-Type + BOM-prefixed Content-Length)
+        let f1 = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
+        let f2 = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let f3 = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+        let f4 = r#"{broken-lsp-json"#;
+        let lsp_stream = format!(
+            "\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}\
+             \u{feff}Content-Length: {}\r\n\r\n{}\
+             Content-Length: {}\r\n\r\n{}\
+             Content-Length: {}\r\n\r\n{}",
+            f1.len(),
+            f1,
+            f2.len(),
+            f2,
+            f3.len(),
+            f3,
+            f4.len(),
+            f4,
+        );
+        let mut srv = McpServer::new(daemon.clone(), McpProfile::Core, dir.path().to_path_buf());
+        let mut async_reader = TokioBufReader::new(lsp_stream.as_bytes());
+        let mut async_out = Vec::new();
+        srv.run_async_io(&mut async_reader, &mut async_out)
+            .await
+            .expect("run_async_io lsp");
+        let mut out_reader = TokioBufReader::new(async_out.as_slice());
+        let (r1_raw, r1_lsp) = read_next_frame_async(&mut out_reader)
+            .await
+            .unwrap()
+            .unwrap();
+        let (r2_raw, r2_lsp) = read_next_frame_async(&mut out_reader)
+            .await
+            .unwrap()
+            .unwrap();
+        let (r3_raw, r3_lsp) = read_next_frame_async(&mut out_reader)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r1_lsp && r2_lsp && r3_lsp);
+        assert!(read_next_frame_async(&mut out_reader)
+            .await
+            .unwrap()
+            .is_none());
+        let r1: Value = serde_json::from_str(&r1_raw).unwrap();
+        let r2: Value = serde_json::from_str(&r2_raw).unwrap();
+        let r3: Value = serde_json::from_str(&r3_raw).unwrap();
+        assert_eq!(r1["id"], 1);
+        assert_eq!(r1["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(r2["id"], 2);
+        assert_eq!(r2["result"], json!({}));
+        assert_eq!(r3["error"]["code"], -32700);
+
+        // 2. Async NDJSON: blank lines, BOM-prefixed valid NDJSON, BOM-prefixed malformed NDJSON,
+        //    and malformed colon NDJSON (`foo bar: baz`) MUST yield -32700 instead of aborting.
+        let ndjson_stream = concat!(
+            "\n",
+            "\u{feff}\n",
+            "\u{feff}{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"}\n",
+            "\u{feff}{broken:1\n",
+            "foo bar: baz\n",
+            ": leading-colon\n",
+            "Content-Length : 10\n",
+            "123\n",
+        );
+        let mut nd_reader = TokioBufReader::new(ndjson_stream.as_bytes());
+        let mut nd_out = Vec::new();
+        srv.run_async_io(&mut nd_reader, &mut nd_out)
+            .await
+            .expect("run_async_io ndjson");
+        let nd_lines: Vec<Value> = String::from_utf8(nd_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(nd_lines.len(), 6);
+        assert_eq!(nd_lines[0]["id"], 10);
+        assert_eq!(nd_lines[0]["result"], json!({}));
+        assert_eq!(nd_lines[1]["error"]["code"], -32700);
+        assert_eq!(nd_lines[2]["error"]["code"], -32700);
+        assert_eq!(nd_lines[3]["error"]["code"], -32700);
+        assert_eq!(nd_lines[4]["error"]["code"], -32700);
+        assert_eq!(nd_lines[5]["error"]["code"], -32600);
+
+        // 3. Sync `run_io` with NDJSON (BOM + malformed colon) and multi-frame LSP.
+        let mut sync_srv =
+            McpServer::new(daemon.clone(), McpProfile::Core, dir.path().to_path_buf());
+        let mut sync_nd_in = StdCursor::new(ndjson_stream.as_bytes());
+        let mut sync_nd_out = Vec::new();
+        sync_srv
+            .run_io(&mut sync_nd_in, &mut sync_nd_out)
+            .await
+            .expect("run_io ndjson");
+        let sync_nd_lines: Vec<Value> = String::from_utf8(sync_nd_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(sync_nd_lines.len(), 6);
+        assert_eq!(sync_nd_lines[0]["result"], json!({}));
+        assert_eq!(sync_nd_lines[1]["error"]["code"], -32700);
+        assert_eq!(sync_nd_lines[2]["error"]["code"], -32700);
+
+        let mut sync_lsp_in = StdCursor::new(lsp_stream.as_bytes());
+        let mut sync_lsp_out = Vec::new();
+        sync_srv
+            .run_io(&mut sync_lsp_in, &mut sync_lsp_out)
+            .await
+            .expect("run_io lsp");
+        let mut sync_out_cursor = StdCursor::new(sync_lsp_out);
+        let (sr1, sl1) = read_next_frame(&mut sync_out_cursor).unwrap().unwrap();
+        assert!(sl1);
+        assert_eq!(serde_json::from_str::<Value>(&sr1).unwrap()["id"], 1);
+
+        // 4. Direct error-bound tests on BOTH `read_next_frame_async` and `read_next_frame`:
+        let too_many_headers = {
+            let mut s = String::new();
+            for i in 0..=MAX_MCP_HEADER_LINES {
+                s.push_str(&format!("X-H-{i}: v\r\n"));
+            }
+            s.push_str("\r\n{}");
+            s.into_bytes()
+        };
+        let huge_header_line = format!(
+            "X-Long: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+            "a".repeat(MAX_MCP_HEADER_LINE_BYTES + 16)
+        )
+        .into_bytes();
+        let oversized_len = format!(
+            "Content-Length: {}\r\n\r\n{{}}",
+            MAX_MCP_FRAME_BYTES + 1
+        )
+        .into_bytes();
+        let oversized_ndjson = {
+            let mut v = vec![b'{'; MAX_MCP_FRAME_BYTES + 16];
+            v.push(b'\n');
+            v
+        };
+
+        let invalid_frames: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "duplicate Content-Length",
+                b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+            ),
+            ("oversized >16 MiB Content-Length", oversized_len),
+            (
+                "signed Content-Length",
+                b"Content-Length: +2\r\n\r\n{}".to_vec(),
+            ),
+            (
+                "empty Content-Length",
+                b"Content-Length:   \r\n\r\n{}".to_vec(),
+            ),
+            (
+                "non-digit Content-Length",
+                b"Content-Length: 12a\r\n\r\n{}".to_vec(),
+            ),
+            (
+                "missing Content-Length",
+                b"Content-Type: application/json\r\n\r\n{}".to_vec(),
+            ),
+            ("header count >32", too_many_headers),
+            ("header line >8 KiB", huge_header_line),
+            (
+                "truncated body EOF",
+                b"Content-Length: 10\r\n\r\n{\"a\":1}".to_vec(),
+            ),
+            (
+                "embedded NUL in body",
+                b"Content-Length: 5\r\n\r\n{\"a\0}".to_vec(),
+            ),
+            ("embedded NUL in line", b"{\"a\":\0}\n".to_vec()),
+            ("oversized NDJSON >16 MiB", oversized_ndjson),
+        ];
+
+        for (label, bytes) in invalid_frames {
+            let mut ar = TokioBufReader::new(bytes.as_slice());
+            assert!(
+                read_next_frame_async(&mut ar).await.is_err(),
+                "async framing must reject: {label}"
+            );
+            let mut sr = StdCursor::new(bytes.as_slice());
+            assert!(
+                read_next_frame(&mut sr).is_err(),
+                "sync framing must reject: {label}"
+            );
+        }
+
+        // EOF mid-headers cleanly returns Ok(None) for both sync and async.
+        let eof_headers = b"Content-Length: 2\r\n";
+        let mut ar_eof = TokioBufReader::new(eof_headers.as_slice());
+        assert!(read_next_frame_async(&mut ar_eof).await.unwrap().is_none());
+        let mut sr_eof = StdCursor::new(eof_headers.as_slice());
+        assert!(read_next_frame(&mut sr_eof).unwrap().is_none());
+
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn mcp_scorecard_fdr_chaos_sync_doctor_copy_and_all_dispatch_paths() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().join("data");
+        cfg.scope.enable_chaos_public = false;
+        let daemon = DaemonState::open(cfg).await.expect("open");
+        let now = now_unix_secs();
+
+        let prog = make_test_program(now);
+        let pid = prog.program_id.clone();
+        daemon
+            .store
+            .scope_snapshot_swap(prog, Vec::new(), Vec::new())
+            .await
+            .expect("swap");
+
+        let mut srv = McpServer::new(daemon.clone(), McpProfile::Full, dir.path().to_path_buf());
+        assert!(!srv.is_initialized());
+
+        // Exercise handle_message error & edge gates before initialize.
+        // Depth > 64 -> -32602
+        let mut deep = json!(1);
+        for _ in 0..=MAX_MCP_JSON_DEPTH {
+            deep = json!({"a": deep});
+        }
+        assert_eq!(
+            srv.handle_message(deep).await.unwrap()["error"]["code"],
+            -32602
+        );
+        // Non-object -> -32600
+        assert_eq!(
+            srv.handle_message(json!([])).await.unwrap()["error"]["code"],
+            -32600
+        );
+        // NUL in object key -> -32602
+        assert_eq!(
+            srv.handle_message(json!({"jsonrpc": "2.0", "id": 1, "bad\0k": 1}))
+                .await
+                .unwrap()["error"]["code"],
+            -32602
+        );
+        // Wrong jsonrpc -> -32600
+        assert_eq!(
+            srv.handle_message(json!({"jsonrpc": "1.0", "id": 1, "method": "ping"}))
+                .await
+                .unwrap()["error"]["code"],
+            -32600
+        );
+        // Null/bool id -> -32600
+        assert_eq!(
+            srv.handle_message(json!({"jsonrpc": "2.0", "id": null, "method": "ping"}))
+                .await
+                .unwrap()["error"]["code"],
+            -32600
+        );
+        // Missing/empty method -> -32600
+        assert_eq!(
+            srv.handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": ""}))
+                .await
+                .unwrap()["error"]["code"],
+            -32600
+        );
+        // Notifications return None (initialized, notifications/initialized, arbitrary no-id).
+        assert!(srv
+            .handle_message(json!({"jsonrpc": "2.0", "method": "initialized"}))
+            .await
+            .is_none());
+        assert!(srv
+            .handle_message(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await
+            .is_none());
+        assert!(srv
+            .handle_message(json!({"jsonrpc": "2.0", "method": "notifications/cancelled"}))
+            .await
+            .is_none());
+        // Ping works pre-init.
+        assert_eq!(
+            srv.handle_message(json!({"jsonrpc": "2.0", "id": "p", "method": "ping"}))
+                .await
+                .unwrap()["result"],
+            json!({})
+        );
+        // Unknown protocol version falls back to MCP_PROTOCOL_VERSION.
+        let init = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "1999-01-01"}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        assert!(srv.is_initialized());
+
+        // tools/list verifies #267 #9 (scorecard `fdr` bool) and #267 #10 (11 sibling public).
+        let tools_resp = srv
+            .handle_message(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+            .await
+            .unwrap();
+        let tools = tools_resp["result"]["tools"].as_array().unwrap();
+        let doctor_spec = tools.iter().find(|t| t["name"] == "doctor").unwrap();
+        let doctor_desc = doctor_spec["description"].as_str().unwrap();
+        assert!(doctor_desc.contains("11 sibling"));
+        assert!(!doctor_desc.contains("12 sibling"));
+
+        let scorecard_spec = tools.iter().find(|t| t["name"] == "scorecard").unwrap();
+        assert_eq!(
+            scorecard_spec["inputSchema"]["properties"]["fdr"]["type"],
+            "boolean"
+        );
+
+        // Missing tool name -> -32602; unknown JSON-RPC method -> -32601.
+        assert_eq!(
+            srv.handle_message(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {}}))
+                .await
+                .unwrap()["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            srv.handle_message(json!({"jsonrpc": "2.0", "id": 4, "method": "resources/list"}))
+                .await
+                .unwrap()["error"]["code"],
+            -32601
+        );
+
+        // #267 #9: scorecard with fdr=false, omitted, fdr=true, and invalid fdr type.
+        let sc_false = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "scorecard", "arguments": {"fdr": false}}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sc_false["result"]["isError"], false);
+        assert!(sc_false["result"]["structuredContent"]["brier_score"].is_number());
+        assert!(sc_false["result"]["structuredContent"].get("fdr_certificate").is_none());
+
+        let sc_fdr = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "scorecard", "arguments": {"fdr": true}}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sc_fdr["result"]["isError"], false);
+        let sc_fdr_body = &sc_fdr["result"]["structuredContent"];
+        assert!(sc_fdr_body["scorecard"]["brier_score"].is_number());
+        assert!(sc_fdr_body["fdr_certificate"].is_object());
+        assert!(sc_fdr_body["compliance_stress"].is_object());
+
+        let sc_bad = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "scorecard", "arguments": {"fdr": "yes"}}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sc_bad["result"]["isError"], true);
+
+        // #268: chaos_sync with enable_chaos_public = false & dry_run = true.
+        let chaos_resp = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {"name": "chaos_sync", "arguments": {"dry_run": true}}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(chaos_resp["result"]["isError"], false);
+        assert_eq!(chaos_resp["result"]["structuredContent"]["dry_run"], true);
+
+        // Exercise remaining read & action tools + argument validation branches.
+        for (tool, args) in [
+            ("doctor", json!({})),
+            ("scope_list", json!({})),
+            ("scope_eval", json!({"target": "http://api.mcp-demo.example/v1", "action": "passive"})),
+            ("scope_eval", json!({"target": "https://api.mcp-demo.example/v1", "action": "active_safe"})),
+            ("scope_eval", json!({"target": "1.2.3.4", "action": "authorized_auth_diff"})),
+            ("scope_eval", json!({"target": "api.mcp-demo.example", "action": "whitebox_repo"})),
+            ("chaos_status", json!({})),
+            ("rank_targets", json!({"limit": 10})),
+            ("hypotheses_list", json!({"program_id": pid, "limit": 10})),
+            ("findings_list", json!({"program_id": pid, "limit": 10, "oam": true})),
+            ("sync_status", json!({})),
+            ("alerts_list", json!({"severity": "warn", "program_id": "   "})),
+            ("alerts_list", json!({"severity": "info"})),
+            ("competition_race", json!({"program_id": pid})),
+            ("posture_drift", json!({"program_id": ""})),
+            ("blast_radius_scan", json!({"program_id": pid, "finding_class": "CWE-639", "facets": []})),
+            ("policy_matrix_audit", json!({"program_id": pid})),
+            ("chain_shapley_cluster", json!({"program_id": pid})),
+            ("scope_sync", json!({"offline_only": true})),
+            ("export_policy", json!({"program_id": pid, "out_dir": "pol-out"})),
+        ] {
+            let r = srv
+                .handle_message(json!({
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": {"name": tool, "arguments": args}
+                }))
+                .await
+                .unwrap();
+            assert_eq!(r["result"]["isError"], false, "tool `{tool}` failed: {r}");
+        }
+
+        // Validation error branches across tools.
+        let oversized_vec: Vec<Value> = (0..=MAX_MCP_QUERY_LIMIT).map(|_| json!({})).collect();
+        let oversized_inputs: Vec<TargetFootprintInput> = (0..=MAX_MCP_QUERY_LIMIT)
+            .map(|_| TargetFootprintInput::default())
+            .collect();
+        for (tool, args) in [
+            ("scope_eval", json!({})),
+            ("scope_eval", json!({"target": "api.mcp-demo.example", "action": "bogus"})),
+            ("verify_evidence", json!({})),
+            ("alerts_list", json!({"program_id": 123})),
+            ("footprint_batch", json!({"inputs": oversized_inputs})),
+            ("collision_check", json!({})),
+            ("collision_check", json!({"kind": "finding_key", "finding_key": "missing"})),
+            ("collision_check", json!({"finding_key": "   "})),
+            ("collision_check", json!({"hypothesis_id": "h1"})),
+            ("competition_race", json!({"program_id": 42})),
+            ("blast_radius_scan", json!({"facets": oversized_vec})),
+            ("export_policy", json!({"program_id": pid})),
+            ("prepare_cvd_draft", json!({"finding_key": "missing_fk", "out_dir": "cvd-out"})),
+            ("prepare_cvd_draft", json!({"finding_key": "missing_fk"})),
+            ("steer_program", json!({"reason": 123, "action": "pause_program"})),
+            ("steer_program", json!({"action": 123})),
+            ("steer_program", json!({})),
+        ] {
+            let r = srv
+                .handle_message(json!({
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "tools/call",
+                    "params": {"name": tool, "arguments": args}
+                }))
+                .await
+                .unwrap();
+            assert_eq!(r["result"]["isError"], true, "tool `{tool}` should error: {r}");
+        }
+
+        // Direct fallback arm in dispatch_tool.
+        assert!(srv.dispatch_tool("nonexistent_internal", &json!({})).await.is_err());
+
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn mcp_verify_evidence_denylist_static_parse_error_and_secret_scrubbing() {
+        use lodestone_evidence::{generate_signing_key, seal_evidence_bundle, RawEvidenceArtifact};
+
+        let workspace = tempdir().expect("workspace");
+        let outside = tempdir().expect("outside");
+        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
+        cfg.data_dir = workspace.path().join("data");
+        let daemon = DaemonState::open(cfg).await.expect("open");
+
+        let mut srv = McpServer::new(
+            daemon.clone(),
+            McpProfile::Core,
+            workspace.path().to_path_buf(),
+        );
+        let _ = srv
+            .handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+            .await;
+
+        // 1. Entire canonical `data_dir` is blocked (even benign-looking JSON inside `data_dir`).
+        std::fs::write(workspace.path().join("data/benign-inside-data.json"), "{}").unwrap();
+        std::fs::write(workspace.path().join("data/ui-session.csrf"), "secret").unwrap();
+        std::fs::write(workspace.path().join("data/steering-state.json"), "{}").unwrap();
+        std::fs::write(workspace.path().join("data/gatekeeper-ledger.json"), "{}").unwrap();
+
+        // 2. Case-insensitive sensitive filenames & extensions blocked even outside `data_dir`.
+        for fname in [
+            "LODESTONE-SIGNING.KEY",
+            "ui-session.csrf",
+            "UI-SESSION.CSRF",
+            "steering-state.json",
+            "STEERING-STATE.JSON",
+            "gatekeeper-ledger.json",
+            "GATEKEEPER-LEDGER.JSON",
+            "copy.DB",
+            "copy.DB-WAL",
+            "copy.DB-SHM",
+            "lower.db",
+            "lower.db-wal",
+            "lower.db-shm",
+            "store.sqlite",
+            "store.SQLITE3",
+            "store.sqlite-wal",
+            "store.sqlite-shm",
+            "store.sqlite3-wal",
+            "store.sqlite3-shm",
+            "tls.pem",
+            "TLS.PEM",
+            "signing.key",
+            "PRIV.KEY",
+            "session.csrf",
+            "CUSTOM.CSRF",
+        ] {
+            std::fs::write(workspace.path().join(fname), "{}").unwrap();
+        }
+        std::fs::create_dir_all(workspace.path().join("subdir")).unwrap();
+        let outside_file = outside.path().join("outside.json");
+        std::fs::write(&outside_file, "{}").unwrap();
+
+        for blocked_rel in [
+            "data/benign-inside-data.json",
+            "data/lodestone-signing.key",
+            "data/lodestone.db",
+            "data/ui-session.csrf",
+            "data/steering-state.json",
+            "data/gatekeeper-ledger.json",
+            "LODESTONE-SIGNING.KEY",
+            "ui-session.csrf",
+            "UI-SESSION.CSRF",
+            "steering-state.json",
+            "STEERING-STATE.JSON",
+            "gatekeeper-ledger.json",
+            "GATEKEEPER-LEDGER.JSON",
+            "copy.DB",
+            "copy.DB-WAL",
+            "copy.DB-SHM",
+            "lower.db",
+            "lower.db-wal",
+            "lower.db-shm",
+            "store.sqlite",
+            "store.SQLITE3",
+            "store.sqlite-wal",
+            "store.sqlite-shm",
+            "store.sqlite3-wal",
+            "store.sqlite3-shm",
+            "tls.pem",
+            "TLS.PEM",
+            "signing.key",
+            "PRIV.KEY",
+            "session.csrf",
+            "CUSTOM.CSRF",
+            "subdir",
+            "",
+            outside_file.to_str().unwrap(),
+        ] {
+            let resp = srv
+                .handle_message(json!({
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "tools/call",
+                    "params": {"name": "verify_evidence", "arguments": {"bundle_path": blocked_rel}}
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "verify_evidence MUST reject `{blocked_rel}`"
+            );
+        }
+
+        // 3. Malformed JSON containing synthetic runtime-assembled secrets MUST return static error
+        //    with ZERO secret echo (#273 #18).
+        let synth_gh = ["ghp", "1234567890abcdefghij1234567890abcd"].join("_");
+        let synth_aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let secret_payload = format!("\"{synth_gh}_{synth_aws}\"");
+        std::fs::write(workspace.path().join("bad-secret.json"), &secret_payload).unwrap();
+        let bad_json_resp = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {"name": "verify_evidence", "arguments": {"bundle_path": "bad-secret.json"}}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bad_json_resp["result"]["isError"], true);
+        let bad_txt = bad_json_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(bad_txt, "error: invalid EvidenceBundleV1 JSON payload");
+        assert!(!bad_txt.contains(&synth_gh));
+        assert!(!bad_txt.contains(&synth_aws));
+
+        // 4. Invalid UTF-8 file also returns static parse error.
+        std::fs::write(workspace.path().join("bad-utf8.json"), [0xff_u8, 0xfe, 0x80]).unwrap();
+        let bad_utf8_resp = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {"name": "verify_evidence", "arguments": {"bundle_path": "bad-utf8.json"}}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bad_utf8_resp["result"]["isError"], true);
+        assert_eq!(
+            bad_utf8_resp["result"]["content"][0]["text"].as_str().unwrap(),
+            "error: invalid EvidenceBundleV1 JSON payload"
+        );
+
+        // 5. General MCP tool error scrubbing in `handle_message` scrubs secrets from ANY tool error.
+        let scrub_resp = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "tools/call",
+                "params": {
+                    "name": "scope_eval",
+                    "arguments": {
+                        "target": "api.mcp-demo.example",
+                        "action": format!("invalid {synth_gh} {synth_aws}")
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(scrub_resp["result"]["isError"], true);
+        let scrub_txt = scrub_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!scrub_txt.contains(&synth_gh));
+        assert!(!scrub_txt.contains(&synth_aws));
+
+        // 6. Valid sealed bundle outside `data_dir` verifies cleanly (with & without pinned pubkey).
+        let now = now_unix_secs();
+        let finding = Finding {
+            finding_key: compute_finding_key("hackerone:mcp-demo", "https://api.mcp-demo.example/v1", "r1", "m1"),
+            program_id: "hackerone:mcp-demo".into(),
+            platform: Platform::HackerOne,
+            target_url: "https://api.mcp-demo.example/v1".into(),
+            rule_id: "r1".into(),
+            matcher_name: "m1".into(),
+            title: "Test".into(),
+            severity: FindingSeverity::Low,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some("CWE-200".into()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: None,
+            redacted_evidence: "ok".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: now,
+            last_seen_unix: now,
+        };
+        let sk = generate_signing_key();
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let bundle = seal_evidence_bundle(
+            &finding,
+            &[RawEvidenceArtifact {
+                name: "resp.txt".into(),
+                media_type: "text/plain".into(),
+                content: "HTTP/1.1 200 OK".into(),
+            }],
+            &sk,
+        )
+        .expect("seal");
+        let valid_bundle = workspace.path().join("valid-bundle.json");
+        std::fs::write(&valid_bundle, serde_json::to_vec(&bundle).unwrap()).unwrap();
+        let ok_resp = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 34,
+                "method": "tools/call",
+                "params": {
+                    "name": "verify_evidence",
+                    "arguments": {
+                        "bundle_path": valid_bundle.to_str().unwrap(),
+                        "expected_pubkey_hex": pk_hex
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ok_resp["result"]["isError"], false);
+        assert_eq!(ok_resp["result"]["structuredContent"]["pinned_pubkey_verified"], true);
+
+        let ok_no_pin = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 35,
+                "method": "tools/call",
+                "params": {
+                    "name": "verify_evidence",
+                    "arguments": {"bundle_path": "valid-bundle.json"}
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ok_no_pin["result"]["isError"], false);
+
+        // 7. Non-canonicalizable workspace root fails closed.
+        let bad_ws = McpServer::new(
+            daemon.clone(),
+            McpProfile::Core,
+            workspace.path().join("does-not-exist-root"),
+        );
+        assert!(bad_ws.resolve_confined_path("valid-bundle.json", true).is_err());
+
+        // 8. Oversized bundle (> 16 MiB) is rejected fail-closed.
+        let huge_path = workspace.path().join("huge.json");
+        let huge_file = std::fs::File::create(&huge_path).unwrap();
+        huge_file.set_len((MAX_MCP_FRAME_BYTES as u64) + 16).unwrap();
+        drop(huge_file);
+        let huge_resp = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 36,
+                "method": "tools/call",
+                "params": {"name": "verify_evidence", "arguments": {"bundle_path": "huge.json"}}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(huge_resp["result"]["isError"], true);
+
+        // 9. Workspace-internal symlinks and FIFOs are rejected fail-closed without blocking.
+        #[cfg(unix)]
+        {
+            let sym_inside = workspace.path().join("sym-bundle.json");
+            std::os::unix::fs::symlink(&valid_bundle, &sym_inside).unwrap();
+            let sym_resp = srv
+                .handle_message(json!({
+                    "jsonrpc": "2.0",
+                    "id": 37,
+                    "method": "tools/call",
+                    "params": {"name": "verify_evidence", "arguments": {"bundle_path": "sym-bundle.json"}}
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                sym_resp["result"]["isError"], true,
+                "verify_evidence must reject symlinks even inside workspace"
+            );
+
+            let fifo_path = workspace.path().join("fifo-bundle.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success());
+            let fifo_resp = srv
+                .handle_message(json!({
+                    "jsonrpc": "2.0",
+                    "id": 38,
+                    "method": "tools/call",
+                    "params": {"name": "verify_evidence", "arguments": {"bundle_path": "fifo-bundle.json"}}
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                fifo_resp["result"]["isError"], true,
+                "verify_evidence must reject FIFOs immediately without hanging"
+            );
+        }
+
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+        use serde_json::{json, Map, Value};
+
+        use super::{contains_nul_byte, json_exceeds_depth};
+
+        proptest! {
+            #[test]
+            fn proptest_json_exceeds_depth_exact_boundary(
+                depth in 0usize..=80,
+                max_depth in 0usize..=80,
+                use_array in any::<bool>(),
+            ) {
+                let mut v = json!("leaf");
+                for i in 0..depth {
+                    if use_array || i % 2 == 0 {
+                        v = Value::Array(vec![v]);
+                    } else {
+                        let mut m = Map::new();
+                        m.insert("k".to_owned(), v);
+                        v = Value::Object(m);
+                    }
+                }
+                prop_assert_eq!(json_exceeds_depth(&v, max_depth), depth > max_depth);
+            }
+
+            #[test]
+            fn proptest_contains_nul_byte_invariants(
+                clean_k in "[a-zA-Z0-9_-]{1,16}",
+                clean_v in "[^\\x00]{0,32}",
+                inject_in_key in any::<bool>(),
+            ) {
+                let mut clean_map = Map::new();
+                clean_map.insert(clean_k.clone(), Value::Array(vec![Value::String(clean_v.clone())]));
+                let clean_root = Value::Object(clean_map);
+                prop_assert!(!contains_nul_byte(&clean_root));
+
+                let mut dirty_map = Map::new();
+                if inject_in_key {
+                    dirty_map.insert(format!("{clean_k}\0x"), Value::String(clean_v));
+                } else {
+                    dirty_map.insert(clean_k, Value::Array(vec![Value::String(format!("{clean_v}\0"))]));
+                }
+                let dirty_root = Value::Object(dirty_map);
+                prop_assert!(contains_nul_byte(&dirty_root));
+            }
+        }
     }
 }

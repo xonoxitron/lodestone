@@ -10,7 +10,7 @@
 //! - Stops when `n_probes >= n_min(s)` and either `VoI / delta_c < tau_stop * lambda_best_alt`
 //!   or `consecutive_zero_novelty >= 6`, tracking cumulative `pod_hours_saved`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,9 @@ use crate::ev::{sanitize_nonneg, sanitize_range};
 
 /// Bounded per-`(asset, stage)` species sketch capacity (`~2 KiB`).
 pub const MAX_SPECIES_SLOTS: usize = 128;
+
+/// Maximum number of concurrent `(asset, stage)` stopping streams tracked in memory.
+pub const MAX_STOPPING_STREAMS: usize = 16_384;
 
 /// Number of 64-bit words in the fixed 256-byte 2-bit overflow counting sketch (`1,024` counters).
 const OVERFLOW_WORDS: usize = 32;
@@ -253,11 +256,15 @@ impl Default for StoppingConfig {
 
 /// Tracks STADS species-discovery estimators across active `(asset, stage)` streams and
 /// computes Pandora's Box stopping verdicts plus cumulative `pod_hours_saved`.
+///
+/// Enforces bounded FIFO caps (`16_384`) on both `sketches` and `stopped_streams`.
 #[derive(Debug, Clone, Default)]
 pub struct OptimalStoppingTracker {
     config: StoppingConfig,
     sketches: BTreeMap<StoppingKey, StoppingSketchState>,
+    sketch_order: VecDeque<StoppingKey>,
     stopped_streams: BTreeSet<StoppingKey>,
+    stopped_order: VecDeque<StoppingKey>,
     cumulative_saved_pod_secs: f64,
     total_early_stops: u64,
 }
@@ -269,14 +276,68 @@ impl OptimalStoppingTracker {
         Self {
             config,
             sketches: BTreeMap::new(),
+            sketch_order: VecDeque::new(),
             stopped_streams: BTreeSet::new(),
+            stopped_order: VecDeque::new(),
             cumulative_saved_pod_secs: 0.0,
             total_early_stops: 0,
         }
     }
 
+    fn ensure_sketch_capacity(&mut self, incoming: &StoppingKey) {
+        if self.sketches.contains_key(incoming) {
+            return;
+        }
+        while self.sketches.len() >= MAX_STOPPING_STREAMS {
+            if let Some(old) = self.sketch_order.pop_front() {
+                self.sketches.remove(&old);
+                self.stopped_streams.remove(&old);
+            } else if let Some(first) = self.sketches.keys().next().cloned() {
+                self.sketches.remove(&first);
+                self.stopped_streams.remove(&first);
+            } else {
+                break;
+            }
+        }
+        self.sketch_order.push_back(incoming.clone());
+    }
+
+    fn mark_stream_stopped(&mut self, key: &StoppingKey) -> bool {
+        if self.stopped_streams.contains(key) {
+            return false;
+        }
+        while self.stopped_streams.len() >= MAX_STOPPING_STREAMS {
+            if let Some(old) = self.stopped_order.pop_front() {
+                self.stopped_streams.remove(&old);
+            } else if let Some(first) = self.stopped_streams.iter().next().cloned() {
+                self.stopped_streams.remove(&first);
+            } else {
+                break;
+            }
+        }
+        if self.stopped_order.len() > MAX_STOPPING_STREAMS.saturating_mul(2) {
+            let active = &self.stopped_streams;
+            self.stopped_order.retain(|k| active.contains(k));
+        }
+        self.stopped_order.push_back(key.clone());
+        self.stopped_streams.insert(key.clone())
+    }
+
+    /// Returns the number of tracked `(asset, stage)` sketches currently retained in memory.
+    #[must_use]
+    pub fn tracked_sketch_count(&self) -> usize {
+        self.sketches.len()
+    }
+
+    /// Returns the number of currently stopped stream keys retained in memory.
+    #[must_use]
+    pub fn stopped_stream_count(&self) -> usize {
+        self.stopped_streams.len()
+    }
+
     /// Records a probe outcome into the `(asset, stage)` STADS sketch, returning `true` if novel.
     pub fn record_probe(&mut self, key: &StoppingKey, species_key: u64) -> bool {
+        self.ensure_sketch_capacity(key);
         let is_novel = self
             .sketches
             .entry(key.clone())
@@ -292,6 +353,7 @@ impl OptimalStoppingTracker {
     /// Restores a previously persisted [`StoppingSketchState`] from `stage_watermarks`.
     pub fn restore_sketch(&mut self, key: StoppingKey, state: StoppingSketchState) {
         self.stopped_streams.remove(&key);
+        self.ensure_sketch_capacity(&key);
         self.sketches.insert(key, state);
     }
 
@@ -328,9 +390,13 @@ impl OptimalStoppingTracker {
         lambda_best_alt_usd_per_ps: f64,
         remaining_planned_probes: u64,
     ) -> StoppingDecision {
+        self.ensure_sketch_capacity(key);
         let sketch = self.sketches.entry(key.clone()).or_default();
         let p_new = sketch.good_turing_p_new();
         let coverage_hat = sketch.coverage_hat();
+        let sketch_f1 = sketch.f1;
+        let sketch_n_probes = sketch.n_probes;
+        let sketch_zero_nov = sketch.consecutive_zero_novelty;
 
         let v_clean = sanitize_nonneg(v_prog, 0.0).min(1e12);
         let dc = sanitize_range(delta_c_pod_sec, 1e-6, 1e6, 0.5);
@@ -344,7 +410,7 @@ impl OptimalStoppingTracker {
         );
 
         let residual_gap = (1.0 - coverage_hat)
-            .max(if sketch.f1 > 0 { p_new } else { 0.0 })
+            .max(if sketch_f1 > 0 { p_new } else { 0.0 })
             .clamp(0.0, 1.0);
         let residual_factor = residual_gap.sqrt();
         let voi = v_clean * p_new * p_vuln * residual_factor;
@@ -355,7 +421,7 @@ impl OptimalStoppingTracker {
         };
 
         let n_min = self.config.min_probes_per_stage[key.stage.index()];
-        if sketch.n_probes < n_min {
+        if sketch_n_probes < n_min {
             return StoppingDecision::Continue {
                 coverage_hat,
                 p_new,
@@ -363,8 +429,7 @@ impl OptimalStoppingTracker {
             };
         }
 
-        let zero_nov_stop =
-            sketch.consecutive_zero_novelty >= self.config.max_consecutive_zero_novelty;
+        let zero_nov_stop = sketch_zero_nov >= self.config.max_consecutive_zero_novelty;
         let voi_stop = lambda_alt > 0.0 && voi_per_pod_sec < tau_stop * lambda_alt;
 
         if zero_nov_stop || voi_stop {
@@ -373,7 +438,7 @@ impl OptimalStoppingTracker {
             } else {
                 "voi_below_shadow_price".to_string()
             };
-            let saved_pod_secs = if self.stopped_streams.insert(key.clone()) {
+            let saved_pod_secs = if self.mark_stream_stopped(key) {
                 let raw_saved = (remaining_planned_probes as f64) * dc;
                 let bounded_saved = sanitize_range(raw_saved, 0.0, 1e12, 0.0);
                 self.cumulative_saved_pod_secs += bounded_saved;
@@ -700,5 +765,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tracker_enforces_bounded_16384_fifo_caps_on_sketches_and_stopped_streams() {
+        let mut tracker = OptimalStoppingTracker::default();
+        let static_sp = behavioral_species_key(200, "text/html", 0x1111, "/");
+        for i in 0..(MAX_STOPPING_STREAMS + 64) {
+            let key = StoppingKey::new(format!("host-{i}.example"), Stage::CrawlAndArtifactDiff);
+            tracker.record_probe(&key, static_sp);
+        }
+        assert_eq!(tracker.tracked_sketch_count(), MAX_STOPPING_STREAMS);
+        assert!(tracker
+            .get_sketch(&StoppingKey::new("host-0.example", Stage::CrawlAndArtifactDiff))
+            .is_none());
+        assert!(tracker
+            .get_sketch(&StoppingKey::new(
+                format!("host-{}.example", MAX_STOPPING_STREAMS + 63),
+                Stage::CrawlAndArtifactDiff
+            ))
+            .is_some());
+
+        // Trigger early stops across more than MAX_STOPPING_STREAMS distinct keys -> bounded!
+        let mut tracker2 = OptimalStoppingTracker::new(StoppingConfig {
+            min_probes_per_stage: [1; 8],
+            max_consecutive_zero_novelty: 1,
+            ..StoppingConfig::default()
+        });
+        for i in 0..(MAX_STOPPING_STREAMS + 32) {
+            let key = StoppingKey::new(format!("stop-{i}.example"), Stage::CrawlAndArtifactDiff);
+            tracker2.record_probe(&key, static_sp);
+            tracker2.record_probe(&key, static_sp);
+            let _ = tracker2.evaluate(&key, 100.0, 1.0, 5.0, 10);
+        }
+        assert_eq!(tracker2.tracked_sketch_count(), MAX_STOPPING_STREAMS);
+        assert!(tracker2.stopped_stream_count() <= MAX_STOPPING_STREAMS);
     }
 }

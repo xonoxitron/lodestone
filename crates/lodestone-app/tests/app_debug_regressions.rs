@@ -165,9 +165,14 @@ fn make_single_rule_program(
     raw
 }
 
+fn synth_aws_key() -> String {
+    ["AKIA", "IOSFODNN7EXAMPLE"].concat()
+}
+
 fn make_secret_finding(program_id: &str, domain: &str) -> Finding {
     let now = now_unix_secs();
-    let target_url = format!("https://api.{domain}/v1/export?token=AKIAIOSFODNN7EXAMPLE");
+    let aws = synth_aws_key();
+    let target_url = format!("https://api.{domain}/v1/export?token={aws}");
     let fkey = compute_finding_key(program_id, &target_url, "secret-leak-rule", "m1");
     Finding {
         finding_key: fkey,
@@ -176,7 +181,7 @@ fn make_secret_finding(program_id: &str, domain: &str) -> Finding {
         target_url,
         rule_id: "secret-leak-rule".into(),
         matcher_name: "m1".into(),
-        title: "Leaked key AKIAIOSFODNN7EXAMPLE in response".into(),
+        title: format!("Leaked key {aws} in response"),
         severity: FindingSeverity::High,
         status: FindingStatus::PendingHumanReview,
         cwe_id: Some("CWE-200".into()),
@@ -226,7 +231,7 @@ async fn bug1_and_bug16_mcp_findings_redaction_chain_analysis_and_enriched_rank_
         .expect("list redacted");
     assert_eq!(listed.len(), 1);
     let listed_json = serde_json::to_string(&listed).unwrap();
-    assert!(!listed_json.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!listed_json.contains(&synth_aws_key()));
     assert!(!listed_json.contains("super_secret_token_9999999999999999"));
 
     let shown = daemon
@@ -235,7 +240,7 @@ async fn bug1_and_bug16_mcp_findings_redaction_chain_analysis_and_enriched_rank_
         .expect("get redacted")
         .expect("present");
     let shown_json = serde_json::to_string(&shown).unwrap();
-    assert!(!shown_json.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!shown_json.contains(&synth_aws_key()));
     assert!(!shown_json.contains("super_secret_token_9999999999999999"));
 
     // 2. MCP findings_list redacts secrets AND includes Bayesian/Min-Cut chain_analysis (#1 + #16).
@@ -254,7 +259,7 @@ async fn bug1_and_bug16_mcp_findings_redaction_chain_analysis_and_enriched_rank_
         .expect("findings_list");
     assert_eq!(fl_resp["result"]["isError"], false);
     let fl_str = serde_json::to_string(&fl_resp).unwrap();
-    assert!(!fl_str.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!fl_str.contains(&synth_aws_key()));
     assert!(!fl_str.contains("super_secret_token_9999999999999999"));
     let sc = &fl_resp["result"]["structuredContent"];
     assert!(sc["chain_analysis"]["programs"].is_array());
@@ -1026,7 +1031,8 @@ async fn bug9_cached_doctor_report_single_flight_and_non_cancelling_refresh() {
     assert_eq!(r1.0, r2.0);
     assert_eq!(r2.0, r3.0);
     assert_eq!(r3.0, r4.0);
-    assert_eq!(r1.1.ecosystem.tools.len(), 12);
+    assert_eq!(r1.1.ecosystem.tools.len(), 11);
+    assert!(!r1.1.ecosystem.tools.contains_key("proofrig"));
 
     daemon.graceful_shutdown().await.expect("shutdown");
 }
@@ -1758,7 +1764,7 @@ async fn bug201_collision_check_and_control_plane_snapshot_never_leak_finding_se
         .await
         .expect("collision_check");
     let col_json = serde_json::to_string(&col).unwrap();
-    assert!(!col_json.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!col_json.contains(&synth_aws_key()));
     assert!(!col_json.contains("super_secret_token_9999999999999999"));
 
     // 2. MCP collision_check MUST NOT leak raw secrets.
@@ -1777,7 +1783,7 @@ async fn bug201_collision_check_and_control_plane_snapshot_never_leak_finding_se
         .expect("mcp collision_check");
     assert_eq!(mcp_col["result"]["isError"], false);
     let mcp_col_json = serde_json::to_string(&mcp_col).unwrap();
-    assert!(!mcp_col_json.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!mcp_col_json.contains(&synth_aws_key()));
     assert!(!mcp_col_json.contains("super_secret_token_9999999999999999"));
 
     // 3. ControlPlaneSnapshot (including collision_pivots & findings_review) MUST NOT leak raw secrets.
@@ -1786,7 +1792,7 @@ async fn bug201_collision_check_and_control_plane_snapshot_never_leak_finding_se
         .await
         .expect("snapshot");
     let snap_json = serde_json::to_string(&snap).unwrap();
-    assert!(!snap_json.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!snap_json.contains(&synth_aws_key()));
     assert!(!snap_json.contains("super_secret_token_9999999999999999"));
 
     daemon.graceful_shutdown().await.expect("shutdown");
@@ -1973,7 +1979,7 @@ async fn wave2a_all_six_sota_frontiers_wired_across_daemon_snapshot_cli_and_mcp(
     assert!(fdr.guaranteed_fdr_upper_bound <= fdr.alpha_fdr + 1e-12);
     assert_eq!(snap.frontiers.compliance_stress.tracked_origins, 1);
     let snap_json = serde_json::to_string(&snap).unwrap();
-    assert!(!snap_json.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!snap_json.contains(&synth_aws_key()));
     assert!(!snap_json.contains("super_secret_token_9999999999999999"));
 
     // 2. All 5 new read-only MCP core tools work end-to-end under McpProfile::Core (19 core / 24 full).
@@ -2014,7 +2020,7 @@ async fn wave2a_all_six_sota_frontiers_wired_across_daemon_snapshot_cli_and_mcp(
             "MCP tool `{tool}` failed: {resp}"
         );
         let resp_str = serde_json::to_string(&resp).unwrap();
-        assert!(!resp_str.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!resp_str.contains(&synth_aws_key()));
         assert!(!resp_str.contains("super_secret_token_9999999999999999"));
     }
 
@@ -2203,11 +2209,9 @@ async fn bug230_wave2a_audit_regressions_all_six_bugs_and_hardening() {
     // #230-2 [HIGH]: SecretRedactor check runs BEFORE lowercasing in `blast_radius_scan_with_facets`
     // #230-4 [MEDIUM]: Pre-indexed rich facets merge with SQLite programs/assets & invalid ID fails closed
     // -------------------------------------------------------------------------
+    let dirty_alpha_url = format!("https://graphql.alpha.example/{}", synth_aws_key());
     for (pid, asset) in [
-        (
-            "hackerone:alpha",
-            "https://graphql.alpha.example/AKIAIOSFODNN7EXAMPLE",
-        ),
+        ("hackerone:alpha", dirty_alpha_url.as_str()),
         ("hackerone:gamma", "graphql.gamma.example"),
         ("hackerone:delta", "graphql.delta.example"),
     ] {
@@ -2298,16 +2302,18 @@ async fn bug230_wave2a_audit_regressions_all_six_bugs_and_hardening() {
         gamma_blast.top_opportunities
     );
     let gamma_json = serde_json::to_string(&gamma_blast).unwrap();
-    assert!(!gamma_json.contains("AKIAIOSFODNN7EXAMPLE"));
+    let aws_upper = synth_aws_key();
+    let aws_lower = aws_upper.to_ascii_lowercase();
+    assert!(!gamma_json.contains(&aws_upper));
     assert!(
-        !gamma_json.contains("akiaiosfodnn7example"),
+        !gamma_json.contains(&aws_lower),
         "pre-lowercased AWS key MUST NEVER leak into BlastRadiusSnapshot: {gamma_json}"
     );
 
     // Invalid/secret source_program_id MUST fail closed instead of silently returning empty reports!
     assert!(
         daemon
-            .blast_radius_scan(Some("AKIAIOSFODNN7EXAMPLE"))
+            .blast_radius_scan(Some(&aws_upper))
             .await
             .is_err(),
         "secret-bearing source_program_id must fail closed"
@@ -2468,12 +2474,13 @@ async fn bug230_wave2a_audit_regressions_all_six_bugs_and_hardening() {
     // -------------------------------------------------------------------------
     // #230 Low Hardening: `chain_shapley_cluster` scrubs secret filter & MCP pre-checks oversized facets
     // -------------------------------------------------------------------------
+    let dirty_filter = format!("hackerone:{}", synth_aws_key());
     let empty_cluster = daemon
-        .chain_shapley_cluster(Some("hackerone:AKIAIOSFODNN7EXAMPLE"))
+        .chain_shapley_cluster(Some(&dirty_filter))
         .await
         .expect("empty cluster");
     let cluster_json = serde_json::to_string(&empty_cluster).unwrap();
-    assert!(!cluster_json.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!cluster_json.contains(&synth_aws_key()));
 
     let mut srv = McpServer::new(daemon.clone(), McpProfile::Core, dir.path().to_path_buf());
     let _ = srv

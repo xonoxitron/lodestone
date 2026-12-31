@@ -36,7 +36,8 @@ use lodestone_scope::{
     CompiledScopeAst, DiscloseIoConnector, FeedFetchResult, FeedFetchState,
     HackenProofDirectConnector, HackerOneDirectConnector, ImmunefiDirectConnector,
     IntigritiDirectConnector, LocalFixtureConnector, ScopeConnector, ScopeGovError,
-    SecurityTxtFetcher, YesWeHackDirectConnector, MAX_SEEN_HASHES_DECOMPRESSED_BYTES,
+    SecurityTxtFetcher, YesWeHackDirectConnector, MAX_CHAOS_SUBDOMAIN_EVENTS_PER_PROGRAM,
+    MAX_SEEN_HASHES_DECOMPRESSED_BYTES,
 };
 use proptest::prelude::*;
 use tempfile::TempDir;
@@ -2307,4 +2308,1432 @@ async fn immunefi_direct_connector_keeps_payout_table_low_ordered_when_max_bount
             );
         }
     }
+}
+
+#[test]
+fn scope_connect_target_trait_idna_wildcard_url_inactive_ip_and_whatwg_hygiene() {
+    // Active program includes *.example.com, *.xn--mnchen-3ya.de, https://onlypath.example/v2,
+    // 203.0.113.10, 2606:4700::/32.
+    let active_prog = build_program(
+        "hackerone:active_connect",
+        Platform::HackerOne,
+        vec![
+            ("*.example.com", None, true),
+            ("xn--mnchen-3ya.de", None, true),
+            ("https://onlypath.example/v2", None, false),
+            ("203.0.113.10", None, false),
+            ("203.0.113.20", None, false),
+            ("2606:4700::/32", None, false),
+        ],
+        vec![
+            ("https://*.example.com/admin", None),
+            ("https://api.example.com/internal", None),
+            ("https://203.0.113.10/admin", None),
+            ("https://203.0.113.20/", None),
+            ("2606:4700:dead::/48", None),
+        ],
+    );
+    // Inactive program carries an exclusion for punycode münchen.de/admin & wildcard URL.
+    let mut inactive_prog = build_program(
+        "hackerone:inactive_excl",
+        Platform::HackerOne,
+        vec![("inactive-only.example", None, false)],
+        vec![("https://xn--mnchen-3ya.de/admin", None)],
+    );
+    inactive_prog.active = false;
+    finalize_program_record(&mut inactive_prog).expect("finalize inactive");
+
+    let ast = CompiledScopeAst::from_programs(&[active_prog, inactive_prog]);
+    let eval: &dyn ScopeEvaluator = &ast;
+
+    // 1. `#273 #2`: ScopeEvaluator::evaluate_connect_target blocks wildcard-URL exclusions across ALL ports.
+    assert!(matches!(
+        eval.evaluate_connect_target("api.example.com", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(matches!(
+        eval.evaluate_connect_target("api.example.com", 8443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+
+    // 2. `#273 #2`: IDNA punycode normalization + inactive-program exclusion blocks `CONNECT münchen.de:443`.
+    assert!(matches!(
+        eval.evaluate_connect_target("münchen.de", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(matches!(
+        eval.evaluate_connect_target("inactive-only.example", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::PolicyDisallowed { .. }
+        }
+    ));
+
+    // 3. `#273 #2` & `#267 #2`: path-restricted UrlPrefix-only host denied on CONNECT AND ActiveSafe Host.
+    assert!(matches!(
+        eval.evaluate_connect_target("onlypath.example", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::PolicyDisallowed { .. }
+        }
+    ));
+    assert!(matches!(
+        eval.evaluate(
+            &ScopeCandidate::Host {
+                host: "onlypath.example".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::PolicyDisallowed { .. }
+        }
+    ));
+    assert!(matches!(
+        eval.evaluate(
+            &ScopeCandidate::Host {
+                host: "onlypath.example".into()
+            },
+            ScopeAction::AuthorizedAuthDiff
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::PolicyDisallowed { .. }
+        }
+    ));
+    // Passive host discovery and full in-prefix URL remain allowed; sibling path denied.
+    assert!(eval
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "onlypath.example".into()
+            },
+            ScopeAction::Passive
+        )
+        .is_allowed());
+    assert!(eval
+        .evaluate(
+            &ScopeCandidate::Url {
+                url: "https://onlypath.example/v2/items".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    assert!(matches!(
+        eval.evaluate(
+            &ScopeCandidate::Url {
+                url: "https://onlypath.example/v1/admin".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::NotInScope
+        }
+    ));
+
+    // 4. `#267 #1`: port-unspecified URL exclusion denies non-default ports (:8443, :8080).
+    assert!(matches!(
+        eval.evaluate(
+            &ScopeCandidate::Url {
+                url: "https://api.example.com:8443/internal/secret".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(matches!(
+        eval.evaluate(
+            &ScopeCandidate::Url {
+                url: "http://api.example.com:8080/internal".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    // Non-excluded path on non-default port under wildcard include still allowed.
+    assert!(eval
+        .evaluate(
+            &ScopeCandidate::Url {
+                url: "https://other.example.com:8443/public".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+
+    // 5. IPv4 & IPv6 literal CONNECT evaluation (path-excluded IP, root-excluded IP, IPv6 CIDR radix trie).
+    assert!(matches!(
+        eval.evaluate_connect_target("203.0.113.10", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(matches!(
+        eval.evaluate_connect_target("203.0.113.20", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(eval
+        .evaluate_connect_target("[2606:4700::1]", 443, ScopeAction::ActiveSafe)
+        .is_allowed());
+    assert!(matches!(
+        eval.evaluate_connect_target("[2606:4700:dead::1]", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(matches!(
+        eval.evaluate_connect_target("[::1]", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::HardBlockedInfra { .. }
+        }
+    ));
+    assert!(matches!(
+        eval.evaluate_connect_target("api.example.com", 0, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::MalformedCandidate { .. }
+        }
+    ));
+    assert!(matches!(
+        eval.evaluate_connect_target("fe80::1%eth0", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::MalformedCandidate { .. }
+        }
+    ));
+    assert!(matches!(
+        eval.evaluate_connect_target("bad host", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::MalformedCandidate { .. }
+        }
+    ));
+
+    // 6. IPv6 CIDR radix-trie direct Ip, Url, evaluate_ip, find_overlapping_cidr_exclusion & ASN expansion.
+    let v6_ok: IpAddr = "2606:4700::42".parse().expect("v6");
+    let v6_ex: IpAddr = "2606:4700:dead::42".parse().expect("v6");
+    assert!(eval
+        .evaluate(&ScopeCandidate::Ip { ip: v6_ok }, ScopeAction::ActiveSafe)
+        .is_allowed());
+    assert!(matches!(
+        eval.evaluate(&ScopeCandidate::Ip { ip: v6_ex }, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(eval
+        .evaluate(
+            &ScopeCandidate::Url {
+                url: "https://[2606:4700::42]/health".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    assert!(matches!(
+        eval.evaluate(
+            &ScopeCandidate::Url {
+                url: "https://[2606:4700:dead::42]/health".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(eval.evaluate_ip(v6_ok, ScopeAction::ActiveSafe).is_allowed());
+    assert!(matches!(
+        eval.evaluate_ip(v6_ex, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(ast
+        .find_overlapping_cidr_exclusion("2606:4700:dead::/64".parse().expect("net"))
+        .is_some());
+    assert!(ast
+        .find_overlapping_cidr_exclusion("2606:4700::/32".parse().expect("net"))
+        .is_some());
+    assert!(ast
+        .find_overlapping_cidr_exclusion("2606:4700:beef::/48".parse().expect("net"))
+        .is_none());
+
+    let (acc, rej) = lodestone_scope::validate_asn_cidr_expansion(
+        &[
+            "2606:4700:beef::/48".parse().expect("ok v6"),
+            "2606:4700::/40".parse().expect("too wide v6"),
+            "fd00::/48".parse().expect("ula v6"),
+            "2606:4700:dead::/48".parse().expect("excl v6"),
+        ],
+        &ast,
+        ScopeAction::ActiveSafe,
+    );
+    assert_eq!(acc.len(), 1);
+    assert_eq!(rej.len(), 3);
+
+    // 7. `#273 #6`: WHATWG missing-slash and triple-slash URL bypasses rejected fail-closed.
+    for bad in [
+        "https:onlypath.example/v2/ok",
+        "https:/onlypath.example/v2/ok",
+        "https:@onlypath.example/v2/ok",
+        "https:///@onlypath.example/v2/ok",
+        "https:///onlypath.example/v2/ok",
+        "ftp://onlypath.example/v2/ok",
+    ] {
+        assert!(
+            matches!(
+                eval.evaluate(
+                    &ScopeCandidate::Url {
+                        url: bad.to_owned()
+                    },
+                    ScopeAction::ActiveSafe
+                ),
+                ScopeDecision::Deny {
+                    reason: ScopeDenyReason::MalformedCandidate { .. }
+                }
+            ),
+            "expected MalformedCandidate for `{bad}`"
+        );
+        let parsed = canonicalize_scope_identifier(bad, None, false, false, true, true, None, None);
+        assert!(
+            matches!(parsed.kind, AssetKind::UnsupportedManual { .. }),
+            "expected UnsupportedManual for `{bad}`, got {:?}",
+            parsed.kind
+        );
+    }
+}
+
+#[test]
+fn caplock_and_lazarus_exporters_fix_path_restricted_fqdn_ip_exclusion_and_ipv6_brackets() {
+    let prog = build_program(
+        "hackerone:exporter_hardening",
+        Platform::HackerOne,
+        vec![
+            ("https://onlypath.example/v2", None, false),
+            ("203.0.113.10", None, false),
+            ("203.0.113.11", None, false),
+            ("2606:4700::1", None, false),
+            ("AS13335", Some("asn"), false),
+            ("203.0.114.0/24", None, false),
+            ("repo:github.com/acme/allowed", Some("source_code"), false),
+            ("repo:github.com/acme/excluded", Some("source_code"), false),
+            ("apex-clean.example", None, false),
+        ],
+        vec![
+            ("https://203.0.113.10/admin", None),
+            ("repo:github.com/acme/excluded", Some("source_code")),
+        ],
+    );
+
+    let cleared = vec![
+        "onlypath.example".to_owned(),
+        "2606:4700::1".to_owned(),
+        "[2606:4700::1]".to_owned(),
+        "203.0.113.11".to_owned(),
+        "apex-clean.example".to_owned(),
+        "".to_owned(),
+    ];
+
+    let cap = export_caplock_toml(
+        &prog,
+        &cleared,
+        PodProfile::Standard4Gb.budget(),
+        &CaplockExportOptions::default(),
+    )
+    .expect("caplock");
+
+    // 1. Path-restricted `onlypath.example` MUST NOT be widened to root URL or allow_domains!
+    assert!(!cap.allow_domains.iter().any(|d| d == "onlypath.example"));
+    assert!(!cap
+        .forward_allowlist
+        .iter()
+        .any(|u| u == "https://onlypath.example"));
+    // Exact path-restricted URL prefix IS still exported cleanly.
+    assert!(cap
+        .forward_allowlist
+        .iter()
+        .any(|u| u == "https://onlypath.example/v2"));
+
+    // 2. Path-excluded IP `203.0.113.10` omitted from allow_domains; clean `203.0.113.11` present.
+    assert!(!cap.allow_domains.iter().any(|d| d == "203.0.113.10"));
+    assert!(cap.allow_domains.iter().any(|d| d == "203.0.113.11"));
+
+    // 3. IPv6 literal in `cleared_fqdns` is properly bracketed in `forward_allowlist`.
+    assert!(cap
+        .forward_allowlist
+        .iter()
+        .any(|u| u == "https://[2606:4700::1]"));
+    assert!(!cap
+        .forward_allowlist
+        .iter()
+        .any(|u| u == "https://2606:4700::1"));
+    assert!(cap
+        .warnings
+        .iter()
+        .any(|w| w.contains("AS13335") || w.contains("203.0.114.0/24")));
+
+    // 4. Strict apex isolation = false allows clean apex & cleared FQDN in allow_domains.
+    let relaxed = export_caplock_toml(
+        &prog,
+        &["apex-clean.example".to_owned()],
+        PodProfile::Standard4Gb.budget(),
+        &CaplockExportOptions {
+            strict_apex_isolation: false,
+            ..CaplockExportOptions::default()
+        },
+    )
+    .expect("relaxed caplock");
+    assert!(relaxed
+        .allow_domains
+        .iter()
+        .any(|d| d == "apex-clean.example"));
+
+    // 5. L.A.Z.A.R.U.S. export withholds path-excluded IP, emits clean IP/CIDR/repo, warns on ASN.
+    let laz = export_lazarus_allow_txt(&prog, None, 1_767_054_000).expect("lazarus");
+    let pos_lines: Vec<&str> = laz
+        .allow_txt
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
+        .collect();
+    assert!(!pos_lines.contains(&"203.0.113.10"));
+    assert!(pos_lines.contains(&"203.0.113.11"));
+    assert!(pos_lines.contains(&"203.0.114.0/24"));
+    assert!(pos_lines.contains(&"repo:github.com/acme/allowed"));
+    assert!(!pos_lines.contains(&"repo:github.com/acme/excluded"));
+    assert!(laz.allow_txt.contains("!203.0.113.10"));
+    assert!(laz.warnings.iter().any(|w| w.contains("AS13335")));
+}
+
+#[tokio::test]
+async fn chaos_sync_caps_per_program_delta_events_at_10k_with_overflow_summary() {
+    let total_subs = MAX_CHAOS_SUBDOMAIN_EVENTS_PER_PROGRAM + 50;
+    let mut txt = String::with_capacity(total_subs * 28);
+    for i in 0..total_subs {
+        txt.push_str(&format!("sub{i:05}.bigcorp.example\n"));
+    }
+    let zip_payload = make_zip(&[("bigcorp.txt", txt.as_bytes())]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let zip_url = format!("http://127.0.0.1:{}/bigcorp.zip", addr.port());
+    let zip_bytes_shared = Arc::new(zip_payload);
+    let app = Router::new().route(
+        "/bigcorp.zip",
+        get({
+            let data = Arc::clone(&zip_bytes_shared);
+            move || {
+                let d = Arc::clone(&data);
+                async move { ([(header::ETAG, "\"etag-big-1\"")], (*d).clone()) }
+            }
+        }),
+    );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let conn = ChaosPublicDatasetConnector::with_loopback_test_base(
+        &format!("http://127.0.0.1:{}", addr.port()),
+        Duration::from_secs(10),
+    )
+    .expect("chaos connector");
+
+    let prog = build_program(
+        "hackerone:bigcorp",
+        Platform::HackerOne,
+        vec![("*.bigcorp.example", None, false)],
+        vec![],
+    );
+    let ast = CompiledScopeAst::from_program(&prog);
+    let mut tracked = BTreeMap::new();
+    tracked.insert(prog.program_id.clone(), (&prog, &ast));
+    let mut watermarks = BTreeMap::new();
+
+    let entries = vec![ChaosIndexEntry {
+        name: "BigCorp".into(),
+        program_url: "https://hackerone.com/bigcorp".into(),
+        url: zip_url,
+        count: total_subs as u64,
+        change: total_subs as i64,
+        is_new: true,
+        platform: "hackerone".into(),
+        bounty: true,
+        swag: false,
+        last_updated: "2026-12-30T12:00:00Z".into(),
+    }];
+
+    let (events, stats) = conn
+        .sync_tracked_programs(
+            &entries,
+            &tracked,
+            &mut watermarks,
+            PodProfile::Small2Gb.budget(),
+            1_767_054_000,
+        )
+        .await
+        .expect("sync ok");
+    srv.abort();
+
+    let sub_events = events
+        .iter()
+        .filter(|e| e.kind == DeltaEventKind::SubdomainNewlyResolved)
+        .count();
+    assert_eq!(sub_events, MAX_CHAOS_SUBDOMAIN_EVENTS_PER_PROGRAM);
+    assert_eq!(
+        stats.new_subdomains_emitted,
+        MAX_CHAOS_SUBDOMAIN_EVENTS_PER_PROGRAM as u64
+    );
+
+    let overflow_ev = events
+        .iter()
+        .find(|e| e.canonical_key == "hackerone:bigcorp:overflow")
+        .expect("overflow summary event emitted");
+    let detail: serde_json::Value =
+        serde_json::from_str(&overflow_ev.detail_json).expect("valid json");
+    assert_eq!(detail["overflow"], true);
+    assert_eq!(
+        detail["emitted_subdomains"],
+        MAX_CHAOS_SUBDOMAIN_EVENTS_PER_PROGRAM as u64
+    );
+    assert_eq!(detail["omitted_subdomains"], 50);
+    assert_eq!(detail["total_new_subdomains"], total_subs as u64);
+
+    // ALL 10,050 hashes were persisted into the watermark zblob so next sync emits 0 duplicates!
+    let wm = watermarks.get("hackerone:bigcorp").expect("watermark");
+    let decoded = decode_seen_hashes_zblob(&wm.seen_hashes_zblob).expect("decode");
+    assert_eq!(decoded.len(), total_subs);
+}
+
+#[tokio::test]
+async fn local_fixture_toml_support_and_connector_fallback_schemas_coverage() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut state = FeedFetchState::default();
+
+    // 1. Single ProgramRecord TOML fixture.
+    let single_rec = build_program(
+        "hackerone:toml_single",
+        Platform::HackerOne,
+        vec![("*.toml-single.example", None, false)],
+        vec![],
+    );
+    let single_toml_path = tmp.path().join("single.toml");
+    std::fs::write(
+        &single_toml_path,
+        toml::to_string_pretty(&single_rec).expect("toml ser"),
+    )
+    .expect("write single toml");
+    let single_res = LocalFixtureConnector::from_file(single_toml_path)
+        .fetch_programs(&mut state)
+        .await
+        .expect("single toml");
+    match single_res {
+        FeedFetchResult::Updated(recs) => {
+            assert_eq!(recs.len(), 1);
+            assert_eq!(recs[0].program_id, "hackerone:toml_single");
+        }
+        FeedFetchResult::NotModified => panic!("expected Updated"),
+    }
+
+    // 2. Multi-program `[[programs]]` TOML fixture.
+    #[derive(serde::Serialize)]
+    struct MultiToml {
+        programs: Vec<ProgramRecord>,
+    }
+    let multi_toml_path = tmp.path().join("multi.toml");
+    let rec2 = build_program(
+        "bugcrowd:toml_two",
+        Platform::Bugcrowd,
+        vec![("api.toml-two.example", None, false)],
+        vec![],
+    );
+    std::fs::write(
+        &multi_toml_path,
+        toml::to_string_pretty(&MultiToml {
+            programs: vec![single_rec.clone(), rec2],
+        })
+        .expect("multi toml ser"),
+    )
+    .expect("write multi toml");
+    let multi_res = LocalFixtureConnector::from_file(multi_toml_path)
+        .fetch_programs(&mut state)
+        .await
+        .expect("multi toml");
+    match multi_res {
+        FeedFetchResult::Updated(recs) => assert_eq!(recs.len(), 2),
+        FeedFetchResult::NotModified => panic!("expected Updated"),
+    }
+
+    // 3. Simplified human-friendly TOML fixture (`[[programs]]` bounty-targets-data shape).
+    let simple_toml_path = tmp.path().join("simple.toml");
+    std::fs::write(
+        &simple_toml_path,
+        r#"
+[[programs]]
+platform = "intigriti"
+name = "Simple TOML Corp"
+handle = "simple-toml"
+url = "https://intigriti.com/programs/simple-toml"
+offers_bounty = true
+safe_harbor = "none"
+
+[programs.targets]
+in_scope = ["*.simple-toml.example"]
+out_of_scope = ["admin.simple-toml.example"]
+"#,
+    )
+    .expect("write simple toml");
+    let simple_res = LocalFixtureConnector::from_file(simple_toml_path)
+        .fetch_programs(&mut state)
+        .await
+        .expect("simple toml");
+    match simple_res {
+        FeedFetchResult::Updated(recs) => {
+            assert_eq!(recs.len(), 1);
+            assert_eq!(recs[0].program_id, "intigriti:simple-toml");
+            assert_eq!(recs[0].policy.safe_harbor, SafeHarborTier::None);
+            assert_eq!(recs[0].includes.len(), 1);
+            assert_eq!(recs[0].excludes.len(), 1);
+        }
+        FeedFetchResult::NotModified => panic!("expected Updated"),
+    }
+
+    // 4. Malformed TOML fails closed with ScopeGovError::Parse.
+    let bad_toml_path = tmp.path().join("bad.toml");
+    std::fs::write(&bad_toml_path, "not = [valid toml").expect("write bad toml");
+    assert!(matches!(
+        LocalFixtureConnector::from_file(bad_toml_path)
+            .fetch_programs(&mut state)
+            .await,
+        Err(ScopeGovError::Parse(_))
+    ));
+
+    // 5. Fallback JSON array in LocalFixtureConnector (bounty-targets-data format).
+    let btd_json_path = tmp.path().join("btd.json");
+    std::fs::write(
+        &btd_json_path,
+        serde_json::json!([{
+            "platform": "ywh",
+            "name": "Local YWH",
+            "slug": "local-ywh",
+            "offers_bounty": true,
+            "targets": { "in_scope": ["api.local-ywh.example"], "out_of_scope": [] }
+        }])
+        .to_string(),
+    )
+    .expect("write btd json");
+    let btd_res = LocalFixtureConnector::from_file(btd_json_path)
+        .fetch_programs(&mut state)
+        .await
+        .expect("btd json");
+    match btd_res {
+        FeedFetchResult::Updated(recs) => {
+            assert_eq!(recs.len(), 1);
+            assert_eq!(recs[0].program_id, "yeswehack:local-ywh");
+        }
+        FeedFetchResult::NotModified => panic!("expected Updated"),
+    }
+
+    // 6. Fallback schemas for Bugcrowd, Immunefi, HackenProof, and DiscloseIo::fetch_programs.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let app = Router::new()
+        .route(
+            "/engagements.json",
+            get(|| async {
+                serde_json::json!({
+                    "engagements": [{
+                        "name": "BC Fallback",
+                        "brief_url": "https://bugcrowd.com/engagements/bc-fallback",
+                        "offers_bounty": true,
+                        "safeHarborStatus": "full",
+                        "target_groups": [
+                            {"in_scope": true, "targets": [{"target": "api.bc-fb.example"}]},
+                            {"in_scope": false, "targets": [{"target": "oos.bc-fb.example"}]}
+                        ]
+                    }, {
+                        "name": "BC Empty Brief",
+                        "brief_url": "",
+                        "licenseKey": "vdp"
+                    }]
+                })
+                .to_string()
+            }),
+        )
+        .route(
+            "/immunefi.json",
+            get(|| async {
+                serde_json::json!([{
+                    "slug": "imm-fallback",
+                    "name": "Imm Fallback",
+                    "maximum_reward": 0,
+                    "assets": [
+                        {"target": "https://github.com/org/contracts", "type": "smart_contract"},
+                        {"target": "https://app.imm-fb.example", "type": "websites"}
+                    ]
+                }])
+                .to_string()
+            }),
+        )
+        .route(
+            "/hackenproof.json",
+            get(|| async {
+                serde_json::json!([{
+                    "id": "hp-fallback",
+                    "max_bounty": 5000,
+                    "scopes": [
+                        {"target": "app.hp-fb.example", "out_of_scope": false},
+                        {"target": "oos.hp-fb.example", "out_of_scope": true}
+                    ]
+                }])
+                .to_string()
+            }),
+        )
+        .route(
+            "/disclose.json",
+            get(|| async {
+                serde_json::json!([
+                    {
+                        "program_name": "Disclose Full",
+                        "policy_url": "https://example.com/security",
+                        "safe_harbor": "full",
+                        "offers_bounty": "yes",
+                        "preferred_languages": "en, it"
+                    },
+                    {
+                        "program_name": "Disclose None",
+                        "safe_harbor": "none",
+                        "offers_bounty": "no"
+                    }
+                ])
+                .to_string()
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let bc = BugcrowdDirectConnector::new(Some(&base), Duration::from_secs(5), true).expect("bc");
+    let bc_res = bc.fetch_programs(&mut state).await.expect("bc fetch");
+    assert!(matches!(bc_res, FeedFetchResult::Updated(ref v) if v.len() == 2));
+
+    let imm = ImmunefiDirectConnector::new(
+        Some(&format!("{base}/immunefi.json")),
+        Duration::from_secs(5),
+        true,
+    )
+    .expect("imm");
+    let imm_res = imm.fetch_programs(&mut state).await.expect("imm fetch");
+    assert!(matches!(imm_res, FeedFetchResult::Updated(ref v) if v.len() == 1 && !v[0].offers_bounty));
+
+    let hp = HackenProofDirectConnector::new(
+        Some(&format!("{base}/hackenproof.json")),
+        Duration::from_secs(5),
+        true,
+    )
+    .expect("hp");
+    let hp_res = hp.fetch_programs(&mut state).await.expect("hp fetch");
+    assert!(matches!(hp_res, FeedFetchResult::Updated(ref v) if v.len() == 1 && v[0].excludes.len() == 1));
+
+    let dio = DiscloseIoConnector::new(
+        Some(&format!("{base}/disclose.json")),
+        Duration::from_secs(5),
+        true,
+    )
+    .expect("dio");
+    let dio_res = dio.fetch_programs(&mut state).await.expect("dio fetch");
+    assert!(matches!(dio_res, FeedFetchResult::Updated(ref v) if v.len() == 2));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn unanchored_host_glob_and_chaos_zero_count_and_archive_ratio_coverage() {
+    // 1. Unanchored trailing-wildcard host glob (`*.internal.*`) exercises `exclude_host_globs_unanchored`.
+    let prog = build_program(
+        "hackerone:unanchored_glob",
+        Platform::HackerOne,
+        vec![("*.example.com", None, true)],
+        vec![("*.internal.*", None)],
+    );
+    let ast = CompiledScopeAst::from_program(&prog);
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::Host {
+                host: "app.internal.example.com".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::Url {
+                url: "https://app.internal.example.com/v1".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(ast.wildcard_has_overlapping_exclusion("example.com"));
+    assert!(ast.wildcard_has_unrepresentable_lazarus_exclusion("example.com"));
+
+    // 2. Chaos `count == 0` and inactive program branches in `sync_tracked_programs`.
+    let conn = ChaosPublicDatasetConnector::with_loopback_test_base(
+        "http://127.0.0.1:9",
+        Duration::from_secs(2),
+    )
+    .expect("conn");
+    let mut inactive_prog = build_program(
+        "hackerone:inactive_chaos",
+        Platform::HackerOne,
+        vec![("*.inactive.example", None, false)],
+        vec![],
+    );
+    inactive_prog.active = false;
+    finalize_program_record(&mut inactive_prog).expect("fin");
+    let ast_inactive = CompiledScopeAst::from_program(&inactive_prog);
+
+    let mut tracked = BTreeMap::new();
+    tracked.insert(prog.program_id.clone(), (&prog, &ast));
+    tracked.insert(inactive_prog.program_id.clone(), (&inactive_prog, &ast_inactive));
+    let mut watermarks = BTreeMap::new();
+    let entries = vec![
+        ChaosIndexEntry {
+            name: "Zero".into(),
+            program_url: "https://hackerone.com/unanchored_glob".into(),
+            url: "http://127.0.0.1:9/zero.zip".into(),
+            count: 0,
+            change: 0,
+            is_new: false,
+            platform: "hackerone".into(),
+            bounty: true,
+            swag: false,
+            last_updated: "2026-12-30T12:00:00Z".into(),
+        },
+        ChaosIndexEntry {
+            name: "Inactive".into(),
+            program_url: "https://hackerone.com/inactive_chaos".into(),
+            url: "http://127.0.0.1:9/inactive.zip".into(),
+            count: 5,
+            change: 5,
+            is_new: true,
+            platform: "hackerone".into(),
+            bounty: true,
+            swag: false,
+            last_updated: "2026-12-30T12:00:00Z".into(),
+        },
+    ];
+    let (evs, stats) = conn
+        .sync_tracked_programs(
+            &entries,
+            &tracked,
+            &mut watermarks,
+            PodProfile::Small2Gb.budget(),
+            1_767_054_000,
+        )
+        .await
+        .expect("sync ok");
+    assert!(evs.is_empty());
+    assert_eq!(stats.programs_skipped_unchanged, 1);
+
+    // 3. Archive-wide compression ratio bomb across multiple members.
+    let big_zero_line = format!("{}.example.com\n", "a".repeat(50)).repeat(2500); // ~160 KiB compressible
+    let multi_bomb = make_zip(&[
+        ("a.txt", big_zero_line.as_bytes()),
+        ("b.txt", big_zero_line.as_bytes()),
+        ("c.txt", big_zero_line.as_bytes()),
+        ("d.txt", big_zero_line.as_bytes()),
+    ]);
+    let tight_limits = ChaosZipLimits {
+        max_compressed_bytes: 1024 * 1024,
+        max_entries: 16,
+        max_entry_uncompressed_bytes: 512 * 1024,
+        max_total_uncompressed_bytes: 2 * 1024 * 1024,
+        max_compression_ratio: 10,
+    };
+    assert!(extract_and_diff_chaos_zip(&multi_bomb, &ast, &[], &tight_limits).is_err());
+}
+
+#[test]
+fn ast_and_exporters_deep_branch_coverage_for_wave_d1() {
+    // 1. `ast.rs`: wildcard-URL path exclusion overlap (`prefix_has_overlapping_path_exclusion`
+    //    `L2499-2508` + `export_caplock_toml`), root wildcard-URL exclusion (`find_host_exclusion`),
+    //    `evaluate_connect_target` hard-blocked domain (`L2379-2383`), `evaluate_host` IPv6 zone-ID
+    //    (`L2696-2700`), `evaluate_url` `Url::parse` err (`L2827-2831`), IPv4/IPv6/domain hard-blocks
+    //    (`L2877-2881`), port 0, source-repo hard-blocked/policy-denied/malformed, CNAME chain errors.
+    let prog = build_program(
+        "hackerone:ast_deep_cov",
+        Platform::HackerOne,
+        vec![
+            ("https://api.wcov.example/v2", None, false),
+            ("https://rootonly.wcov.example/", None, false),
+            ("https://169.254.169.254/imds", None, false),
+            ("*.wcov.example", None, true),
+            ("*.rootexcl.example", None, true),
+            ("*.localhost", None, true),
+            ("10.0.0.1", None, false),
+            ("203.0.113.55", None, false),
+            ("203.0.113.66", None, false),
+            ("203.0.113.77", None, false),
+            ("repo:github.com/org/repo1", Some("source_code"), false),
+            ("repo:localhost/org/local", Some("source_code"), false),
+            ("android:com.acme.mobile", None, false),
+            ("ios:com.acme.ios", None, false),
+            ("AS64500", Some("asn"), false),
+        ],
+        vec![
+            ("https://*.wcov.example/v2/admin", None),
+            ("https://*.rootexcl.example/", None),
+            ("https://rootonly.wcov.example/secret", None),
+            ("203.0.113.66", None),
+            ("https://203.0.113.77/private", None),
+            ("https://*.wcov.example:8443/portonly", None),
+            ("https://*.wcov.example:0/badport", None),
+            ("https://*.bad host/x", None),
+            ("Social engineering is out of scope", None),
+            ("AS64501", Some("asn")),
+            ("android:com.acme.excluded", None),
+        ],
+    );
+    // Add an invalid CIDR include directly to exercise malformed CIDR warning in Lazarus export.
+    let mut prog_with_bad_cidr = prog.clone();
+    prog_with_bad_cidr.includes.push(lodestone_core::ScopeRule {
+        rule_id: "bad_cidr_inc".into(),
+        raw_identifier: "not-a-cidr".into(),
+        kind: AssetKind::Cidr {
+            network: "not-a-cidr".into(),
+        },
+        canonical: "not-a-cidr".into(),
+        is_exclusion: false,
+        eligible_for_bounty: true,
+        eligible_for_submission: true,
+        max_severity: None,
+        instruction: None,
+    });
+    // Also add an ApexDomain that is excluded to hit ApexDomain exclusion branch in caplock/lazarus.
+    prog_with_bad_cidr.includes.push(lodestone_core::ScopeRule {
+        rule_id: "excluded_apex_inc".into(),
+        raw_identifier: "sub.rootexcl.example".into(),
+        kind: AssetKind::ApexDomain {
+            domain: "sub.rootexcl.example".into(),
+        },
+        canonical: "sub.rootexcl.example".into(),
+        is_exclusion: false,
+        eligible_for_bounty: true,
+        eligible_for_submission: true,
+        max_severity: None,
+        instruction: None,
+    });
+
+    // Separate clean AST without unparseable fallback network exclusions so positive paths run.
+    let clean_prog = build_program(
+        "hackerone:ast_clean_cov",
+        Platform::HackerOne,
+        vec![
+            ("https://api.wcov.example/v2", None, false),
+            ("https://rootonly.wcov.example/", None, false),
+            ("https://169.254.169.254/imds", None, false),
+            ("*.wcov.example", None, true),
+            ("*.rootexcl.example", None, true),
+            ("*.localhost", None, true),
+            ("10.0.0.1", None, false),
+            ("203.0.113.55", None, false),
+            ("203.0.113.66", None, false),
+            ("203.0.113.77", None, false),
+            ("repo:github.com/org/repo1", Some("source_code"), false),
+            ("android:com.acme.mobile", None, false),
+            ("ios:com.acme.ios", None, false),
+            ("AS64500", Some("asn"), false),
+        ],
+        vec![
+            ("https://*.wcov.example/v2/admin", None),
+            ("https://*.rootexcl.example/", None),
+            ("https://rootonly.wcov.example/secret", None),
+            ("203.0.113.66", None),
+            ("https://203.0.113.77/private", None),
+            ("https://*.wcov.example:8443/portonly", None),
+            ("Social engineering is out of scope", None),
+            ("AS64501", Some("asn")),
+            ("android:com.acme.excluded", None),
+        ],
+    );
+    let ast = CompiledScopeAst::from_program(&clean_prog);
+
+    // `prefix_has_overlapping_path_exclusion` hits wildcard-URL trie (`L2499-2508`).
+    assert!(ast
+        .prefix_has_overlapping_path_exclusion("api.wcov.example", None, "/v2")
+        .is_some());
+    assert!(ast
+        .prefix_has_overlapping_path_exclusion("api.wcov.example", Some(8443), "/portonly")
+        .is_some());
+    assert!(ast
+        .prefix_has_overlapping_path_exclusion("api.wcov.example", Some(443), "/unrelated")
+        .is_none());
+    assert!(ast
+        .prefix_has_overlapping_path_exclusion("bad host", None, "/v2")
+        .is_none());
+
+    // `find_host_exclusion` hits root wildcard URL (`https://*.rootexcl.example/`).
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::Host {
+                host: "app.rootexcl.example".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+
+    // `evaluate_connect_target` hard-blocked domain (`L2379-2383`), bad domain, port mismatch on IP.
+    assert!(matches!(
+        ast.evaluate_connect_target("metadata.google.internal", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::HardBlockedInfra { .. }
+        }
+    ));
+    assert!(matches!(
+        ast.evaluate_connect_target("localhost", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::HardBlockedInfra { .. }
+        }
+    ));
+    assert!(matches!(
+        ast.evaluate_connect_target("not*a*domain", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::MalformedCandidate { .. }
+        }
+    ));
+    assert!(ast
+        .evaluate_connect_target("203.0.113.55", 443, ScopeAction::ActiveSafe)
+        .is_allowed());
+    assert!(matches!(
+        ast.evaluate_connect_target("203.0.113.66", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(matches!(
+        ast.evaluate_connect_target("203.0.113.77", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+
+    // `evaluate_host` IPv6 zone-ID (`L2696-2700`) and hard-blocked hostname & invalid domain.
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::Host {
+                host: "fe80::1%eth0".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::MalformedCandidate { .. }
+        }
+    ));
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::Host {
+                host: "metadata.google.internal".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::HardBlockedInfra { .. }
+        }
+    ));
+
+    // `evaluate_url` malformed `Url::parse` (`L2827-2831`), IPv4/IPv6/domain hard-blocks (`L2877-2881`),
+    // port 0, encoded path evasion, backslash, userinfo, and wildcard-URL exclusion.
+    for bad_url in [
+        "https://[invalid-v6/",
+        "https://api.wcov.example:99999/v2",
+        "https://api.wcov.example:0/v2",
+        "https://user:pass@api.wcov.example/v2",
+        "https://api.wcov.example\\evil/v2",
+        "https://api.wcov.example/v2%2fadmin",
+        "https://api.wcov.example%20/v2",
+        "https://api.wcov.example/\x00bad",
+    ] {
+        assert!(
+            matches!(
+                ast.evaluate(
+                    &ScopeCandidate::Url {
+                        url: bad_url.to_owned()
+                    },
+                    ScopeAction::ActiveSafe
+                ),
+                ScopeDecision::Deny {
+                    reason: ScopeDenyReason::MalformedCandidate { .. }
+                }
+            ),
+            "expected MalformedCandidate for `{bad_url}`"
+        );
+    }
+    for blocked_url in [
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[::1]/",
+        "https://metadata.google.internal/",
+    ] {
+        assert!(
+            matches!(
+                ast.evaluate(
+                    &ScopeCandidate::Url {
+                        url: blocked_url.to_owned()
+                    },
+                    ScopeAction::ActiveSafe
+                ),
+                ScopeDecision::Deny {
+                    reason: ScopeDenyReason::HardBlockedInfra { .. }
+                }
+            ),
+            "expected HardBlockedInfra for `{blocked_url}`"
+        );
+    }
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::Url {
+                url: "https://sub.wcov.example/v2/admin/panel".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+
+    // SourceRepo hard-blocked host, malformed repo, and NotInScope.
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::SourceRepo {
+                repo: "repo:localhost/org/repo".into()
+            },
+            ScopeAction::WhiteboxRepo
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::HardBlockedInfra { .. }
+        }
+    ));
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::SourceRepo {
+                repo: "repo:bad*host/a/b".into()
+            },
+            ScopeAction::WhiteboxRepo
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::MalformedCandidate { .. }
+        }
+    ));
+    assert!(matches!(
+        ast.evaluate(
+            &ScopeCandidate::SourceRepo {
+                repo: "repo:github.com/other/repo".into()
+            },
+            ScopeAction::WhiteboxRepo
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::NotInScope
+        }
+    ));
+
+    // CNAME chain malformed hop, hard-blocked hop, excluded hop, and clean chain.
+    assert!(matches!(
+        ast.evaluate_cname_chain(&["bad host".into()], ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::MalformedCandidate { .. }
+        }
+    ));
+    assert!(matches!(
+        ast.evaluate_cname_chain(&["metadata.google.internal".into()], ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::HardBlockedInfra { .. }
+        }
+    ));
+    assert!(matches!(
+        ast.evaluate_cname_chain(&["sub.rootexcl.example".into()], ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(ast
+        .evaluate_cname_chain(&["edge.wcov.example".into()], ScopeAction::ActiveSafe)
+        .is_allowed());
+
+    // ASN, MobileAppId, helper predicates, and canonicalization edge arms.
+    assert!(ast.contains_asn(64500));
+    assert!(!ast.contains_asn(64501));
+    assert!(ast.contains_mobile_app("android", "com.acme.mobile"));
+    assert!(ast.contains_mobile_app("ios", "com.acme.ios"));
+    assert!(!ast.contains_mobile_app("android", "com.acme.excluded"));
+    assert!(!ast.is_host_only_path_restricted("bad host", None));
+    assert!(!ast.is_host_only_path_restricted("api.wcov.example", None));
+    assert!(ast.wildcard_has_overlapping_exclusion("not*a*domain"));
+    assert!(ast.wildcard_has_unrepresentable_lazarus_exclusion("not*a*domain"));
+    assert_eq!(ast.program_count(), 1);
+    assert!(!ast.allow_loopback_sim());
+
+    // Canonicalize domain IDNA / length / invalid label error arms.
+    assert_eq!(
+        canonicalize_domain("münchen.de").expect("idna"),
+        "xn--mnchen-3ya.de"
+    );
+    assert!(canonicalize_domain(&format!("{}.example.com", "a".repeat(64))).is_err());
+    assert!(canonicalize_domain(&"a.".repeat(130)).is_err());
+    assert!(canonicalize_domain(".leading.example.com").is_err());
+    assert!(canonicalize_domain("double..dot.example.com").is_err());
+    assert!(canonicalize_domain("127.0.0.1").is_err());
+    assert!(canonicalize_domain("has\u{00A0}nbsp.example.com").is_err());
+
+    // `parse_asset_kind` edge arms (invalid mobile IDs, invalid ASN, schemeless % host, wildcard URLs).
+    for (raw, hint) in [
+        ("android:bad/pkg!", None),
+        ("ios:bad/pkg!", None),
+        ("com.acme.iosapp", Some("ios")),
+        ("bad/pkg!", Some("android")),
+        ("not_an_asn", Some("asn")),
+        ("AS0", None),
+        ("bad%host/v1", None),
+        ("http://*.clean-wild.example", None),
+        ("ftp://*.bad-wild.example", None),
+        ("https://*.co.uk", None),
+        ("https://*.clean-wild.example/subpath", None),
+        ("co.uk", None),
+        ("bad\x01ctrl.example", None),
+    ] {
+        let _ = canonicalize_scope_identifier(raw, hint, false, false, true, true, None, None);
+    }
+
+    // 2. `exporters.rs`: cover `L298-301` (caplock IpAddr rejected), `L635-638` (lazarus IpAddr omitted),
+    //    `L656-659` (lazarus malformed CIDR), `L701-707` (lazarus root UrlPrefix withheld due to
+    //    path-specific exclusion, and UrlPrefix excluded/hard-blocked), plus `extra_allow_domains`.
+    let mut clean_for_exp = clean_prog;
+    clean_for_exp.includes.push(lodestone_core::ScopeRule {
+        rule_id: "bad_cidr_inc".into(),
+        raw_identifier: "not-a-cidr".into(),
+        kind: AssetKind::Cidr {
+            network: "not-a-cidr".into(),
+        },
+        canonical: "not-a-cidr".into(),
+        is_exclusion: false,
+        eligible_for_bounty: true,
+        eligible_for_submission: true,
+        max_severity: None,
+        instruction: None,
+    });
+    clean_for_exp.includes.push(lodestone_core::ScopeRule {
+        rule_id: "excluded_apex_inc".into(),
+        raw_identifier: "sub.rootexcl.example".into(),
+        kind: AssetKind::ApexDomain {
+            domain: "sub.rootexcl.example".into(),
+        },
+        canonical: "sub.rootexcl.example".into(),
+        is_exclusion: false,
+        eligible_for_bounty: true,
+        eligible_for_submission: true,
+        max_severity: None,
+        instruction: None,
+    });
+    clean_for_exp.includes.push(lodestone_core::ScopeRule {
+        rule_id: "hardblocked_wild_inc".into(),
+        raw_identifier: "*.localhost".into(),
+        kind: AssetKind::WildcardDomain {
+            base_domain: "localhost".into(),
+            include_apex: false,
+        },
+        canonical: "*.localhost".into(),
+        is_exclusion: false,
+        eligible_for_bounty: true,
+        eligible_for_submission: true,
+        max_severity: None,
+        instruction: None,
+    });
+
+    let cap_opts = CaplockExportOptions {
+        extra_allow_domains: vec!["127.0.0.1".into(), "bad/domain".into()],
+        ..CaplockExportOptions::default()
+    };
+    let cap_art = export_caplock_toml(
+        &clean_for_exp,
+        &["api.wcov.example".into(), "sub.rootexcl.example".into()],
+        PodProfile::Standard4Gb.budget(),
+        &cap_opts,
+    )
+    .expect("caplock deep");
+    assert!(cap_art.allow_domains.iter().any(|d| d == "127.0.0.1"));
+    assert!(!cap_art.allow_domains.iter().any(|d| d == "10.0.0.1"));
+    assert!(!cap_art.allow_domains.iter().any(|d| d == "203.0.113.66"));
+    assert!(!cap_art.allow_domains.iter().any(|d| d == "203.0.113.77"));
+    assert!(cap_art.allow_domains.iter().any(|d| d == "203.0.113.55"));
+    assert!(cap_art
+        .warnings
+        .iter()
+        .any(|w| w.contains("overlapping path exclusion")));
+    assert!(cap_art
+        .warnings
+        .iter()
+        .any(|w| w.contains("rejected from caplock allow_domains")));
+    assert!(cap_art
+        .warnings
+        .iter()
+        .any(|w| w.contains("rejected from caplock forward_allowlist")));
+
+    let laz_art = export_lazarus_allow_txt(&clean_for_exp, None, 1_767_054_000).expect("laz deep");
+    assert!(laz_art
+        .warnings
+        .iter()
+        .any(|w| w.contains("malformed CIDR")));
+    assert!(laz_art
+        .warnings
+        .iter()
+        .any(|w| w.contains("omitted from L.A.Z.A.R.U.S. allow.txt (hard-blocked or excluded)")));
+    assert!(laz_art
+        .warnings
+        .iter()
+        .any(|w| w.contains("withheld from L.A.Z.A.R.U.S. allow.txt (path-specific exclusion")));
+    assert!(laz_art
+        .warnings
+        .iter()
+        .any(|w| w.contains("omitted from L.A.Z.A.R.U.S. allow.txt (excluded or hard-blocked)")));
+
+    // Also verify unparseable fallback network exclusion program fails closed in AST & exporters.
+    let bad_ast = CompiledScopeAst::from_program(&prog_with_bad_cidr);
+    assert!(bad_ast.has_unparseable_network_exclusion());
+    assert!(!bad_ast
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "clean.wcov.example".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+
+    // 3. Additional AST & Chaos edge-branch sweep (root/path IP UrlPrefix CONNECT, PassiveOnly/ManualOnly
+    //    PolicyDisallowed on IP/Repo/CONNECT, schemeless UrlPrefix, UTF-8 percent-path, loopback CIDR).
+    let mut passive_prog = build_program(
+        "hackerone:passive_edge",
+        Platform::HackerOne,
+        vec![
+            ("203.0.113.91", None, false),
+            ("https://203.0.113.92/", None, false),
+            ("https://203.0.113.93/only", None, false),
+            ("https://rootport.edge.example:8443/", None, false),
+            ("schemeless.edge.example/v1", None, false),
+            ("repo:github.com/org/manualonly", Some("source_code"), false),
+            ("passive-host.edge.example", None, false),
+        ],
+        vec![],
+    );
+    passive_prog.policy.automation_mode = AutomationPolicy::ManualOnly;
+    finalize_program_record(&mut passive_prog).expect("fin passive");
+    let passive_ast = CompiledScopeAst::from_program(&passive_prog);
+    assert!(matches!(
+        passive_ast.evaluate_connect_target("passive-host.edge.example", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::PolicyDisallowed { .. }
+        }
+    ));
+    assert!(matches!(
+        passive_ast.evaluate_connect_target("203.0.113.92", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::PolicyDisallowed { .. }
+        }
+    ));
+    assert!(matches!(
+        passive_ast.evaluate_connect_target("203.0.113.93", 443, ScopeAction::ActiveSafe),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::PolicyDisallowed { .. }
+        }
+    ));
+    assert!(matches!(
+        passive_ast.evaluate(
+            &ScopeCandidate::Ip {
+                ip: "203.0.113.91".parse().expect("ip")
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::PolicyDisallowed { .. }
+        }
+    ));
+    assert!(matches!(
+        passive_ast.evaluate(
+            &ScopeCandidate::SourceRepo {
+                repo: "repo:github.com/org/manualonly".into()
+            },
+            ScopeAction::WhiteboxRepo
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::PolicyDisallowed { .. }
+        }
+    ));
+    assert!(passive_ast
+        .evaluate_connect_target("203.0.113.92", 443, ScopeAction::Passive)
+        .is_allowed());
+    assert!(passive_ast
+        .evaluate_connect_target("rootport.edge.example", 8443, ScopeAction::Passive)
+        .is_allowed());
+    assert!(!passive_ast
+        .evaluate_connect_target("rootport.edge.example", 443, ScopeAction::Passive)
+        .is_allowed());
+    assert!(passive_ast
+        .evaluate(
+            &ScopeCandidate::Url {
+                url: "http://schemeless.edge.example/v1/ok".into()
+            },
+            ScopeAction::Passive
+        )
+        .is_allowed());
+
+    // Percent-decoded non-ASCII UTF-8 & invalid hex segment + strict IDNA error/punycode + loopback CIDR sim.
+    assert_eq!(normalize_url_path("/café/%20/%zz/%61/.."), "/café/ /%zz");
+    assert!(canonicalize_domain("_dmarc.example.com").is_err());
+    assert_eq!(
+        canonicalize_domain("xn--mnchen-3ya.de").expect("punycode"),
+        "xn--mnchen-3ya.de"
+    );
+    assert!(cidr_overlaps_hard_blocked("127.0.0.0/8".parse().expect("v4"), true).is_none());
+    assert_eq!(
+        cidr_overlaps_hard_blocked("::1/128".parse().expect("v6"), true),
+        Some("ipv4_compatible_v6")
+    );
+    assert_eq!(
+        cidr_overlaps_hard_blocked("127.0.0.0/8".parse().expect("v4"), false),
+        Some("loopback_v4")
+    );
+    assert_eq!(
+        cidr_overlaps_hard_blocked("::1/128".parse().expect("v6"), false),
+        Some("loopback_v6")
+    );
+
+    // Chaos ZIP dir entry, corrupt ZIP, and compressed-size cap error paths.
+    let mut dir_zip_cur = Cursor::new(Vec::new());
+    {
+        let mut w = ZipWriter::new(&mut dir_zip_cur);
+        w.add_directory("subdir/", SimpleFileOptions::default())
+            .expect("dir");
+        w.finish().expect("fin");
+    }
+    assert!(extract_and_diff_chaos_zip(
+        dir_zip_cur.get_ref(),
+        &ast,
+        &[],
+        &ChaosZipLimits::default()
+    )
+    .is_err());
+    assert!(extract_and_diff_chaos_zip(b"not-a-zip", &ast, &[], &ChaosZipLimits::default()).is_err());
+    let tiny_limits = ChaosZipLimits {
+        max_compressed_bytes: 4,
+        ..ChaosZipLimits::default()
+    };
+    assert!(extract_and_diff_chaos_zip(dir_zip_cur.get_ref(), &ast, &[], &tiny_limits).is_err());
 }

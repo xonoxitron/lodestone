@@ -22,10 +22,12 @@
 //!   - `auto_submit_prohibited == true`
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use lodestone_core::{
     blake3_hex, sanitize_ansi_cwe150, Confidentiality, FidesLabel, Integrity, SecretRedactor,
 };
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -407,7 +409,10 @@ impl CrossProgramOpportunity {
     /// Verifies all hard per-program isolation and compliance safety invariants on this opportunity.
     #[must_use]
     pub fn verify_isolation_invariants(&self, source_program_id: &str) -> bool {
-        self.target_program_id != source_program_id
+        !self
+            .target_program_id
+            .trim()
+            .eq_ignore_ascii_case(source_program_id.trim())
             && !self.target_program_id.trim().is_empty()
             && !self.target_asset_canonical.trim().is_empty()
             && self.requires_target_scope_recheck
@@ -468,12 +473,11 @@ impl Default for BlastRadiusConfig {
 
 #[derive(Debug, Clone)]
 struct IndexedAsset {
-    program_id: String,
     asset_canonical: String,
     facets: BTreeSet<FingerprintFacet>,
     first_mover_prob: Option<f64>,
     collision_prob: Option<f64>,
-    vendor_cluster: Option<String>,
+    resolved_vendor: String,
 }
 
 /// In-memory FIDES-gated inverted-index correlator across authorized active programs.
@@ -483,6 +487,10 @@ pub struct BlastRadiusCorrelator {
     programs: BTreeMap<String, ProgramPortfolioProfile>,
     assets: BTreeMap<(String, String), IndexedAsset>,
     inverted_index: BTreeMap<FingerprintFacet, BTreeSet<(String, String)>>,
+    all_vendor_counts: BTreeMap<String, usize>,
+    active_vendor_counts: BTreeMap<String, usize>,
+    active_asset_total: usize,
+    program_vendor_counts: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
 impl Default for BlastRadiusCorrelator {
@@ -508,6 +516,10 @@ impl BlastRadiusCorrelator {
             programs: BTreeMap::new(),
             assets: BTreeMap::new(),
             inverted_index: BTreeMap::new(),
+            all_vendor_counts: BTreeMap::new(),
+            active_vendor_counts: BTreeMap::new(),
+            active_asset_total: 0,
+            program_vendor_counts: BTreeMap::new(),
         }
     }
 
@@ -538,12 +550,28 @@ impl BlastRadiusCorrelator {
         &mut self,
         mut profile: ProgramPortfolioProfile,
     ) -> Result<(), BlastRadiusError> {
-        let pid = validate_clean_identifier("program_id", &profile.program_id)?;
+        let pid = validate_clean_program_id("program_id", &profile.program_id)?;
+        let was_active = self.programs.get(&pid).is_some_and(|prog| prog.active);
+        let now_active = profile.active;
         profile.program_id = pid.clone();
         profile.expected_bounty_usd = sanitize_nonneg_f64(profile.expected_bounty_usd, 0.0);
         profile.default_first_mover_prob = sanitize_unit_f64(profile.default_first_mover_prob, 0.5);
         profile.default_collision_prob = sanitize_unit_f64(profile.default_collision_prob, 0.0);
-        self.programs.insert(pid, profile);
+        self.programs.insert(pid.clone(), profile);
+
+        if was_active != now_active {
+            if let Some(prog_vendors) = self.program_vendor_counts.get(&pid) {
+                for (vendor, &cnt) in prog_vendors {
+                    if now_active {
+                        increment_vendor_count(&mut self.active_vendor_counts, vendor, cnt);
+                        self.active_asset_total = self.active_asset_total.saturating_add(cnt);
+                    } else {
+                        decrement_vendor_count(&mut self.active_vendor_counts, vendor, cnt);
+                        self.active_asset_total = self.active_asset_total.saturating_sub(cnt);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -565,7 +593,7 @@ impl BlastRadiusCorrelator {
         &mut self,
         submission: &AuthorizedAssetFingerprint,
     ) -> Result<usize, BlastRadiusError> {
-        let pid = validate_clean_identifier("program_id", &submission.program_id)?;
+        let pid = validate_clean_program_id("program_id", &submission.program_id)?;
         let asset = validate_clean_asset_canonical(&submission.asset_canonical)?;
         let vendor_cluster = match &submission.vendor_cluster {
             Some(v) => Some(validate_clean_public_token("vendor_cluster", v)?),
@@ -590,7 +618,16 @@ impl BlastRadiusCorrelator {
             });
         }
 
-        // Remove previous postings if updating an existing asset.
+        let resolved_vendor = vendor_cluster
+            .or_else(|| {
+                validated
+                    .iter()
+                    .find_map(FingerprintFacet::inferred_vendor_key)
+            })
+            .unwrap_or_else(|| "unclassified".to_owned());
+        let is_active_prog = self.programs.get(&pid).is_some_and(|prog| prog.active);
+
+        // Remove previous postings and vendor counts if updating an existing asset.
         if let Some(prev) = self.assets.remove(&key) {
             for old_facet in prev.facets {
                 if let Some(postings) = self.inverted_index.get_mut(&old_facet) {
@@ -599,6 +636,17 @@ impl BlastRadiusCorrelator {
                         self.inverted_index.remove(&old_facet);
                     }
                 }
+            }
+            decrement_vendor_count(&mut self.all_vendor_counts, &prev.resolved_vendor, 1);
+            if let Some(prog_vendors) = self.program_vendor_counts.get_mut(&pid) {
+                decrement_vendor_count(prog_vendors, &prev.resolved_vendor, 1);
+                if prog_vendors.is_empty() {
+                    self.program_vendor_counts.remove(&pid);
+                }
+            }
+            if is_active_prog {
+                decrement_vendor_count(&mut self.active_vendor_counts, &prev.resolved_vendor, 1);
+                self.active_asset_total = self.active_asset_total.saturating_sub(1);
             }
         }
 
@@ -610,17 +658,27 @@ impl BlastRadiusCorrelator {
                 .insert(key.clone());
         }
 
+        increment_vendor_count(&mut self.all_vendor_counts, &resolved_vendor, 1);
+        increment_vendor_count(
+            self.program_vendor_counts.entry(pid).or_default(),
+            &resolved_vendor,
+            1,
+        );
+        if is_active_prog {
+            increment_vendor_count(&mut self.active_vendor_counts, &resolved_vendor, 1);
+            self.active_asset_total = self.active_asset_total.saturating_add(1);
+        }
+
         self.assets.insert(
             key,
             IndexedAsset {
-                program_id: pid,
                 asset_canonical: asset,
                 facets: validated,
                 first_mover_prob: submission
                     .first_mover_prob
                     .map(|p| sanitize_unit_f64(p, 0.5)),
                 collision_prob: submission.collision_prob.map(|p| sanitize_unit_f64(p, 0.0)),
-                vendor_cluster,
+                resolved_vendor,
             },
         );
         Ok(facet_len)
@@ -628,34 +686,15 @@ impl BlastRadiusCorrelator {
 
     /// Computes portfolio vendor-concentration Herfindahl-Hirschman Index (`HHI`) across all
     /// indexed assets belonging to active programs (or all indexed assets if no programs have
-    /// been explicitly registered as inactive).
+    /// been explicitly registered as inactive) in `O(V_vendors)` time using incrementally
+    /// maintained vendor counts.
     #[must_use]
     pub fn portfolio_hhi(&self) -> PortfolioHhiSummary {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        let mut total_assets = 0_usize;
-
-        for asset in self.assets.values() {
-            if !self.programs.is_empty()
-                && !self
-                    .programs
-                    .get(&asset.program_id)
-                    .is_some_and(|prog| prog.active)
-            {
-                continue;
-            }
-            let vendor = asset
-                .vendor_cluster
-                .clone()
-                .or_else(|| {
-                    asset
-                        .facets
-                        .iter()
-                        .find_map(FingerprintFacet::inferred_vendor_key)
-                })
-                .unwrap_or_else(|| "unclassified".to_owned());
-            *counts.entry(vendor).or_insert(0) += 1;
-            total_assets += 1;
-        }
+        let (counts, total_assets) = if self.programs.is_empty() {
+            (&self.all_vendor_counts, self.assets.len())
+        } else {
+            (&self.active_vendor_counts, self.active_asset_total)
+        };
 
         if total_assets == 0 {
             return PortfolioHhiSummary {
@@ -670,32 +709,49 @@ impl BlastRadiusCorrelator {
         let denom = total_assets as f64;
         let distinct_vendors = counts.len();
         let mut hhi = 0.0_f64;
-        let mut shares = Vec::with_capacity(distinct_vendors);
-        for (vendor_key, asset_count) in counts {
+        // Because `counts` is a `BTreeMap`, keys are visited in strictly ascending lexicographical
+        // order. Maintaining a sorted top-16 slice therefore needs only `count > top[15].1` to
+        // replace the lowest slot (ties always favor the earlier, lexicographically smaller key).
+        let mut top: Vec<(&str, usize)> = Vec::with_capacity(16);
+
+        for (vendor_key, &asset_count) in counts {
             let share = (asset_count as f64) / denom;
             hhi += share * share;
-            shares.push(VendorConcentrationShare {
-                vendor_key,
-                asset_count,
-                share,
-            });
+            if top.len() < 16 {
+                let pos = top
+                    .iter()
+                    .position(|&(_, c)| asset_count > c)
+                    .unwrap_or(top.len());
+                top.insert(pos, (vendor_key.as_str(), asset_count));
+            } else if let Some(&(_, min_top_count)) = top.last() {
+                if asset_count > min_top_count {
+                    top.pop();
+                    let pos = top
+                        .iter()
+                        .position(|&(_, c)| asset_count > c)
+                        .unwrap_or(top.len());
+                    top.insert(pos, (vendor_key.as_str(), asset_count));
+                }
+            }
         }
+
         let hhi = hhi.clamp(0.0, 1.0);
         let effective_vendor_count = if hhi > 1e-12 { 1.0 / hhi } else { 0.0 };
-
-        shares.sort_by(|a, b| {
-            b.share
-                .total_cmp(&a.share)
-                .then_with(|| a.vendor_key.cmp(&b.vendor_key))
-        });
-        shares.truncate(16);
+        let top_vendor_shares = top
+            .into_iter()
+            .map(|(vendor_key, asset_count)| VendorConcentrationShare {
+                vendor_key: vendor_key.to_owned(),
+                asset_count,
+                share: (asset_count as f64) / denom,
+            })
+            .collect();
 
         PortfolioHhiSummary {
             total_assets,
             distinct_vendors,
             hhi,
             effective_vendor_count,
-            top_vendor_shares: shares,
+            top_vendor_shares,
         }
     }
 
@@ -713,7 +769,7 @@ impl BlastRadiusCorrelator {
     ) -> Result<BlastRadiusReport, BlastRadiusError> {
         const { assert!(BLAST_RADIUS_AUTO_SUBMIT_PROHIBITED) };
 
-        let source_pid = validate_clean_identifier("source_program_id", &query.source_program_id)?;
+        let source_pid = validate_clean_program_id("source_program_id", &query.source_program_id)?;
         let finding_class =
             validate_clean_public_token("source_finding_class", &query.source_finding_class)?;
         let min_sim = sanitize_unit_f64(query.min_similarity, 0.15).max(1e-6);
@@ -896,6 +952,39 @@ fn enforce_public_declassified_fides(label: &FidesLabel) -> Result<(), BlastRadi
     Ok(())
 }
 
+fn increment_vendor_count(counts: &mut BTreeMap<String, usize>, vendor: &str, delta: usize) {
+    if delta == 0 {
+        return;
+    }
+    if let Some(existing) = counts.get_mut(vendor) {
+        *existing = existing.saturating_add(delta);
+    } else {
+        counts.insert(vendor.to_owned(), delta);
+    }
+}
+
+fn decrement_vendor_count(counts: &mut BTreeMap<String, usize>, vendor: &str, delta: usize) {
+    if delta == 0 {
+        return;
+    }
+    let remove = if let Some(existing) = counts.get_mut(vendor) {
+        *existing = existing.saturating_sub(delta);
+        *existing == 0
+    } else {
+        false
+    };
+    if remove {
+        counts.remove(vendor);
+    }
+}
+
+fn validate_clean_program_id(field: &str, raw: &str) -> Result<String, BlastRadiusError> {
+    // Validate secrets on original case BEFORE lowercasing so uppercase credential prefixes
+    // (e.g. AWS keys) are never masked by normalization.
+    let clean = validate_clean_identifier(field, raw)?;
+    Ok(clean.to_ascii_lowercase())
+}
+
 fn validate_clean_identifier(field: &str, raw: &str) -> Result<String, BlastRadiusError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_FACET_VALUE_BYTES {
@@ -965,45 +1054,52 @@ fn validate_clean_hash_token(field: &str, raw: &str) -> Result<String, BlastRadi
     Ok(clean)
 }
 
+fn unconditional_secret_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        // Unconditional linear-time `O(n)` boundary-free detector covering all credential
+        // prefixes, private-key blocks, URI credentials, and unspaced query/kv secret keys
+        // regardless of `_` presence, non-ASCII prefixes, or alphanumeric adjacency.
+        Regex::new(concat!(
+            r"(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}",
+            r"|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}",
+            r"|github_pat_[A-Za-z0-9_]{16,}",
+            r"|glpat-[A-Za-z0-9_-]{16,}",
+            r"|sk-(?:proj|svcacct|ant|admin|none)-[A-Za-z0-9_-]{12,}",
+            r"|(?:^|[^a-zA-Z])sk-[A-Za-z0-9_-]{24,}",
+            r"|sk-[A-Za-z0-9_]{24,}",
+            r"|(?:sk|rk|pk)[_-](?:live|test)[_-][A-Za-z0-9_-]{8,}",
+            r"|xox[baprs]-[A-Za-z0-9-]{12,}",
+            r"|AIza[0-9A-Za-z_-]{20,}",
+            r"|(?:hf|gsk)_[A-Za-z0-9]{20,}",
+            r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.",
+            r"|(?i:-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)",
+            r"|://[^\s/:@]*:[^\s/@]+@",
+            r#"|(?i:(?:api[_-]?key|apikey|subscription[_-]?key|access[_-]?token|client[_-]?secret|client[_-]?assertion|refresh[_-]?token|id[_-]?token|auth[_-]?token|secret[_-]?key|private[_-]?key|session[_-]?id|session[_-]?token|csrf[_-]?token|xsrf[_-]?token|mcp[_-]?token|amz[_-]?security[_-]?token|private[_-]?token|password|passwd|pwd|secret|token|sig|signature|jwt)["']?[ \t]*[=:][ \t]*["']?[^\s&'"<>]{4,})"#,
+        ))
+        .ok()
+    })
+    .as_ref()
+}
+
 fn contains_secret_or_escape(value: &str) -> bool {
     if sanitize_ansi_cwe150(value) != value {
+        return true;
+    }
+    if unconditional_secret_regex().is_some_and(|re| re.is_match(value)) {
         return true;
     }
     let redactor = SecretRedactor::new();
     if redactor.scrub(value) != value || scrub_for_disclosure(value) != value {
         return true;
     }
-    // `SecretRedactor` word-boundary rules treat `_` as a word character, so check underscore-
-    // delimited sub-slices to catch tokens like `my_AKIA..._v1`, `svc_ghp_...`, or `prod_sk_live_...`.
     if value.contains('_') {
-        let mut boundaries: Vec<usize> = Vec::with_capacity(16);
-        boundaries.push(0);
-        for (idx, _) in value.match_indices('_') {
-            boundaries.push(idx);
-            boundaries.push(idx + 1);
-            if boundaries.len() >= 64 {
-                break;
-            }
-        }
-        boundaries.push(value.len());
-        boundaries.sort_unstable();
-        boundaries.dedup();
-        for (a_idx, &start) in boundaries.iter().enumerate() {
-            if start >= value.len() {
-                continue;
-            }
-            for &end in boundaries.iter().skip(a_idx + 1) {
-                if end.saturating_sub(start) < 8 {
-                    continue;
-                }
-                let sub = &value[start..end];
-                if redactor.scrub(sub) != sub || scrub_for_disclosure(sub) != sub {
-                    return true;
-                }
-            }
+        let spaced = value.replace('_', " ");
+        if redactor.scrub(&spaced) != spaced || scrub_for_disclosure(&spaced) != spaced {
+            return true;
         }
     }
-    // Reject inline URL query secrets or authorization headers unconditionally.
+    // Reject inline authorization/cookie headers or PEM headers unconditionally.
     let lower = value.to_ascii_lowercase();
     lower.contains("bearer ")
         || lower.contains("authorization:")
@@ -1117,15 +1213,23 @@ mod tests {
         //    underscore-embedded AWS/GitHub/Stripe secrets bypassing `\b`) rejected!
         let gh_tok = ["ghp", "1234567890abcdefghijklmnopqrstuv1234"].join("_");
         let stripe_tok = ["sk", "live", "51AbCdEfGhIjKlMnOpQrStUv"].join("_");
+        let synthetic_sk_dash = ["sk", "live", "supersecret999999"].join("-");
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let jwt_tok = [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxIn0",
+            "abcdefghijklmnop",
+        ]
+        .join(".");
         for secret_val in [
             gh_tok.clone(),
-            "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijklmnop".into(),
-            "x-api-key: sk-live-supersecret999999".into(),
+            format!("Bearer {jwt_tok}"),
+            format!("x-api-key: {synthetic_sk_dash}"),
             "token=supersecrettoken123456".into(),
             "nginx\x1b[31m1.25".into(),
             "nginx\0evil".into(),
-            "cpe:2.3:a:acme:my_AKIAIOSFODNN7EXAMPLE:1.0".into(),
-            "cpe:2.3:a:acme:my_AKIAIOSFODNN7EXAMPLE_v1:1.0".into(),
+            format!("cpe:2.3:a:acme:my_{aws_tok}:1.0"),
+            format!("cpe:2.3:a:acme:my_{aws_tok}_v1:1.0"),
             format!("svc_{gh_tok}.example"),
             format!("prod_{stripe_tok}"),
             format!("prod_{stripe_tok}_v2"),
@@ -1535,6 +1639,412 @@ mod tests {
                 prop_assert!(opp.verify_isolation_invariants("h1:src"));
                 prop_assert_ne!(&opp.target_program_id, "h1:src");
             }
+        }
+    }
+
+    #[test]
+    fn invalid_identifier_and_secret_identifier_rejection_coverage() {
+        let mut corr = BlastRadiusCorrelator::new();
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+        let oversized = "a".repeat(MAX_FACET_VALUE_BYTES + 1);
+
+        // Blank, whitespace, oversized, and control-char program_id -> InvalidIdentifier.
+        for bad_pid in ["", "   \t  ", oversized.as_str(), "h1:acme\x07", "h1:acme\x7f"] {
+            assert!(
+                matches!(
+                    corr.register_program(ProgramPortfolioProfile::active(bad_pid, 1_000.0)),
+                    Err(BlastRadiusError::InvalidIdentifier(_))
+                ),
+                "expected InvalidIdentifier for register_program({bad_pid:?})"
+            );
+            assert!(
+                matches!(
+                    corr.correlate(&BlastRadiusQuery::new(bad_pid, "CWE-639", vec![])),
+                    Err(BlastRadiusError::InvalidIdentifier(_))
+                ),
+                "expected InvalidIdentifier for correlate({bad_pid:?})"
+            );
+        }
+
+        // Blank, oversized, and control-char asset_canonical -> InvalidIdentifier.
+        for bad_asset in ["", "   ", oversized.as_str(), "api.acme.test\x01", "api\x7f.test"] {
+            assert!(
+                matches!(
+                    corr.index_asset(&AuthorizedAssetFingerprint {
+                        program_id: "h1:acme".into(),
+                        asset_canonical: bad_asset.into(),
+                        facets: vec![],
+                        first_mover_prob: None,
+                        collision_prob: None,
+                        vendor_cluster: None,
+                    }),
+                    Err(BlastRadiusError::InvalidIdentifier(_))
+                ),
+                "expected InvalidIdentifier for asset_canonical={bad_asset:?}"
+            );
+        }
+
+        // Secret-bearing program_id and asset_canonical -> SecretOrInvalidFacet.
+        assert!(matches!(
+            corr.register_program(ProgramPortfolioProfile::active(&aws_tok, 1_000.0)),
+            Err(BlastRadiusError::SecretOrInvalidFacet(_))
+        ));
+        assert!(matches!(
+            corr.index_asset(&AuthorizedAssetFingerprint {
+                program_id: "h1:acme".into(),
+                asset_canonical: format!("https://api.acme.test/{aws_tok}"),
+                facets: vec![],
+                first_mover_prob: None,
+                collision_prob: None,
+                vendor_cluster: None,
+            }),
+            Err(BlastRadiusError::SecretOrInvalidFacet(_))
+        ));
+    }
+
+    #[test]
+    fn case_insensitive_program_isolation_and_32_underscore_secret_rejection() {
+        let mut corr = BlastRadiusCorrelator::new();
+        corr.register_program(ProgramPortfolioProfile::active("HackerOne:Acme", 5_000.0))
+            .expect("register mixed-case acme");
+        corr.register_program(ProgramPortfolioProfile::active("HackerOne:Beta", 8_000.0))
+            .expect("register mixed-case beta");
+
+        let cpe = public_facet(FingerprintFacet::TechCpeVersion(
+            "cpe:2.3:a:nginx:nginx:1.25.3".into(),
+        ));
+        corr.index_asset(&AuthorizedAssetFingerprint {
+            program_id: "HACKERONE:ACME".into(),
+            asset_canonical: "api.acme.test".into(),
+            facets: vec![cpe.clone()],
+            first_mover_prob: None,
+            collision_prob: None,
+            vendor_cluster: Some("nginx".into()),
+        })
+        .expect("index acme");
+        corr.index_asset(&AuthorizedAssetFingerprint {
+            program_id: "hackerone:beta".into(),
+            asset_canonical: "api.beta.test".into(),
+            facets: vec![cpe.clone()],
+            first_mover_prob: None,
+            collision_prob: None,
+            vendor_cluster: Some("nginx".into()),
+        })
+        .expect("index beta");
+
+        // Querying with lowercase or uppercase variants of Acme MUST NEVER return Acme assets.
+        for src_variant in ["hackerone:acme", "HACKERONE:ACME", "  HackerOne:Acme  "] {
+            let report = corr
+                .correlate(&BlastRadiusQuery::new(
+                    src_variant,
+                    "CWE-639",
+                    vec![cpe.clone()],
+                ))
+                .expect("correlate");
+            assert_eq!(report.source_program_id, "hackerone:acme");
+            assert_eq!(report.opportunities.len(), 1);
+            assert_eq!(report.opportunities[0].target_program_id, "hackerone:beta");
+            assert!(report.opportunities[0].verify_isolation_invariants(src_variant));
+            assert!(!report.opportunities[0].verify_isolation_invariants("HACKERONE:BETA"));
+        }
+
+        // 32-underscore embedded AWS/GitHub/Stripe secrets must all be rejected in O(n).
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+        let gh_tok = ["ghp", "1234567890abcdefghijklmnopqrstuv1234"].join("_");
+        let stripe_tok = ["sk", "live", "51AbCdEfGhIjKlMnOpQrStUv"].join("_");
+        let pad32 = "_".repeat(32);
+
+        for secret_facet in [
+            format!("{pad32}x_{aws_tok}"),
+            format!("{pad32}x_{aws_tok}_tail"),
+            format!("{pad32}svc_{gh_tok}"),
+            format!("{pad32}prod_{stripe_tok}_v2"),
+        ] {
+            let res = corr.index_asset(&AuthorizedAssetFingerprint {
+                program_id: "hackerone:beta".into(),
+                asset_canonical: "leak.beta.test".into(),
+                facets: vec![public_facet(FingerprintFacet::TechCpeVersion(
+                    secret_facet.clone(),
+                ))],
+                first_mover_prob: None,
+                collision_prob: None,
+                vendor_cluster: None,
+            });
+            assert!(
+                matches!(res, Err(BlastRadiusError::SecretOrInvalidFacet(_))),
+                "32-underscore secret `{secret_facet}` must be rejected fail-closed"
+            );
+        }
+
+        // Benign 32-segment underscore facet succeeds rapidly without quadratic blowup.
+        let benign_32 = (0..32)
+            .map(|i| format!("s{i:02}"))
+            .collect::<Vec<_>>()
+            .join("_");
+        assert!(corr
+            .index_asset(&AuthorizedAssetFingerprint {
+                program_id: "hackerone:beta".into(),
+                asset_canonical: "benign.beta.test".into(),
+                facets: vec![public_facet(FingerprintFacet::TechCpeVersion(benign_32))],
+                first_mover_prob: None,
+                collision_prob: None,
+                vendor_cluster: None,
+            })
+            .is_ok());
+    }
+
+    #[test]
+    fn incremental_hhi_matches_full_corpus_reference_across_mutations() {
+        fn reference_hhi(corr: &BlastRadiusCorrelator) -> PortfolioHhiSummary {
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut total = 0_usize;
+            for ((pid, _), asset) in &corr.assets {
+                if !corr.programs.is_empty()
+                    && !corr.programs.get(pid).is_some_and(|p| p.active)
+                {
+                    continue;
+                }
+                let vendor = asset.resolved_vendor.clone();
+                *counts.entry(vendor).or_insert(0) += 1;
+                total += 1;
+            }
+            if total == 0 {
+                return PortfolioHhiSummary {
+                    total_assets: 0,
+                    distinct_vendors: 0,
+                    hhi: 0.0,
+                    effective_vendor_count: 0.0,
+                    top_vendor_shares: Vec::new(),
+                };
+            }
+            let denom = total as f64;
+            let distinct_vendors = counts.len();
+            let mut hhi = 0.0_f64;
+            let mut shares = Vec::with_capacity(distinct_vendors);
+            for (vendor_key, asset_count) in counts {
+                let share = (asset_count as f64) / denom;
+                hhi += share * share;
+                shares.push(VendorConcentrationShare {
+                    vendor_key,
+                    asset_count,
+                    share,
+                });
+            }
+            let hhi = hhi.clamp(0.0, 1.0);
+            let effective_vendor_count = if hhi > 1e-12 { 1.0 / hhi } else { 0.0 };
+            shares.sort_by(|a, b| {
+                b.share
+                    .total_cmp(&a.share)
+                    .then_with(|| a.vendor_key.cmp(&b.vendor_key))
+            });
+            shares.truncate(16);
+            PortfolioHhiSummary {
+                total_assets: total,
+                distinct_vendors,
+                hhi,
+                effective_vendor_count,
+                top_vendor_shares: shares,
+            }
+        }
+
+        let mut corr = BlastRadiusCorrelator::new();
+        assert_eq!(corr.portfolio_hhi(), reference_hhi(&corr));
+
+        // 1. Index assets BEFORE any program is registered (uses all_vendor_counts).
+        for i in 0..20_usize {
+            corr.index_asset(&AuthorizedAssetFingerprint {
+                program_id: if i % 2 == 0 { "H1:Alpha" } else { "h1:beta" }.into(),
+                asset_canonical: format!("a{i}.example.test"),
+                facets: vec![public_facet(FingerprintFacet::TechCpeVersion(format!(
+                    "cpe:2.3:a:v{i:02}:prod:1.0"
+                )))],
+                first_mover_prob: None,
+                collision_prob: None,
+                vendor_cluster: None,
+            })
+            .expect("index pre-reg");
+            assert_eq!(corr.portfolio_hhi(), reference_hhi(&corr));
+        }
+
+        // 2. Register Alpha active (only Alpha assets counted now).
+        corr.register_program(ProgramPortfolioProfile::active("h1:alpha", 2_000.0))
+            .expect("reg alpha");
+        assert_eq!(corr.portfolio_hhi(), reference_hhi(&corr));
+        assert_eq!(corr.portfolio_hhi().total_assets, 10);
+
+        // 3. Register Beta inactive -> active -> inactive -> active.
+        corr.register_program(ProgramPortfolioProfile {
+            program_id: "H1:BETA".into(),
+            active: false,
+            expected_bounty_usd: 3_000.0,
+            default_first_mover_prob: 0.7,
+            default_collision_prob: 0.1,
+        })
+        .expect("reg beta inactive");
+        assert_eq!(corr.portfolio_hhi(), reference_hhi(&corr));
+        assert_eq!(corr.portfolio_hhi().total_assets, 10);
+
+        corr.register_program(ProgramPortfolioProfile::active("h1:beta", 3_000.0))
+            .expect("activate beta");
+        assert_eq!(corr.portfolio_hhi(), reference_hhi(&corr));
+        assert_eq!(corr.portfolio_hhi().total_assets, 20);
+        assert_eq!(corr.portfolio_hhi().top_vendor_shares.len(), 16);
+
+        // 4. Re-index existing assets changing vendor_cluster so counts shift & drop to zero.
+        for i in 0..6_usize {
+            corr.index_asset(&AuthorizedAssetFingerprint {
+                program_id: "h1:alpha".into(),
+                asset_canonical: format!("a{}.example.test", i * 2),
+                facets: vec![],
+                first_mover_prob: None,
+                collision_prob: None,
+                vendor_cluster: Some("dominant-vendor".into()),
+            })
+            .expect("reindex");
+            assert_eq!(corr.portfolio_hhi(), reference_hhi(&corr));
+        }
+        assert_eq!(
+            corr.portfolio_hhi().top_vendor_shares[0].vendor_key,
+            "dominant-vendor"
+        );
+        assert_eq!(corr.portfolio_hhi().top_vendor_shares[0].asset_count, 6);
+
+        // 5. Deactivate both programs -> empty active HHI.
+        for pid in ["h1:alpha", "h1:beta"] {
+            corr.register_program(ProgramPortfolioProfile {
+                program_id: pid.into(),
+                active: false,
+                expected_bounty_usd: 1_000.0,
+                default_first_mover_prob: 0.5,
+                default_collision_prob: 0.1,
+            })
+            .expect("deactivate");
+            assert_eq!(corr.portfolio_hhi(), reference_hhi(&corr));
+        }
+        assert_eq!(corr.portfolio_hhi().total_assets, 0);
+        assert_eq!(corr.portfolio_hhi().hhi, 0.0);
+    }
+
+    #[test]
+    fn unconditional_secret_detector_blocks_boundary_bypasses_without_benign_false_positives() {
+        assert!(
+            unconditional_secret_regex().is_some(),
+            "unconditional secret regex must compile cleanly"
+        );
+
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let asia_tok = ["ASIA", "IOSFODNN7EXAMPLE"].concat();
+        let slack_tok = ["xoxb", "1234567890", "abcdef1234567890"].join("-");
+        let jwt_tok = [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "sigvalue12345",
+        ]
+        .join(".");
+        let openai_proj = ["sk", "proj", "1234567890abcdef1234"].join("-");
+        let legacy_sk = ["sk", "1234567890abcdefghijklmnop1234"].join("-");
+        let ant_tok = ["sk", "ant", "api03", "1234567890abcdef"].join("-");
+        let sk_test = ["sk", "test", "51AbCdEfGhIjKlMnOpQr"].join("_");
+        let rk_live = ["rk", "live", "51AbCdEfGhIjKlMnOpQr"].join("_");
+        let pk_live = ["pk", "live", "51AbCdEfGhIjKlMnOpQr"].join("_");
+        let gitlab_tok = ["glpat", "1234567890abcdefghij"].join("-");
+        let gcp_tok = format!("{}{}", "AIzaSy", "DaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe");
+        let hf_tok = ["hf", "1234567890abcdefghijklmnop"].join("_");
+        let gsk_tok = ["gsk", "1234567890abcdefghijklmnop"].join("_");
+        let gh_pat = ["github", "pat", "11AAAAAA0123456789abcdef"].join("_");
+        let pem_hdr = ["-----BEGIN", "RSA", "PRIVATE KEY-----"].join(" ");
+
+        let mut corr = BlastRadiusCorrelator::new();
+        corr.register_program(ProgramPortfolioProfile::active("h1:sec", 4_000.0))
+            .expect("reg");
+
+        let bypass_reproducers = vec![
+            "svc_api_key=supersecret123456".to_owned(),
+            format!("é{aws_tok}"),
+            format!("é{slack_tok}"),
+            format!("é{jwt_tok}"),
+            format!("prod_{aws_tok}1"),
+            format!("v1{aws_tok}"),
+            format!("x{asia_tok}z"),
+            "xhttps://user:pass@db.internal".to_owned(),
+            format!("v1{openai_proj}"),
+            format!("v1{ant_tok}"),
+            format!("v1{sk_test}"),
+            format!("v1{rk_live}"),
+            format!("v1{pk_live}"),
+            format!("v1{gitlab_tok}"),
+            format!("é{gcp_tok}"),
+            format!("tenant{hf_tok}"),
+            format!("tenant{gsk_tok}"),
+            format!("v1{gh_pat}"),
+            format!("prefix{pem_hdr}suffix"),
+            "svc_client_secret:supersecret1234".to_owned(),
+            // Wave F `#350 #3` 4 residual bypasses:
+            format!("é{legacy_sk}"),
+            format!("v1{legacy_sk}"),
+            "redis://:supersecretpassword@redis.internal:6379".to_owned(),
+            r#"svc_api_key="supersecret123456""#.to_owned(),
+            "svc_api_key='supersecret123456'".to_owned(),
+            r#"{"api_key":"supersecret123456"}"#.to_owned(),
+            "éapi-key: supersecret123".to_owned(),
+            "éocp-apim-subscription-key: supersecret123".to_owned(),
+        ];
+
+        for bad in bypass_reproducers {
+            assert!(
+                contains_secret_or_escape(&bad),
+                "bypass reproducer `{bad}` MUST be rejected"
+            );
+            let res = corr.index_asset(&AuthorizedAssetFingerprint {
+                program_id: "h1:sec".into(),
+                asset_canonical: "app.sec.test".into(),
+                facets: vec![public_facet(FingerprintFacet::TechCpeVersion(bad.clone()))],
+                first_mover_prob: None,
+                collision_prob: None,
+                vendor_cluster: None,
+            });
+            assert!(
+                matches!(res, Err(BlastRadiusError::SecretOrInvalidFacet(_))),
+                "index_asset must reject `{bad}` fail-closed"
+            );
+        }
+
+        // Benign tech/CPE/CVE/hostname/URL/hash facets MUST NOT trigger false positives.
+        let benign_tokens = [
+            "nginx",
+            "openssl",
+            "v1.2.3",
+            "cpe:2.3:a:acme:app:1.0",
+            "cpe:2.3:a:nginx:nginx:1.25.3",
+            "cpe:2.3:a:openssl:openssl:3.0.14",
+            "CVE-2025-12345",
+            "CWE-639",
+            "https://app.example.com",
+            "https://api.example.com:8443/v2/health",
+            "redis://redis.internal:6379/0",
+            "*.cdn-vendor.net",
+            "flask-sqlalchemy-extension-v3",
+            "task-scheduler-worker-pool-v2",
+            "disk-encryption-service-v1-0",
+            "openid-connect-jwt-auth",
+        ];
+        for ok in benign_tokens {
+            assert!(
+                !contains_secret_or_escape(ok),
+                "benign facet `{ok}` must NOT be flagged as secret"
+            );
+            assert!(
+                corr.index_asset(&AuthorizedAssetFingerprint {
+                    program_id: "h1:sec".into(),
+                    asset_canonical: "app.sec.test".into(),
+                    facets: vec![public_facet(FingerprintFacet::TechCpeVersion(ok.to_owned()))],
+                    first_mover_prob: None,
+                    collision_prob: None,
+                    vendor_cluster: None,
+                })
+                .is_ok(),
+                "benign facet `{ok}` must index cleanly"
+            );
         }
     }
 }

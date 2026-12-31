@@ -665,4 +665,46 @@ mod tests {
         assert!(r_cf_lock.expect("cf lock").protected_by_txt_or_caa);
         assert!(d_cf_lock.is_none());
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_dangling_record_analyzer_never_panics_and_suppression_blocks_deltas(
+            host in "[a-z0-9.-]{0,40}",
+            cnames in proptest::collection::vec("[a-z0-9.-]{0,48}", 0..5),
+            txts in proptest::collection::vec(".{0,48}", 0..4),
+            ns_records in proptest::collection::vec("[a-z0-9.-]{0,48}", 0..3),
+            caa_records in proptest::collection::vec(".{0,48}", 0..3),
+            nxdomain_observed in proptest::bool::ANY,
+            body in proptest::option::of(".{0,96}"),
+        ) {
+            let analyzer = DanglingRecordAnalyzer::new();
+            let input = DnsAuditInput {
+                host,
+                cnames,
+                txts,
+                ns_records,
+                caa_records,
+                resolved_ips: Vec::new(),
+                nxdomain_observed,
+                captured_http_status: None,
+                captured_http_body: body,
+            };
+            let (res, delta) = analyzer.audit_with_delta("h1:prop", &input);
+            match (res, delta) {
+                (None, None) => {}
+                (Some(r), Some(d)) => {
+                    proptest::prop_assert!(!r.protected_by_txt_or_caa);
+                    proptest::prop_assert_eq!(d.kind, DeltaEventKind::DanglingRecordDetected);
+                    proptest::prop_assert_eq!(d.canonical_key, r.host);
+                }
+                (Some(r), None) => {
+                    proptest::prop_assert!(r.protected_by_txt_or_caa);
+                    proptest::prop_assert!(!r.differential_confirmed);
+                }
+                (None, Some(_)) => {
+                    proptest::prop_assert!(false, "delta emitted without audit result");
+                }
+            }
+        }
+    }
 }

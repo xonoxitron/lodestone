@@ -1969,8 +1969,8 @@ impl SecurityTxtFetcher {
     }
 }
 
-/// Offline / air-gapped JSON fixture connector (`LocalFixtureConnector`) for deterministic
-/// testing, local engagements, and `lodestone demo`.
+/// Offline / air-gapped JSON and TOML fixture connector (`LocalFixtureConnector`) for
+/// deterministic testing, local engagements, and `lodestone demo`.
 #[derive(Debug, Clone)]
 pub struct LocalFixtureConnector {
     source: FixtureSource,
@@ -1982,9 +1982,50 @@ enum FixtureSource {
     Records(Vec<ProgramRecord>),
 }
 
+#[derive(Debug, Deserialize)]
+struct TomlFixtureEnvelope {
+    programs: Vec<ProgramRecord>,
+}
+
+fn parse_toml_fixture_bytes(bytes: &[u8]) -> Result<Vec<ProgramRecord>, ScopeGovError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| ScopeGovError::Parse(format!("TOML fixture is not valid UTF-8: {e}")))?;
+    if let Ok(mut env) = toml::from_str::<TomlFixtureEnvelope>(text) {
+        for rec in &mut env.programs {
+            finalize_program_record(rec)?;
+        }
+        return Ok(env.programs);
+    }
+    if let Ok(mut single) = toml::from_str::<ProgramRecord>(text) {
+        finalize_program_record(&mut single)?;
+        return Ok(vec![single]);
+    }
+    let toml_val: toml::Value = toml::from_str(text)
+        .map_err(|e| ScopeGovError::Parse(format!("invalid TOML fixture: {e}")))?;
+    let json_val = serde_json::to_value(toml_val)?;
+    let arr_val = if let Some(progs) = json_val.get("programs").and_then(Value::as_array) {
+        Value::Array(progs.clone())
+    } else if json_val.is_object() {
+        Value::Array(vec![json_val])
+    } else {
+        return Err(ScopeGovError::Parse(
+            "TOML fixture must be a ProgramRecord table or contain a `[[programs]]` array".into(),
+        ));
+    };
+    let plat = arr_val
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.get("platform"))
+        .and_then(Value::as_str)
+        .map(parse_platform_str)
+        .unwrap_or(Platform::Custom);
+    let encoded = serde_json::to_vec(&arr_val)?;
+    parse_bounty_targets_platform_json(plat, &encoded, now_unix_secs())
+}
+
 impl LocalFixtureConnector {
-    /// Creates a connector that reads a JSON array of [`ProgramRecord`]s (or simplified
-    /// platform JSON) from `path`.
+    /// Creates a connector that reads a JSON or TOML fixture of [`ProgramRecord`]s (or
+    /// simplified platform scope definitions) from `path`.
     #[must_use]
     pub fn from_file(path: PathBuf) -> Self {
         Self {
@@ -2037,6 +2078,14 @@ impl ScopeConnector for LocalFixtureConnector {
                         limit: MAX_FEED_RESPONSE_BYTES,
                     });
                 }
+                let is_toml_ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+                if is_toml_ext {
+                    let parsed = parse_toml_fixture_bytes(&bytes)?;
+                    return Ok(FeedFetchResult::Updated(parsed));
+                }
                 if let Ok(mut records) = serde_json::from_slice::<Vec<ProgramRecord>>(&bytes) {
                     for rec in &mut records {
                         finalize_program_record(rec)?;
@@ -2060,5 +2109,91 @@ impl ScopeConnector for LocalFixtureConnector {
                 Ok(FeedFetchResult::Updated(parsed))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use lodestone_core::CoreError;
+
+    #[test]
+    fn parse_platform_str_and_safe_harbor_and_base64_and_error_variants() {
+        assert_eq!(parse_platform_str("hackerone"), Platform::HackerOne);
+        assert_eq!(parse_platform_str("h1"), Platform::HackerOne);
+        assert_eq!(parse_platform_str("bugcrowd"), Platform::Bugcrowd);
+        assert_eq!(parse_platform_str("bc"), Platform::Bugcrowd);
+        assert_eq!(parse_platform_str("intigriti"), Platform::Intigriti);
+        assert_eq!(parse_platform_str("yeswehack"), Platform::YesWeHack);
+        assert_eq!(parse_platform_str("ywh"), Platform::YesWeHack);
+        assert_eq!(parse_platform_str("federacy"), Platform::Federacy);
+        assert_eq!(parse_platform_str("immunefi"), Platform::Immunefi);
+        assert_eq!(parse_platform_str("hackenproof"), Platform::HackenProof);
+        assert_eq!(parse_platform_str("bugbountych"), Platform::BugBountyCh);
+        assert_eq!(parse_platform_str("unknown"), Platform::Custom);
+
+        assert_eq!(parse_safe_harbor_tier("full"), SafeHarborTier::Full);
+        assert_eq!(parse_safe_harbor_tier("gold"), SafeHarborTier::Full);
+        assert_eq!(parse_safe_harbor_tier("partial"), SafeHarborTier::Partial);
+        assert_eq!(parse_safe_harbor_tier("none"), SafeHarborTier::None);
+        assert_eq!(parse_safe_harbor_tier("no"), SafeHarborTier::None);
+        assert_eq!(parse_safe_harbor_tier("other"), SafeHarborTier::Unknown);
+
+        assert_eq!(encode_base64_standard(b"a"), "YQ==");
+        assert_eq!(encode_base64_standard(b"ab"), "YWI=");
+        assert_eq!(encode_base64_standard(b"abc"), "YWJj");
+
+        // Production constructors & trait metadata coverage (no network I/O).
+        let btd = BountyTargetsDataConnector::new(Duration::from_secs(5))
+            .expect("btd")
+            .with_platforms(vec![Platform::HackerOne, Platform::Custom])
+            .with_max_response_bytes(1024);
+        assert_eq!(btd.id(), "bounty_targets_data");
+        assert_eq!(btd.platform(), None);
+
+        let h1 = HackerOneDirectConnector::new(None, Some("u"), Some("t"), Duration::from_secs(5), false)
+            .expect("h1");
+        assert_eq!(h1.id(), "hackerone_direct");
+        assert_eq!(h1.platform(), Some(Platform::HackerOne));
+        assert!(format!("{h1:?}").contains("[REDACTED]"));
+
+        let bc = BugcrowdDirectConnector::new(None, Duration::from_secs(5), false).expect("bc");
+        assert_eq!(bc.id(), "bugcrowd_direct");
+        assert_eq!(bc.platform(), Some(Platform::Bugcrowd));
+
+        let inti = IntigritiDirectConnector::new(None, Some("tok"), Duration::from_secs(5), false)
+            .expect("inti");
+        assert_eq!(inti.id(), "intigriti_direct");
+        assert_eq!(inti.platform(), Some(Platform::Intigriti));
+        assert!(format!("{inti:?}").contains("[REDACTED]"));
+
+        let ywh = YesWeHackDirectConnector::new(None, Some("tok"), Duration::from_secs(5), false)
+            .expect("ywh");
+        assert_eq!(ywh.id(), "yeswehack_direct");
+        assert_eq!(ywh.platform(), Some(Platform::YesWeHack));
+        assert!(format!("{ywh:?}").contains("[REDACTED]"));
+
+        let imm = ImmunefiDirectConnector::new(None, Duration::from_secs(5), false).expect("imm");
+        assert_eq!(imm.id(), "immunefi_direct");
+        assert_eq!(imm.platform(), Some(Platform::Immunefi));
+
+        let hp = HackenProofDirectConnector::new(None, Duration::from_secs(5), false).expect("hp");
+        assert_eq!(hp.id(), "hackenproof_direct");
+        assert_eq!(hp.platform(), Some(Platform::HackenProof));
+
+        let dio = DiscloseIoConnector::new(None, Duration::from_secs(5), false).expect("dio");
+        assert_eq!(dio.id(), "disclose_io");
+        assert_eq!(dio.platform(), None);
+
+        let loc = LocalFixtureConnector::from_records(Vec::new());
+        assert_eq!(loc.id(), "local_fixture");
+        assert_eq!(loc.platform(), None);
+
+        // ScopeGovError variants Display coverage.
+        let _ = ScopeGovError::Core(CoreError::Http("x".into())).to_string();
+        let _ = ScopeGovError::Io(std::io::Error::other("io")).to_string();
+        let _ = ScopeGovError::Json(serde_json::from_str::<Value>("{").unwrap_err()).to_string();
+        let _ = ScopeGovError::ExportValidation("bad".into()).to_string();
+        let _ = ScopeGovError::Chaos(crate::error::ChaosError::Http("c".into())).to_string();
     }
 }

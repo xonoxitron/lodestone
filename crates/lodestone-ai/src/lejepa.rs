@@ -30,6 +30,10 @@ pub const DEFAULT_REPLAY_CAPACITY: usize = 16_384;
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"LDSTJEPA";
 const CHECKPOINT_VERSION: u32 = 1;
+const MAX_STAGE_JSON_BYTES: usize = 64 * 1024;
+const MAX_CHECKPOINT_WEIGHT_ABS: f32 = 1e6;
+const MAX_P2_MARKER_ABS: f64 = 1e12;
+const MAX_P2_MARKER_POS: i64 = i64::MAX / 2;
 const MIN_STAGE_SAMPLES_FOR_ZSCORE: u64 = 32;
 const MAD_FLOOR: f32 = 0.05;
 const COLD_START_STEPS: f32 = 200.0;
@@ -39,6 +43,23 @@ const HIDDEN_DIM: usize = 128;
 const HEAD_HIDDEN_DIM: usize = 64;
 const HEAD_IN_DIM: usize = LATENT_DIM * 2 + 1;
 const SIGREG_K_NODES: usize = 17;
+
+mod serde_latent_array {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::LATENT_DIM;
+
+    pub fn serialize<S: Serializer>(arr: &[f32; LATENT_DIM], s: S) -> Result<S::Ok, S::Error> {
+        arr.as_slice().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[f32; LATENT_DIM], D::Error> {
+        let v = Vec::<f32>::deserialize(d)?;
+        v.try_into().map_err(|vec: Vec<f32>| {
+            serde::de::Error::invalid_length(vec.len(), &"64-element latent array")
+        })
+    }
+}
 
 /// Precomputed Epps-Pulley quadrature nodes `q_k = k * (3.0 / 16.0)` for `k = 0..17`.
 const SIGREG_Q_NODES: [f32; SIGREG_K_NODES] = [
@@ -138,11 +159,14 @@ pub struct TransitionRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JepaAssessment {
     /// Encoded pre-action latent `z_t`.
-    pub z_t: Vec<f32>,
+    #[serde(with = "serde_latent_array")]
+    pub z_t: [f32; LATENT_DIM],
     /// Predicted post-action latent `z_hat_{t+1}`.
-    pub z_hat_next: Vec<f32>,
+    #[serde(with = "serde_latent_array")]
+    pub z_hat_next: [f32; LATENT_DIM],
     /// Actual post-action latent `z_{t+1}`.
-    pub z_next: Vec<f32>,
+    #[serde(with = "serde_latent_array")]
+    pub z_next: [f32; LATENT_DIM],
     /// Euclidean latent prediction error `E_t = ||z_hat - z_next||_2`.
     pub prediction_energy: f32,
     /// Robust P^2 MAD z-score (`0.0` until `n_stage_samples >= 32`).
@@ -476,8 +500,11 @@ impl LinearLayer {
             }
         }
 
-        // 3. Optional dX[b, k] = sum_o dy[b, o] * W_t[k, o] (4 batch rows share W_t[k, :])
+        // 3. Optional dX[b, k] = sum_o dy[b, o] * W_t[k, o] (4 batch rows share W_t[k, :],
+        //    with 8-lane `[f32; 8]` accumulators for AVX2 FMA auto-vectorization).
         if let Some(dx_buf) = dx {
+            let chunks8 = n_dim / 8;
+            let rem_start = chunks8 * 8;
             let mut bi = 0_usize;
             while bi + 4 <= batch {
                 let dy0 = &dy[bi * n_dim..(bi + 1) * n_dim];
@@ -486,11 +513,30 @@ impl LinearLayer {
                 let dy3 = &dy[(bi + 3) * n_dim..(bi + 4) * n_dim];
                 for k in 0..k_dim {
                     let wrow = &self.w[k * n_dim..(k + 1) * n_dim];
-                    let mut s0 = 0.0_f32;
-                    let mut s1 = 0.0_f32;
-                    let mut s2 = 0.0_f32;
-                    let mut s3 = 0.0_f32;
-                    for o in 0..n_dim {
+                    let mut a0 = [0.0_f32; 8];
+                    let mut a1 = [0.0_f32; 8];
+                    let mut a2 = [0.0_f32; 8];
+                    let mut a3 = [0.0_f32; 8];
+                    for c in 0..chunks8 {
+                        let base = c * 8;
+                        for lane in 0..8 {
+                            let o = base + lane;
+                            let wko = wrow[o];
+                            a0[lane] += dy0[o] * wko;
+                            a1[lane] += dy1[o] * wko;
+                            a2[lane] += dy2[o] * wko;
+                            a3[lane] += dy3[o] * wko;
+                        }
+                    }
+                    let mut s0 =
+                        (a0[0] + a0[1]) + (a0[2] + a0[3]) + (a0[4] + a0[5]) + (a0[6] + a0[7]);
+                    let mut s1 =
+                        (a1[0] + a1[1]) + (a1[2] + a1[3]) + (a1[4] + a1[5]) + (a1[6] + a1[7]);
+                    let mut s2 =
+                        (a2[0] + a2[1]) + (a2[2] + a2[3]) + (a2[4] + a2[5]) + (a2[6] + a2[7]);
+                    let mut s3 =
+                        (a3[0] + a3[1]) + (a3[2] + a3[3]) + (a3[4] + a3[5]) + (a3[6] + a3[7]);
+                    for o in rem_start..n_dim {
                         let wko = wrow[o];
                         s0 += dy0[o] * wko;
                         s1 += dy1[o] * wko;
@@ -508,9 +554,17 @@ impl LinearLayer {
                 let dyb = &dy[bi * n_dim..(bi + 1) * n_dim];
                 for k in 0..k_dim {
                     let wrow = &self.w[k * n_dim..(k + 1) * n_dim];
-                    let mut s = 0.0_f32;
-                    for (&g, &wko) in dyb.iter().zip(wrow.iter()) {
-                        s += g * wko;
+                    let mut a = [0.0_f32; 8];
+                    for c in 0..chunks8 {
+                        let base = c * 8;
+                        for (lane, acc) in a.iter_mut().enumerate() {
+                            let o = base + lane;
+                            *acc += dyb[o] * wrow[o];
+                        }
+                    }
+                    let mut s = (a[0] + a[1]) + (a[2] + a[3]) + (a[4] + a[5]) + (a[6] + a[7]);
+                    for o in rem_start..n_dim {
+                        s += dyb[o] * wrow[o];
                     }
                     dx_buf[bi * k_dim + k] = s;
                 }
@@ -561,15 +615,25 @@ impl LinearLayer {
         let inv_bc2 = bc2.recip();
         let lr_step = lr * inv_bc1;
         let wd_keep = 1.0 - lr * weight_decay;
+        if !lr_step.is_finite() || !wd_keep.is_finite() {
+            return false;
+        }
+        let fast_coeff_safe = lr_step.abs() <= 1e4 && wd_keep.abs() <= 2.0;
 
         for i in 0..self.w.len() {
             let g = self.dw[i] * scale;
             let m = beta1 * self.mw[i] + (1.0 - beta1) * g;
             let v = beta2 * self.vw[i] + (1.0 - beta2) * g * g;
             let v_hat = v * inv_bc2;
-            let next_w = self.w[i] * wd_keep - lr_step * m / (v_hat.sqrt() + eps);
-            if !m.is_finite() || !v.is_finite() || !v_hat.is_finite() || !next_w.is_finite() {
+            if !m.is_finite() || !v.is_finite() || !v_hat.is_finite() || v_hat < 0.0 {
                 return false;
+            }
+            let w = self.w[i];
+            if !(fast_coeff_safe && w.abs() < 1e25 && m.abs() < 1e25) {
+                let next_w = w * wd_keep - lr_step * m / (v_hat.sqrt() + eps);
+                if !next_w.is_finite() {
+                    return false;
+                }
             }
         }
         for i in 0..self.b.len() {
@@ -577,9 +641,15 @@ impl LinearLayer {
             let m = beta1 * self.mb[i] + (1.0 - beta1) * g;
             let v = beta2 * self.vb[i] + (1.0 - beta2) * g * g;
             let v_hat = v * inv_bc2;
-            let next_b = self.b[i] - lr_step * m / (v_hat.sqrt() + eps);
-            if !m.is_finite() || !v.is_finite() || !v_hat.is_finite() || !next_b.is_finite() {
+            if !m.is_finite() || !v.is_finite() || !v_hat.is_finite() || v_hat < 0.0 {
                 return false;
+            }
+            let b = self.b[i];
+            if !(fast_coeff_safe && b.abs() < 1e25 && m.abs() < 1e25) {
+                let next_b = b - lr_step * m / (v_hat.sqrt() + eps);
+                if !next_b.is_finite() {
+                    return false;
+                }
             }
         }
         true
@@ -858,29 +928,43 @@ impl LayerNormLayer {
         let inv_bc1 = bc1.recip();
         let inv_bc2 = bc2.recip();
         let lr_step = lr * inv_bc1;
+        if !lr_step.is_finite() {
+            return false;
+        }
+        let fast_coeff_safe = lr_step.abs() <= 1e4;
         for i in 0..self.dim {
             let gg = self.dgamma[i] * scale;
             let mg = beta1 * self.mg[i] + (1.0 - beta1) * gg;
             let vg = beta2 * self.vg[i] + (1.0 - beta2) * gg * gg;
             let vg_hat = vg * inv_bc2;
-            let next_g = self.gamma[i] - lr_step * mg / (vg_hat.sqrt() + eps);
 
             let gb = self.dbeta[i] * scale;
             let mb = beta1 * self.mb[i] + (1.0 - beta1) * gb;
             let vb = beta2 * self.vb[i] + (1.0 - beta2) * gb * gb;
             let vb_hat = vb * inv_bc2;
-            let next_b = self.beta[i] - lr_step * mb / (vb_hat.sqrt() + eps);
 
             if !mg.is_finite()
                 || !vg.is_finite()
                 || !vg_hat.is_finite()
-                || !next_g.is_finite()
+                || vg_hat < 0.0
                 || !mb.is_finite()
                 || !vb.is_finite()
                 || !vb_hat.is_finite()
-                || !next_b.is_finite()
+                || vb_hat < 0.0
             {
                 return false;
+            }
+            if !(fast_coeff_safe
+                && self.gamma[i].abs() < 1e25
+                && mg.abs() < 1e25
+                && self.beta[i].abs() < 1e25
+                && mb.abs() < 1e25)
+            {
+                let next_g = self.gamma[i] - lr_step * mg / (vg_hat.sqrt() + eps);
+                let next_b = self.beta[i] - lr_step * mb / (vb_hat.sqrt() + eps);
+                if !next_g.is_finite() || !next_b.is_finite() {
+                    return false;
+                }
             }
         }
         true
@@ -941,6 +1025,15 @@ impl LayerNormLayer {
 
 #[inline]
 pub(crate) fn sigmoid_f32(x: f32) -> f32 {
+    if !x.is_finite() {
+        return if x.is_nan() {
+            0.5
+        } else if x.is_sign_positive() {
+            1.0
+        } else {
+            0.0
+        };
+    }
     if x >= 0.0 {
         let e = (-x).exp();
         1.0 / (1.0 + e)
@@ -952,24 +1045,38 @@ pub(crate) fn sigmoid_f32(x: f32) -> f32 {
 
 #[inline]
 fn softmax_scaled_fixed<const K: usize>(logits: &[f32; K], temp: f32) -> [f32; K] {
-    let inv_t = temp.clamp(0.25, 5.0).recip();
+    let safe_temp = if temp.is_finite() {
+        temp.clamp(0.25, 5.0)
+    } else {
+        1.0
+    };
+    let inv_t = safe_temp.recip();
+    let mut clean = [0.0_f32; K];
     let mut max_v = f32::NEG_INFINITY;
-    for &v in logits {
-        let s = v * inv_t;
+    for i in 0..K {
+        let s = sanitize_f32(logits[i]) * inv_t;
+        clean[i] = s;
         if s > max_v {
             max_v = s;
         }
     }
+    if !max_v.is_finite() {
+        return [1.0 / K as f32; K];
+    }
     let mut out = [0.0_f32; K];
     let mut sum = 0.0_f32;
     for i in 0..K {
-        let e = (logits[i] * inv_t - max_v).exp();
-        out[i] = e;
-        sum += e;
+        let e = (clean[i] - max_v).exp();
+        let e_safe = if e.is_finite() { e } else { 0.0 };
+        out[i] = e_safe;
+        sum += e_safe;
     }
-    let inv_sum = sum.max(1e-12).recip();
+    if !sum.is_finite() || sum <= 1e-12 {
+        return [1.0 / K as f32; K];
+    }
+    let inv_sum = sum.recip();
     for v in &mut out {
-        *v *= inv_sum;
+        *v = (*v * inv_sum).clamp(0.0, 1.0);
     }
     out
 }
@@ -1185,12 +1292,16 @@ impl EncoderNet {
 
     /// Zero-allocation stack-buffered single-sample forward pass (`~15 us`).
     fn forward_single(&self, x: &[f32; STATE_DIM]) -> [f32; LATENT_DIM] {
+        let mut clean_x = [0.0_f32; STATE_DIM];
+        for (dst, &src) in clean_x.iter_mut().zip(x.iter()) {
+            *dst = sanitize_f32(src).clamp(-1e4, 1e4);
+        }
         let mut buf1 = [0.0_f32; HIDDEN_DIM];
         let mut h1 = [0.0_f32; HIDDEN_DIM];
         let mut r1 = [0.0_f32; HIDDEN_DIM];
         let mut r2 = [0.0_f32; HIDDEN_DIM];
 
-        self.fc1.forward_single_into(x, &mut buf1);
+        self.fc1.forward_single_into(&clean_x, &mut buf1);
         self.ln1.forward_single_into(&buf1, &mut h1, true);
 
         self.res_fc1.forward_single_into(&h1, &mut buf1);
@@ -1200,12 +1311,15 @@ impl EncoderNet {
         self.res_ln2.forward_single_into(&buf1, &mut r2, false);
 
         for i in 0..HIDDEN_DIM {
-            let v = h1[i] + r2[i];
+            let v = sanitize_f32(h1[i] + r2[i]);
             buf1[i] = v * sigmoid_f32(v);
         }
 
         let mut z = [0.0_f32; LATENT_DIM];
         self.fc_out.forward_single_into(&buf1, &mut z);
+        for v in &mut z {
+            *v = sanitize_f32(*v);
+        }
         z
     }
 
@@ -1625,8 +1739,10 @@ impl LayaHeadsNet {
         energy: f32,
     ) -> [f32; HEAD_IN_DIM] {
         let mut inp = [0.0_f32; HEAD_IN_DIM];
-        inp[..LATENT_DIM].copy_from_slice(z_t);
-        inp[LATENT_DIM..LATENT_DIM * 2].copy_from_slice(delta_z);
+        for i in 0..LATENT_DIM {
+            inp[i] = sanitize_f32(z_t[i]).clamp(-1e4, 1e4);
+            inp[LATENT_DIM + i] = sanitize_f32(delta_z[i]).clamp(-1e4, 1e4);
+        }
         inp[LATENT_DIM * 2] = sanitize_f32(energy).clamp(0.0, 20.0);
         inp
     }
@@ -1662,8 +1778,8 @@ impl LayaHeadsNet {
         self.head_stage.forward_single_into(h, &mut l_stage);
         self.head_severity.forward_single_into(h, &mut l_sev);
 
-        let l_anom = l_anom_arr[0];
-        let l_fp = l_fp_arr[0];
+        let l_anom = sanitize_f32(l_anom_arr[0]);
+        let l_fp = sanitize_f32(l_fp_arr[0]);
         let p_anom = sigmoid_f32(l_anom / self.temperatures[0].clamp(0.25, 5.0));
         let p_fp = sigmoid_f32(l_fp / self.temperatures[1].clamp(0.25, 5.0));
         let next_stage_probs = softmax_scaled_fixed(&l_stage, self.temperatures[2]);
@@ -1679,7 +1795,7 @@ impl LayaHeadsNet {
             p_likely_fp_or_waf_noise: p_fp,
             next_stage_probs,
             severity_probs,
-            expected_severity,
+            expected_severity: sanitize_f32(expected_severity).clamp(0.0, 4.0),
             raw_binary_logits: [l_anom, l_fp],
         }
     }
@@ -2096,7 +2212,12 @@ impl P2Quantile {
         if !self.p.is_finite() || !(0.01..=0.99).contains(&self.p) {
             return false;
         }
-        if self.init.len() > 5 || !self.init.iter().all(|v| v.is_finite()) {
+        if self.init.len() > 5
+            || !self
+                .init
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= MAX_P2_MARKER_ABS)
+        {
             return false;
         }
         if self.count > 0 && self.init.is_empty() {
@@ -2105,10 +2226,29 @@ impl P2Quantile {
         if self.count >= 5 && self.init.len() < 5 {
             return false;
         }
-        if !self.q.iter().all(|v| v.is_finite())
-            || !self.np.iter().all(|v| v.is_finite())
-            || !self.dn.iter().all(|v| v.is_finite())
+        if !self
+            .q
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= MAX_P2_MARKER_ABS)
+            || !self
+                .np
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_P2_MARKER_POS as f64)
+            || !self
+                .dn
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
         {
+            return false;
+        }
+        if self.init.len() == 5 {
+            for w in self.q.windows(2) {
+                if w[0] > w[1] {
+                    return false;
+                }
+            }
+        }
+        if self.n[0] < 1 || self.n[4] > MAX_P2_MARKER_POS {
             return false;
         }
         for w in self.n.windows(2) {
@@ -2124,6 +2264,7 @@ impl P2Quantile {
         if !x.is_finite() {
             return;
         }
+        let x = x.clamp(-MAX_P2_MARKER_ABS, MAX_P2_MARKER_ABS);
         self.count = self.count.saturating_add(1);
         if self.init.len() < 5 {
             self.init.push(x);
@@ -2153,17 +2294,17 @@ impl P2Quantile {
         };
 
         for i in (k + 1)..5 {
-            self.n[i] = self.n[i].saturating_add(1);
+            self.n[i] = self.n[i].saturating_add(1).min(MAX_P2_MARKER_POS);
         }
         for i in 0..5 {
-            self.np[i] += self.dn[i];
+            self.np[i] = (self.np[i] + self.dn[i]).clamp(0.0, MAX_P2_MARKER_POS as f64);
         }
 
         for i in 1..4 {
             let d = self.np[i] - self.n[i] as f64;
-            if (d >= 1.0 && self.n[i + 1] - self.n[i] > 1)
-                || (d <= -1.0 && self.n[i - 1] - self.n[i] < -1)
-            {
+            let gap_right = i128::from(self.n[i + 1]) - i128::from(self.n[i]);
+            let gap_left = i128::from(self.n[i - 1]) - i128::from(self.n[i]);
+            if (d >= 1.0 && gap_right > 1) || (d <= -1.0 && gap_left < -1) {
                 let d_sign = if d >= 0.0 { 1_i64 } else { -1_i64 };
                 let q_para = self.parabolic(i, d_sign as f64);
                 if q_para.is_finite() && self.q[i - 1] < q_para && q_para < self.q[i + 1] {
@@ -2174,7 +2315,9 @@ impl P2Quantile {
                         self.q[i] = q_lin;
                     }
                 }
-                self.n[i] = self.n[i].saturating_add(d_sign);
+                self.n[i] = self.n[i]
+                    .saturating_add(d_sign)
+                    .clamp(1, MAX_P2_MARKER_POS);
             }
         }
     }
@@ -2196,7 +2339,7 @@ impl P2Quantile {
 
     fn linear(&self, i: usize, d: i64) -> f64 {
         let idx = (i as i64 + d).clamp(0, 4) as usize;
-        let denom = (self.n[idx] - self.n[i]) as f64;
+        let denom = (i128::from(self.n[idx]) - i128::from(self.n[i])) as f64;
         if denom.abs() < 1e-12 {
             return self.q[i];
         }
@@ -2288,15 +2431,25 @@ impl StageEnergyStats {
         self.n_samples
     }
 
-    /// Computes robust MAD z-score (`0.0` until `n_samples >= 32`; MAD floored at `0.05`).
+    /// Computes robust MAD z-score in `f64` before clamping to `[-10.0, 10.0]` (`0.0` until
+    /// `n_samples >= 32`; MAD floored at `0.05`, immune to `f64->f32` overflow NaN).
     #[must_use]
     pub fn z_score(&self, energy: f32) -> f32 {
         if self.n_samples < MIN_STAGE_SAMPLES_FOR_ZSCORE || !energy.is_finite() {
             return 0.0;
         }
-        let med = self.median.estimate() as f32;
-        let mad = (self.mad.estimate() as f32).max(MAD_FLOOR);
-        ((energy - med) / (1.4826 * mad)).clamp(-10.0, 10.0)
+        let med = self.median.estimate();
+        let mad_raw = self.mad.estimate();
+        if !med.is_finite() || !mad_raw.is_finite() {
+            return 0.0;
+        }
+        let mad = mad_raw.max(f64::from(MAD_FLOOR));
+        let z = (f64::from(energy) - med) / (1.4826 * mad);
+        if z.is_finite() {
+            z.clamp(-10.0, 10.0) as f32
+        } else {
+            0.0
+        }
     }
 }
 
@@ -2304,8 +2457,21 @@ impl StageEnergyStats {
 // LeJEPA World Model
 // ============================================================================
 
+#[derive(Deserialize)]
+struct LeJepaConfigRaw {
+    seed: u64,
+    lr: f32,
+    weight_decay: f32,
+    lambda_sig: f32,
+    sigreg_slices: usize,
+    batch_size: usize,
+    replay_capacity: usize,
+    min_replay_to_train: usize,
+}
+
 /// Configuration for [`LeJepaWorldModel`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "LeJepaConfigRaw")]
 pub struct LeJepaConfig {
     /// Deterministic PRNG seed for Xavier init, SIGReg slicing, and batch sampling.
     pub seed: u64,
@@ -2323,6 +2489,58 @@ pub struct LeJepaConfig {
     pub replay_capacity: usize,
     /// Minimum replay buffer entries required before running `online_step` (default `8`).
     pub min_replay_to_train: usize,
+}
+
+impl From<LeJepaConfigRaw> for LeJepaConfig {
+    fn from(raw: LeJepaConfigRaw) -> Self {
+        Self {
+            seed: raw.seed,
+            lr: raw.lr,
+            weight_decay: raw.weight_decay,
+            lambda_sig: raw.lambda_sig,
+            sigreg_slices: raw.sigreg_slices,
+            batch_size: raw.batch_size,
+            replay_capacity: raw.replay_capacity,
+            min_replay_to_train: raw.min_replay_to_train,
+        }
+        .sanitized()
+    }
+}
+
+impl LeJepaConfig {
+    /// Returns a sanitized config with bounded hyperparameters and safe allocation dimensions.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let lr = if self.lr.is_finite() && self.lr > 0.0 {
+            self.lr.clamp(1e-6, 0.5)
+        } else {
+            1e-3
+        };
+        let weight_decay = if self.weight_decay.is_finite() {
+            self.weight_decay.clamp(0.0, 0.5)
+        } else {
+            1e-4
+        };
+        let lambda_sig = if self.lambda_sig.is_finite() {
+            self.lambda_sig.clamp(0.0, 1.0)
+        } else {
+            0.25
+        };
+        let sigreg_slices = self.sigreg_slices.clamp(1, 256);
+        let batch_size = self.batch_size.clamp(1, 1024);
+        let replay_capacity = self.replay_capacity.clamp(1, 131_072);
+        let min_replay_to_train = self.min_replay_to_train.clamp(1, replay_capacity);
+        Self {
+            seed: self.seed,
+            lr,
+            weight_decay,
+            lambda_sig,
+            sigreg_slices,
+            batch_size,
+            replay_capacity,
+            min_replay_to_train,
+        }
+    }
 }
 
 impl Default for LeJepaConfig {
@@ -2363,19 +2581,20 @@ pub struct LeJepaWorldModel {
 }
 
 impl LeJepaWorldModel {
-    /// Initializes a deterministic [`LeJepaWorldModel`] with zero external weights.
+    /// Initializes a deterministic [`LeJepaWorldModel`] with zero external weights and sanitized config.
     #[must_use]
     pub fn new(cfg: LeJepaConfig) -> Self {
+        let cfg = cfg.sanitized();
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
         let encoder = EncoderNet::new(&mut rng);
         let predictor = PredictorNet::new(LATENT_DIM + ACTION_DIM, &mut rng);
         let masked_predictor = PredictorNet::new(LATENT_DIM, &mut rng);
         let heads = LayaHeadsNet::new(&mut rng);
-        let replay_cap = cfg.replay_capacity.max(1);
+        let replay_cap = cfg.replay_capacity;
         let replay_slots = Vec::with_capacity(replay_cap.min(1024));
         let priority_tree = PriorityFenwick::new(replay_cap);
         let stage_stats = std::array::from_fn(|_| StageEnergyStats::new());
-        let scratch = TrainScratch::new(cfg.batch_size.max(1));
+        let scratch = TrainScratch::new(cfg.batch_size);
         Self {
             cfg,
             rng,
@@ -2533,21 +2752,21 @@ impl LeJepaWorldModel {
             dist_sq += pred_err * pred_err;
             norm_sq += z_next[d] * z_next[d];
         }
-        let energy = dist_sq.sqrt();
+        let energy = sanitize_f32(dist_sq.sqrt()).max(0.0);
         let stage = stage_idx.min(NUM_STAGE_CHOICES - 1);
-        let z_e = self.stage_stats[stage].z_score(energy);
-        let r_ood = norm_sq / LATENT_DIM as f32;
+        let z_e = sanitize_f32(self.stage_stats[stage].z_score(energy)).clamp(-10.0, 10.0);
+        let r_ood = sanitize_f32(norm_sq / LATENT_DIM as f32).max(0.0);
         let w_jepa = self.cold_start_weight();
         let raw_anom = sigmoid_f32(0.8 * (z_e - 2.2) + 1.2 * (r_ood - 1.5));
-        let anomaly_prob = (raw_anom * w_jepa).clamp(0.0, 1.0);
+        let anomaly_prob = sanitize_f32(raw_anom * w_jepa).clamp(0.0, 1.0);
         // Feed state transition `z_next - z_t` plus prediction surprise `energy` so LayaHeadsNet
         // shares the exact same semantic input distribution as counterfactual MPC (`z_bar - z_t`).
         let head_outputs = self.evaluate_heads(&z_t, &state_delta, energy);
 
         JepaAssessment {
-            z_t: z_t.to_vec(),
-            z_hat_next: z_hat.to_vec(),
-            z_next: z_next.to_vec(),
+            z_t,
+            z_hat_next: z_hat,
+            z_next,
             prediction_energy: energy,
             energy_z_score: z_e,
             ood_norm_ratio: r_ood,
@@ -3041,6 +3260,11 @@ impl LatentWorldModel for LeJepaWorldModel {
         let labeled_steps = read_u64_le(payload, 20)?;
         let weight_count = read_u32_le(payload, 28)? as usize;
         let stage_json_len = read_u32_le(payload, 32)? as usize;
+        if stage_json_len > MAX_STAGE_JSON_BYTES {
+            return Err(AiError::CorruptCheckpoint(format!(
+                "stage stats JSON length {stage_json_len} exceeds {MAX_STAGE_JSON_BYTES} byte cap"
+            )));
+        }
 
         let expected_weight_count = self.parameter_count() + 4;
         if weight_count != expected_weight_count {
@@ -3066,9 +3290,9 @@ impl LatentWorldModel for LeJepaWorldModel {
         let mut weights = Vec::with_capacity(weight_count);
         for chunk in payload[36..weights_end].chunks_exact(4) {
             let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            if !val.is_finite() {
+            if !val.is_finite() || val.abs() > MAX_CHECKPOINT_WEIGHT_ABS {
                 return Err(AiError::CorruptCheckpoint(
-                    "non-finite float weight inside checkpoint".into(),
+                    "non-finite or out-of-range float weight inside checkpoint".into(),
                 ));
             }
             weights.push(val);
@@ -3121,16 +3345,34 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, AiError> {
     Ok(u64::from_le_bytes(arr))
 }
 
+/// Compile-time 256-entry IEEE 802.3 CRC32 (`0xEDB88320`) lookup table.
+const CRC32_IEEE_LUT: [u32; 256] = {
+    let mut table = [0_u32; 256];
+    let mut i = 0_usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0_usize;
+        while j < 8 {
+            if (c & 1) != 0 {
+                c = 0xEDB8_8320_u32 ^ (c >> 1);
+            } else {
+                c >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
 /// Pure-safe-Rust IEEE 802.3 CRC32 (`0xEDB88320`) used for weight checkpoint integrity.
 #[must_use]
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFF_u32;
     for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320_u32 & mask);
-        }
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = CRC32_IEEE_LUT[idx] ^ (crc >> 8);
     }
     !crc
 }
@@ -3781,5 +4023,118 @@ mod tests {
             hits > 150,
             "high-priority slot expected >150/200, got {hits}"
         );
+    }
+
+    #[test]
+    fn lejepa_hardening_p2_i64_overflow_f64_zscore_stage_json_cap_and_config_sanitization() {
+        // #273 #12: Crafted CRC32-valid checkpoint with i64::MIN / i64::MAX P2Quantile markers rejected!
+        let bad_p2 = P2Quantile {
+            p: 0.5,
+            count: 5,
+            init: vec![1.0, 2.0, 3.0, 4.0, 5.0],
+            q: [1.0, 2.0, 3.0, 4.0, 5.0],
+            n: [i64::MIN, 2, 3, 4, i64::MAX],
+            np: [1.0, -10.0, 3.0, 100.0, 5.0],
+            dn: [0.0, 0.25, 0.5, 0.75, 1.0],
+        };
+        assert!(!bad_p2.is_valid());
+        // Direct push on extreme markers also uses i128 and never panics!
+        let mut p2_extreme = bad_p2;
+        p2_extreme.push(2.5);
+        assert!(p2_extreme.estimate().is_finite());
+
+        // Non-monotone q or out-of-range markers rejected by is_valid().
+        let mut non_mono_q = P2Quantile::new(0.5);
+        for v in [1.0, 2.0, 3.0, 4.0, 5.0] {
+            non_mono_q.push(v);
+        }
+        assert!(non_mono_q.is_valid());
+        non_mono_q.q[2] = 100.0;
+        assert!(!non_mono_q.is_valid());
+
+        // #273 #31: f64->f32 overflow in StageEnergyStats::z_score stays finite in [-10, 10]!
+        let mut huge_stage = StageEnergyStats::new();
+        huge_stage.n_samples = 64;
+        huge_stage.median.count = 64;
+        huge_stage.median.init = vec![1e100; 5];
+        huge_stage.median.q = [1e100; 5];
+        huge_stage.mad.count = 64;
+        huge_stage.mad.init = vec![1e100; 5];
+        huge_stage.mad.q = [1e100; 5];
+        let z = huge_stage.z_score(1.5);
+        assert!(z.is_finite() && (-10.0..=10.0).contains(&z));
+
+        // #273 #31: Oversized stage_json_len (> 64 KiB) and out-of-range weight (1e38) rejected even with valid CRC32!
+        let wm = LeJepaWorldModel::new(LeJepaConfig::default());
+        let valid = wm.save_bytes();
+        let weights_end = 36 + (wm.parameter_count() + 4) * 4;
+        let oversized_json = vec![b' '; MAX_STAGE_JSON_BYTES + 16];
+        let mut oversized_ckpt = Vec::with_capacity(weights_end + oversized_json.len() + 4);
+        oversized_ckpt.extend_from_slice(&valid[..32]);
+        oversized_ckpt.extend_from_slice(&(oversized_json.len() as u32).to_le_bytes());
+        oversized_ckpt.extend_from_slice(&valid[36..weights_end]);
+        oversized_ckpt.extend_from_slice(&oversized_json);
+        let crc = crc32_ieee(&oversized_ckpt);
+        oversized_ckpt.extend_from_slice(&crc.to_le_bytes());
+        let mut target = LeJepaWorldModel::new(LeJepaConfig::default());
+        assert!(matches!(
+            target.load_bytes(&oversized_ckpt),
+            Err(AiError::CorruptCheckpoint(_))
+        ));
+
+        let mut huge_weight_ckpt = valid.clone();
+        huge_weight_ckpt[40..44].copy_from_slice(&1e38_f32.to_le_bytes());
+        let end = huge_weight_ckpt.len() - 4;
+        let w_crc = crc32_ieee(&huge_weight_ckpt[..end]);
+        huge_weight_ckpt[end..].copy_from_slice(&w_crc.to_le_bytes());
+        assert!(matches!(
+            target.load_bytes(&huge_weight_ckpt),
+            Err(AiError::CorruptCheckpoint(_))
+        ));
+
+        // #273 #31: Adversarial LeJepaConfig with usize::MAX / NaN sanitizes safely on deser & new().
+        let adv_cfg = LeJepaConfig {
+            seed: 42,
+            lr: f32::NAN,
+            weight_decay: f32::INFINITY,
+            lambda_sig: -5.0,
+            sigreg_slices: usize::MAX,
+            batch_size: usize::MAX,
+            replay_capacity: usize::MAX,
+            min_replay_to_train: usize::MAX,
+        };
+        let safe_cfg = adv_cfg.clone().sanitized();
+        assert!(safe_cfg.lr.is_finite() && safe_cfg.lr > 0.0);
+        assert!(safe_cfg.batch_size <= 1024);
+        assert!(safe_cfg.replay_capacity <= 131_072);
+        let _wm_safe = LeJepaWorldModel::new(adv_cfg);
+
+        // #275 #22: JepaAssessment serde roundtrip with stack-allocated [f32; 64] arrays.
+        let assess = wm.score_readonly(
+            &synthetic_state(1, 0.0),
+            &FeatureEncoder::encode_probe_action(ProbeAction::HttpFingerprint),
+            &synthetic_state(2, 0.3),
+            0,
+        );
+        let json = serde_json::to_string(&assess).expect("assess ser");
+        let back: JepaAssessment = serde_json::from_str(&json).expect("assess deser");
+        assert_eq!(back, assess);
+
+        // #320 #27: Non-finite inputs in EncoderNet::forward_single, sigmoid_f32, softmax_scaled_fixed
+        // and evaluate_heads never leak NaN into LayaHeadOutputs!
+        assert_eq!(sigmoid_f32(f32::NAN), 0.5);
+        assert_eq!(sigmoid_f32(f32::INFINITY), 1.0);
+        assert_eq!(sigmoid_f32(f32::NEG_INFINITY), 0.0);
+        let sm_nan = softmax_scaled_fixed(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0], f32::NAN);
+        assert!(sm_nan.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        let nan_state = FeatureVector160([f32::NAN; STATE_DIM]);
+        let z_nan = wm.encode(&nan_state);
+        assert!(z_nan.iter().all(|v| v.is_finite()));
+        let heads_nan = wm.evaluate_heads(&[f32::NAN; LATENT_DIM], &[f32::INFINITY; LATENT_DIM], f32::NAN);
+        assert!(heads_nan.p_high_value_anomaly.is_finite());
+        assert!(heads_nan.p_likely_fp_or_waf_noise.is_finite());
+        assert!(heads_nan.expected_severity.is_finite());
+        assert!(heads_nan.next_stage_probs.iter().all(|v| v.is_finite()));
+        assert!(heads_nan.severity_probs.iter().all(|v| v.is_finite()));
     }
 }

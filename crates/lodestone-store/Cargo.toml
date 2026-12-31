@@ -12,10 +12,12 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 flate2.workspace = true
 hex.workspace = true
+idna.workspace = true
 lodestone-core.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

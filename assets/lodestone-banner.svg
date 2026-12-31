@@ -1,0 +1,208 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" role="img" aria-label="LODESTONE: Authorized Autonomous Pentest and Bug Bounty Framework in Pure Safe Rust">
+  <defs>
+    <clipPath id="bnClip">
+      <rect x="0.5" y="0.5" width="1279" height="359" rx="14"/>
+    </clipPath>
+    <clipPath id="bnBayClip">
+      <rect x="0" y="0" width="276" height="278"/>
+    </clipPath>
+    <pattern id="bnDot" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.7" fill="#F1F5F9" fill-opacity="0.075"/>
+    </pattern>
+    <linearGradient id="bnRule" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="45%" stop-color="#38BDF8"/>
+      <stop offset="82%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <radialGradient id="bnGlow" cx="50%" cy="50%" r="54%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bnGoldGlow" cx="50%" cy="18%" r="44%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    
+    <linearGradient id="bn_octRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="bn_facetTL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E3A5F"/>
+      <stop offset="100%" stop-color="#0E1B2E"/>
+    </linearGradient>
+    <linearGradient id="bn_facetTR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#152C4E"/>
+    </linearGradient>
+    <linearGradient id="bn_facetBL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D1929"/>
+      <stop offset="100%" stop-color="#080F1A"/>
+    </linearGradient>
+    <linearGradient id="bn_facetBR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#153E5C"/>
+      <stop offset="100%" stop-color="#0C1F33"/>
+    </linearGradient>
+    <linearGradient id="bn_northNeedle" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="45%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="bn_southNeedle" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="bn_fluxL" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.75"/>
+      <stop offset="50%" stop-color="#3B82F6" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.75"/>
+    </linearGradient>
+    
+  </defs>
+
+  <g clip-path="url(#bnClip)">
+    <!-- Deep Obsidian Slate Canvas + Radar Coordinate Grid -->
+    <rect x="0" y="0" width="1280" height="360" fill="#080D14"/>
+    <rect x="0" y="0" width="1280" height="278" fill="url(#bnDot)"/>
+    <rect x="0" y="0" width="1280" height="3" fill="url(#bnRule)"/>
+
+    <!-- Subtle Ambient Magnetic Flux Arcs across Hero Background -->
+    <g fill="none" stroke="#3B82F6" stroke-opacity="0.11" stroke-width="1.2">
+      <path d="M 138 18 C 340 12, 470 78, 470 140 C 470 202, 340 268, 138 260"/>
+      <path d="M 138 2 C 420 -4, 620 68, 620 140 C 620 212, 420 284, 138 276"/>
+      <circle cx="138" cy="138" r="168" stroke-dasharray="4 8"/>
+      <circle cx="138" cy="138" r="224" stroke-dasharray="3 10" stroke-opacity="0.07"/>
+    </g>
+
+    <!-- Instrument Corner Registration Marks -->
+    <path d="M 18 18 L 26 18 M 22 14 L 22 22 M 1254 18 L 1262 18 M 1258 14 L 1258 22 M 18 260 L 26 260 M 22 256 L 22 264 M 1254 260 L 1262 260 M 1258 256 L 1258 264"
+          fill="none" stroke="#334E73" stroke-width="1" stroke-opacity="0.65"/>
+
+    <!-- ZONE 1: Left Magnetite Compass Emblem Bay (x=0..276, y=0..278) -->
+    <g clip-path="url(#bnBayClip)">
+      <circle cx="138" cy="138" r="126" fill="url(#bnGlow)"/>
+      <circle cx="138" cy="138" r="110" fill="url(#bnGoldGlow)"/>
+      <circle cx="138" cy="138" r="104" fill="none" stroke="#1F3047" stroke-width="1"/>
+      <path d="M241.11 151.57L248.05 152.49 M238.46 164.92L245.22 166.73 M234.08 177.80L240.55 180.48 M225.04 188.25L234.13 193.50 M220.51 201.31L226.06 205.57 M211.54 211.54L216.49 216.49 M201.31 220.51L205.57 226.06 M188.25 225.04L193.50 234.13 M177.80 234.08L180.48 240.55 M164.92 238.46L166.73 245.22 M151.57 241.11L152.49 248.05 M124.43 241.11L123.51 248.05 M111.08 238.46L109.27 245.22 M98.20 234.08L95.52 240.55 M87.75 225.04L82.50 234.13 M74.69 220.51L70.43 226.06 M64.46 211.54L59.51 216.49 M55.49 201.31L49.94 205.57 M50.96 188.25L41.87 193.50 M41.92 177.80L35.45 180.48 M37.54 164.92L30.78 166.73 M34.89 151.57L27.95 152.49 M34.89 124.43L27.95 123.51 M37.54 111.08L30.78 109.27 M41.92 98.20L35.45 95.52 M50.96 87.75L41.87 82.50 M55.49 74.69L49.94 70.43 M64.46 64.46L59.51 59.51 M74.69 55.49L70.43 49.94 M87.75 50.96L82.50 41.87 M98.20 41.92L95.52 35.45 M111.08 37.54L109.27 30.78 M124.43 34.89L123.51 27.95 M151.57 34.89L152.49 27.95 M164.92 37.54L166.73 30.78 M177.80 41.92L180.48 35.45 M188.25 50.96L193.50 41.87 M201.31 55.49L205.57 49.94 M211.54 64.46L216.49 59.51 M220.51 74.69L226.06 70.43 M225.04 87.75L234.13 82.50 M234.08 98.20L240.55 95.52 M238.46 111.08L245.22 109.27 M241.11 124.43L248.05 123.51" fill="none" stroke="#334E73" stroke-width="1" stroke-opacity="0.65"/>
+  <g transform="translate(138.00, 138.00) scale(0.56000)">
+    
+    <!-- Subtle Dipole Magnetic Flux Field Lines -->
+    <path d="M 0 -138 C -98 -134, -148 -72, -148 0 C -148 72, -98 134, 0 138"
+          fill="none" stroke="url(#bn_fluxL)" stroke-width="2.0" stroke-opacity="0.52"/>
+    <path d="M 0 -138 C 98 -134, 148 -72, 148 0 C 148 72, 98 134, 0 138"
+          fill="none" stroke="url(#bn_fluxL)" stroke-width="2.0" stroke-opacity="0.52"/>
+    <path d="M 0 -122 C -68 -114, -108 -58, -108 0 C -108 58, -68 114, 0 122"
+          fill="none" stroke="#38BDF8" stroke-width="1.3" stroke-opacity="0.32" stroke-dasharray="5 5"/>
+    <path d="M 0 -122 C 68 -114, 108 -58, 108 0 C 108 58, 68 114, 0 122"
+          fill="none" stroke="#3B82F6" stroke-width="1.3" stroke-opacity="0.36" stroke-dasharray="5 5"/>
+
+    <!-- Orbital Astrolabe Scope Ring & Intercardinal Pips -->
+    <circle cx="0" cy="0" r="126" fill="none" stroke="#334E73" stroke-width="1.5" stroke-opacity="0.72"/>
+    <circle cx="0" cy="0" r="106" fill="none" stroke="#38BDF8" stroke-width="1.1" stroke-opacity="0.30" stroke-dasharray="3 7"/>
+    <!-- Intercardinal Azimuth Pips (NE, SE, SW, NW) -->
+    <circle cx="89" cy="-89" r="3.8" fill="#080D14" stroke="#38BDF8" stroke-width="2.0"/>
+    <circle cx="89" cy="89" r="3.8" fill="#080D14" stroke="#3B82F6" stroke-width="2.0"/>
+    <circle cx="-89" cy="89" r="3.8" fill="#080D14" stroke="#3B82F6" stroke-width="2.0"/>
+    <circle cx="-89" cy="-89" r="3.8" fill="#080D14" stroke="#38BDF8" stroke-width="2.0"/>
+
+    <!-- Cardinal Sight Brackets (N, E, S, W) -->
+    <polygon points="0,-156 10,-138 -10,-138" fill="#F59E0B"/>
+    <polygon points="0,154 8,139 -8,139" fill="#38BDF8" fill-opacity="0.88"/>
+    <rect x="-156" y="-3.2" width="22" height="6.4" rx="2.5" fill="#3B82F6"/>
+    <rect x="134" y="-3.2" width="22" height="6.4" rx="2.5" fill="#38BDF8"/>
+
+    <!-- Faceted Magnetite Octahedron Crystal (4 crisp geometric facets) -->
+    <polygon points="0,-116 0,0 -100,0" fill="url(#bn_facetTL)"/>
+    <polygon points="0,-116 100,0 0,0" fill="url(#bn_facetTR)"/>
+    <polygon points="-100,0 0,0 0,116" fill="url(#bn_facetBL)"/>
+    <polygon points="100,0 0,116 0,0" fill="url(#bn_facetBR)"/>
+
+    <!-- Inner Crystal Refraction Facets -->
+    <polygon points="0,-78 66,0 0,78 -66,0" fill="none" stroke="#38BDF8" stroke-opacity="0.34" stroke-width="1.8"/>
+    <line x1="-100" y1="0" x2="100" y2="0" stroke="#7DD3FC" stroke-opacity="0.45" stroke-width="1.6"/>
+    <line x1="0" y1="-116" x2="0" y2="116" stroke="#F1F5F9" stroke-opacity="0.22" stroke-width="1.4"/>
+
+    <!-- Octahedron Outer Structural Bezel -->
+    <polygon points="0,-116 100,0 0,116 -100,0"
+             fill="none" stroke="url(#bn_octRim)" stroke-width="4.4" stroke-linejoin="round"/>
+
+    <!-- Secondary Horizontal Compass Wing Blades (East / West) -->
+    <polygon points="-76,0 -20,-12 -20,12" fill="#F1F5F9" fill-opacity="0.78"/>
+    <polygon points="76,0 20,-12 20,12" fill="#F1F5F9" fill-opacity="0.92"/>
+
+    <!-- True-North Precision Compass Needle (Gold North Spire + Cyan South Spire) -->
+    <polygon points="0,-106 20,0 0,-12" fill="url(#bn_northNeedle)"/>
+    <polygon points="0,-106 -20,0 0,-12" fill="#FDE68A" fill-opacity="0.95"/>
+    <polygon points="0,106 20,0 0,12" fill="#1D4ED8"/>
+    <polygon points="0,106 -20,0 0,12" fill="url(#bn_southNeedle)"/>
+
+    <!-- Central Machined Pivot Housing & Oracle Emerald Core -->
+    <circle cx="0" cy="0" r="21" fill="#080D14" stroke="#F1F5F9" stroke-width="3.6"/>
+    <circle cx="0" cy="0" r="11.5" fill="#10B981"/>
+    <circle cx="0" cy="0" r="4.6" fill="#ECFDF5"/>
+  </g>
+    </g>
+    <line x1="276" y1="28" x2="276" y2="250" stroke="#1F3047" stroke-width="1"/>
+
+    <!-- ZONE 2: Center Editorial Lockup (x=298..876) -->
+    <circle cx="305" cy="56" r="6" fill="#10B981" fill-opacity="0.22"/>
+    <circle cx="305" cy="56" r="3.2" fill="#10B981"/>
+    <text x="319" y="60" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11.0" font-weight="700" letter-spacing="1.5" fill="#7D93AE">AUTONOMOUS PENTEST · BUG BOUNTY VALUATION · CPU MICRO-AI</text>
+
+    <text x="298" y="138" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="68" font-weight="800" letter-spacing="7.5" fill="#F1F5F9">LODESTONE</text>
+
+    <rect x="300" y="154" width="548" height="3.2" rx="1.6" fill="url(#bnRule)"/>
+
+    <text x="300" y="193" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="17.2" font-weight="600" fill="#F1F5F9">True-north autonomous pentesting &amp; bug bounty for 2 GB pods.</text>
+
+    <text x="300" y="228" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="400" fill="#B4C4D8">Fail-Closed Scope AST · Zero-Key Chaos · LeJEPA+SIGReg · Dual CLI+Web TUI · 24-Tool MCP</text>
+
+    <!-- ZONE 3: Right Swiss Telemetry Rail (x=894..1280) -->
+    <line x1="894" y1="28" x2="894" y2="250" stroke="#1F3047" stroke-width="1"/>
+
+    <text x="920" y="60" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" letter-spacing="1.5" fill="#7D93AE">RELEASE</text>
+    <rect x="1084" y="43" width="160" height="25" rx="5" fill="#162234" stroke="#334E73" stroke-width="1"/>
+    <text x="1164" y="59.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.8" font-weight="700" fill="#F1F5F9">v0.1.0 · APACHE-2.0</text>
+
+    <line x1="920" y1="86" x2="1244" y2="86" stroke="#1F3047" stroke-width="1"/>
+    <text x="920" y="114" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" letter-spacing="1.4" fill="#7D93AE">POD PEAK</text>
+    <text x="1244" y="114" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.0" font-weight="700" fill="#38BDF8">7.71 MiB / 2 GB</text>
+
+    <line x1="920" y1="136" x2="1244" y2="136" stroke="#1F3047" stroke-width="1"/>
+    <text x="920" y="164" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" letter-spacing="1.4" fill="#7D93AE">TIER-1 AI</text>
+    <text x="1244" y="164" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.0" font-weight="700" fill="#A78BFA">51.8 us LeJEPA CPU</text>
+
+    <line x1="920" y1="186" x2="1244" y2="186" stroke="#1F3047" stroke-width="1"/>
+    <text x="920" y="214" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" letter-spacing="1.4" fill="#7D93AE">VERIFIED</text>
+    <text x="1244" y="214" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.0" font-weight="700" fill="#10B981">1,067 Pass · 95.1% Cov</text>
+    <line x1="920" y1="236" x2="1244" y2="236" stroke="#1F3047" stroke-width="1"/>
+
+    <!-- DOCKED VERIFIED TELEMETRY PILLS BAR (y=278..360) -->
+    <rect x="0" y="278" width="1280" height="82" fill="#0F1724"/>
+    <line x1="0" y1="278" x2="1280" y2="278" stroke="#1F3047" stroke-width="1"/>
+
+    <g>
+      <rect x="36" y="298" width="228" height="40" rx="8" fill="#162234" stroke="#1F3047" stroke-width="1"/>
+      <rect x="36" y="305" width="3.5" height="26" rx="1.8" fill="#38BDF8"/>
+      <text x="152.0" y="322.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11.8" font-weight="700" fill="#F1F5F9">Pure Safe Rust</text>
+      <rect x="281" y="298" width="228" height="40" rx="8" fill="#162234" stroke="#1F3047" stroke-width="1"/>
+      <rect x="281" y="305" width="3.5" height="26" rx="1.8" fill="#10B981"/>
+      <text x="397.0" y="322.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11.8" font-weight="700" fill="#F1F5F9">#![forbid(unsafe_code)]</text>
+      <rect x="526" y="298" width="228" height="40" rx="8" fill="#162234" stroke="#1F3047" stroke-width="1"/>
+      <rect x="526" y="305" width="3.5" height="26" rx="1.8" fill="#F59E0B"/>
+      <text x="642.0" y="322.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11.8" font-weight="700" fill="#F1F5F9">7.71 MiB Pod Peak</text>
+      <rect x="771" y="298" width="228" height="40" rx="8" fill="#162234" stroke="#1F3047" stroke-width="1"/>
+      <rect x="771" y="305" width="3.5" height="26" rx="1.8" fill="#A78BFA"/>
+      <text x="887.0" y="322.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11.8" font-weight="700" fill="#F1F5F9">6 SOTA Engines</text>
+      <rect x="1016" y="298" width="228" height="40" rx="8" fill="#162234" stroke="#1F3047" stroke-width="1"/>
+      <rect x="1016" y="305" width="3.5" height="26" rx="1.8" fill="#F43F5E"/>
+      <text x="1132.0" y="322.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11.8" font-weight="700" fill="#F1F5F9">Zero Auto-Submit</text>
+    </g>
+  </g>
+
+  <rect x="0.5" y="0.5" width="1279" height="359" rx="14" fill="none" stroke="#334E73" stroke-width="1.3"/>
+</svg>

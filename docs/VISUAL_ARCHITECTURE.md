@@ -1,8 +1,22 @@
 # LODESTONE 360° Visual Architecture, Actors, Blocks & Interop Atlas
 
-> **Complete visual engineering reference for LODESTONE (`v0.1.0`)**: every actor, trust boundary, pure-safe-Rust (`#![forbid(unsafe_code)]`) crate block, quantitative decision pipeline, adaptive 4-tier AI escalation loop, auth-footprint batch partitioner, prior-art collision pivoter, Bayesian/Dinic attack-graph engine, SQLite WAL v2 ER schema, state machines, dual CLI/Web/MCP control plane, 11-tool zero-overlap sibling delegation matrix, autonomous heartbeat, small-pod fleet topology, and all **6 non-overlapping SOTA Frontier engines** (Hawkes/Weibull Duplicate-Race + SLA Liquidity, 6-Axis Posture Lattice + Boiling-Frog Drift, FIDES Cross-Program Blast-Radius + HHI, Joint Shannon EIG + Role-Policy Matrix Solver, Exact/MC Shapley Attribution + 5-Signal Root-Cause CVD Clusterer, and Safe Anytime-Valid e-Processes / Wang-Ramdas e-BH / Page e-CUSUM)—rendered as **20 self-contained GitHub-Flavored Markdown (GFM) Mermaid diagrams** grounded 100% in live source code.
+<div align="center">
+  <img src="../assets/lodestone-logo.svg" alt="LODESTONE Brand Lockup" width="640" />
+</div>
 
-> **Verified Final Release Envelope:** `885 / 885` workspace tests PASS (debug & `--release`, `0` warnings, `0` `unsafe`, `0` panics, `0` banned crates) · Release binary `18.58 MiB` (`19,479,704` B) · Host Tier-0+1 RSS `10.02 MiB` · Hardened `2 GB` Docker image `118.01 MiB`, kernel `memory.peak` `7.64 MiB` (`daemon`) / `24.91 MiB` (full `demo`) · `27` top-level / `47` leaf CLI · `24` MCP tools (`19` core / `5` full) · `14` Web UI routes (`57.7 KB`) · `20` Mermaid diagrams here (`27` across docs) · `53` verified BibTeX citations (full breakdown in [`docs/BENCHMARKS.md`](BENCHMARKS.md)).
+> **Complete visual engineering reference for LODESTONE (`v0.1.0`) — Authorized Autonomous Pentest & Bug Bounty Framework**: every actor, trust boundary, pure-safe-Rust (`#![forbid(unsafe_code)]`) crate block, quantitative decision pipeline, adaptive 4-tier AI escalation loop, auth-footprint batch partitioner, prior-art collision pivoter, Bayesian/Dinic attack-graph engine, SQLite WAL v2 ER schema, state machines, dual CLI/Web/MCP control plane, 11-tool zero-overlap sibling delegation matrix, autonomous heartbeat, small-pod fleet topology, and all **6 non-overlapping SOTA Frontier engines**—combining **5 publication-grade bespoke vector SVG schematics (`assets/diagrams/*.svg`)** alongside **20 self-contained GitHub-Flavored Markdown (GFM) Mermaid diagrams** grounded 100% in live source code.
+
+> **Verified Final Release Envelope:** `1,067 / 1,067` workspace tests PASS (debug & `--release`, 30 suites, `0` warnings, `0` `unsafe`, `0` panics, `0` banned crates, `0` static GH013 literals) · **`95.08%` LLVM Production Line Coverage** (`96.20%` Raw Line / `95.54%` Region, all `76/76` library files `>= 90.26%`) · **`45/45` adversarial findings closed (`0` open)** · Release binary `19.86 MiB` (`20,824,088` B) · Host Tier-0+1 RSS `10.06 MiB` · Hardened `2 GB` Docker image `120.53 MiB`, kernel `memory.peak` `4.71 MiB` (`doctor`) / `7.71 MiB` (`daemon`) / `9.47 MiB` (`ui+tui`) / `11.42 MiB` (`bench`) / `12.74 MiB` (full `demo`) · `62/62` SQLite EQP (`0 SCAN`, `0 TEMP B-TREE`) · `0.297 ms` `Arc` TTL snapshot (`6,700x`) · Live active 5-stage PD orchestration (`httpx`/`katana`/`naabu`/`nuclei -pt http -ni` via `--authorized-active` + env-only proxy auth) · `27` top-level / `47` leaf CLI · `24` MCP tools (`19` core / `5` full) · `14` Web UI routes (`57.7 KB`) · `5` bespoke SVG schematics + `20` Mermaid diagrams here (`26` Mermaid across docs) · `53` verified BibTeX citations (full breakdown in [`docs/BENCHMARKS.md`](BENCHMARKS.md)).
+
+## Bespoke Vector Infographic Gallery (`assets/diagrams/*.svg`)
+
+| # | Vector Schematic | Resolution | Embedded Alongside |
+| :-: | :--- | :---: | :--- |
+| **G1** | [**`architecture-360.svg`**](../assets/diagrams/architecture-360.svg) — 360° Actors, 9 Pure-Safe-Rust Crates & Trust Boundaries | `1280 x 760` | [Diagram 1](#1-360-system-context-actors-and-trust-boundaries) & [Diagram 2](#2-9-crate-pure-safe-rust-modular-block-architecture) |
+| **G2** | [**`gatekeeper-cvd-security.svg`**](../assets/diagrams/gatekeeper-cvd-security.svg) — 7-Invariant Gatekeeper, CaMeL/FIDES, RFC 9110 Proxy & CVD Halt | `1280 x 680` | [Diagram 3](#3-behavioral-gatekeeper-and-fides-camel-defense-boundary) & [Diagram 11](#11-evidence-integrity-bayesian-min-cut-risk-and-zero-auto-submit-cvd) |
+| **G3** | [**`math-ai-sota-pipeline.svg`**](../assets/diagrams/math-ai-sota-pipeline.svg) — Quantitative Valuation, Adaptive 4-Tier AI & 6 SOTA Frontiers | `1280 x 720` | [Diagram 5](#5-quantitative-valuation-rarity-exploration-and-min-step-planning), [Diagram 6](#6-adaptive-4-tier-ai-decision-architecture) & [Diagrams 18–20](#18-frontier-1-and-6-hawkes-weibull-duplicate-race-sla-liquidity-and-anytime-valid-e-processes) |
+| **G4** | [**`control-plane-ecosystem.svg`**](../assets/diagrams/control-plane-ecosystem.svg) — Unified Dual Control Plane + 16 PD + 11 Sibling Suite Matrix | `1280 x 680` | [Diagram 14](#14-unified-dual-control-plane-cli-tui-web-console-cli-and-24-tool-mcp) & [Diagram 15](#15-external-ecosystem-interop-matrix-17-recon-binaries-and-11-tool-sibling-suite) |
+| **G5** | [**`small-pod-benchmarks.svg`**](../assets/diagrams/small-pod-benchmarks.svg) — `2 GB` Small-Pod Memory Envelope & Sub-ms `--release` Telemetry | `1280 x 560` | [Diagram 17](#17-small-pod-2-4-8-gb-and-multi-pod-aci-crdt-fleet-topology) & [`docs/BENCHMARKS.md`](BENCHMARKS.md) |
 
 ## Atlas Navigation
 
@@ -35,6 +49,10 @@
 
 All external networks, target responses, public feeds, and LLM outputs sit strictly **outside** LODESTONE's pure-safe-Rust Trusted Computing Base (`#![forbid(unsafe_code)]`). Human researchers retain 100% custody of external disclosure decisions (`FindingStatus::PendingHumanReview`, zero automated submission).
 
+<div align="center">
+  <img src="../assets/diagrams/architecture-360.svg" alt="LODESTONE 360-Degree System Architecture, Actors, 9 Pure-Safe-Rust Crates and Trust Boundaries" width="100%" />
+</div>
+
 ```mermaid
 flowchart TB
     subgraph ACTORS["Local Operator & AI Agent Boundary"]
@@ -43,7 +61,7 @@ flowchart TB
     end
 
     subgraph TCB["LODESTONE Pure-Safe-Rust TCB (Single Binary, forbid unsafe_code)"]
-        CP["Unified Control Plane\nControlPlaneSnapshot + AlertEngine\nSteeringController + 19-Tool MCP"]
+        CP["Unified Control Plane\nControlPlaneSnapshot + AlertEngine\nSteeringController + 24-Tool MCP"]
         GK["BehavioralGatekeeper (7 Invariants)\n+ FIDES/CaMeL CapabilitySinkPolicy\n+ CompiledScopeAst (Fail-Closed)"]
         CORE["Quantitative & Adaptive AI Core\nTier 0 Math + Tier 1 LeJEPA/CRC\nAuth Footprint + Collision Pivot\nBayesian Noisy-OR + Dinic Min-Cut"]
         PRX["ScopeEgressProxy (127.0.0.1:0)\n100%-RRset DNS Pin + Dual GCRA\n+ BlindOracleVerifier (3x+1)"]
@@ -51,7 +69,7 @@ flowchart TB
     end
 
     subgraph LOCAL_EXT["Scoped Local Subprocess & Sidecar Boundary"]
-        PD["16 ProjectDiscovery CLIs + massdns\n(Direct argv, process_group 0, GOMEMLIMIT)"]
+        PD["Active 5-Stage PD CLIs + massdns\n(subfinder/chaos -> dnsx -> httpx/katana/naabu/nuclei -pt http -ni)\n(Direct argv, HTTP_PROXY env 0 argv token, --authorized-active)"]
         SLM["Optional Local Micro-SLMs\n(Laya ONNX / ASMIE / llama-server / caplock :8788)"]
         SIB["Optional Sibling Security Suite\n(boresight / ironforge / shearwall / bounty-report-studio)"]
     end
@@ -95,7 +113,7 @@ flowchart TB
 | Actor / Boundary | Trust Level | Protocol / Wire Contract | Enforced Failure Mode |
 | :--- | :--- | :--- | :--- |
 | Human Researcher | Trusted local operator | CLI `argv`, `crossterm` TUI, loopback HTTP + `X-Lodestone-Csrf` | Non-loopback bind & bad `Host`/`Origin` rejected (`403`) |
-| AI Agent (MCP Client) | Semi-trusted operator client | Stdio JSON-RPC 2.0 MCP `2025-11-25` (`14 core` / `19 full`) | `-32600` pre-init/batch, `-32602` NUL/depth>64, ancestor jail |
+| AI Agent (MCP Client) | Semi-trusted operator client | Stdio JSON-RPC 2.0 MCP `2025-11-25` (`19 core` / `5 full`) | `-32600` pre-init/batch, `-32602` NUL/depth>64, ancestor jail |
 | Remote Targets & Public Feeds | **100% Untrusted** | `ScopedHttpClient` / `FeedHttpClient` / `ScopeEgressProxy` | `Untrusted<T>` taint, SSRF/IMDS hard-block, `redirect::Policy::none()` |
 | Local / Opt-In Frontier LLMs | Advisory-only | `Declassified<SafeHttpSummary>` + CSPRNG nonce fence + `SecretRedactor` | `#[serde(deny_unknown_fields)]`, `allow_llm_override = false` |
 | External Bug Bounty Platforms | **Zero Automated Write Path** | Manual human upload from offline `bounty-report-studio` dossier | `ZERO_AUTO_SUBMISSION_ENFORCED = true` |
@@ -111,11 +129,11 @@ flowchart BT
     COR["lodestone-core (10 modules)\ntypes | error | jcs | redact | ifc\nhypothesis | gatekeeper | calibration_dto\nnet_guard | shard"]
 
     SCP["lodestone-scope (6 modules)\nast (WildcardTrie/BitRadixTrie)\nconnectors (9 + security.txt)\nchaos | diff | exporters | error"]
-    VAL["lodestone-valuation (7 modules)\nev | bandit (24x24 Cholesky)\nwhittle | rarity | step_planner\nknapsack | stopping | transfer"]
+    VAL["lodestone-valuation (11 modules)\nev | bandit (24x24 Cholesky) | whittle\nrarity | step_planner | knapsack | stopping\ntransfer | competition | eig_policy | e_value"]
     AI["lodestone-ai (9 modules)\nlejepa (SIGReg) | mpc | calibration (VA+CRC)\nsystem_one | features | diff_fingerprint\nbackends | frontier | router"]
     STR["lodestone-store (4 modules)\nactor (WAL OS thread + read pool)\nmigrations (v2, 24 tables)\nsync (15-table CRDT) | models"]
-    RUN["lodestone-runner (11 modules)\nproxy | gcra | subprocess | stages\nstatic_ct | artifact_diff | excavator\nbaseline | dangling_dns | auth_diff | footprint"]
-    EVD["lodestone-evidence (7 modules)\noracle (3x+1) | dedup | merkle\nchains (Noisy-OR + Dinic + OAM)\ncollision (4 pivots) | sarif | cvd"]
+    RUN["lodestone-runner (12 modules)\nproxy | gcra | subprocess | stages\nstatic_ct | artifact_diff | excavator\nbaseline | dangling_dns | auth_diff\nfootprint | posture_drift"]
+    EVD["lodestone-evidence (9 modules)\noracle (3x+1) | dedup | merkle\nchains (Noisy-OR + Dinic + OAM)\ncollision | blast_radius | shapley_cluster\nsarif | cvd"]
     BRG["lodestone-bridges (7 modules)\ndiscovery | runner | boresight\ncaplock | asmie | lazarus | suite"]
 
     APP["lodestone-app (Single Binary: lodestone)\nconfig | watchdog | control_plane\ndaemon | tui | ui | mcp | cli | demo"]
@@ -150,6 +168,10 @@ flowchart BT
 ## 3. Behavioral Gatekeeper and FIDES-CaMeL Defense Boundary
 
 Every autonomous proposal and operator steering command passes through the **7 non-overridable fail-closed invariants** of `BehavioralGatekeeper` (`crates/lodestone-core/src/gatekeeper.rs`), reinforced by compile-time FIDES/CaMeL `FidesLabel::join` + `CapabilitySinkPolicy` (`ifc.rs`), SSRF/IMDS hard-blocks (`net_guard.rs`), `ScopeEgressProxy` (`proxy.rs`), and `SecretRedactor` (`redact.rs`).
+
+<div align="center">
+  <img src="../assets/diagrams/gatekeeper-cvd-security.svg" alt="LODESTONE 7-Invariant BehavioralGatekeeper, CaMeL/FIDES Taint Lattice, RFC 9110 SSRF Proxy, Blind 3x+1 Oracle and Mandatory PendingHumanReview Halt" width="100%" />
+</div>
 
 ```mermaid
 flowchart TD
@@ -291,6 +313,10 @@ flowchart LR
 ## 6. Adaptive 4-Tier AI Decision Architecture
 
 Routine decisions resolve on CPU in microseconds at `$0`; optional local micro-SLMs and opt-in Frontier API-Key LLMs activate strictly under Value-of-Escalation (`VoE`) gating with FIDES nonce fencing, pre-flight secret redaction, and per-tier Brier auto-demotion.
+
+<div align="center">
+  <img src="../assets/diagrams/math-ai-sota-pipeline.svg" alt="LODESTONE Quantitative Valuation, Adaptive 4-Tier AI Cascade and Six Non-Overlapping SOTA Frontier Engines" width="100%" />
+</div>
 
 ```mermaid
 flowchart TD
@@ -695,6 +721,10 @@ stateDiagram-v2
 
 ONE shared `ControlPlaneSnapshot` (including additive `frontiers: FrontiersSnapshot` covering all 6 SOTA Frontier engines) + `AlertEngine` (`9` alert kinds) + `SteeringController` (`10` Gatekeeper-audited `SteeringAction`s persisted in `0o600` `steering-state.json`) + `SessionRegistry` powers all 4 operator/agent interfaces identically.
 
+<div align="center">
+  <img src="../assets/diagrams/control-plane-ecosystem.svg" alt="LODESTONE Unified Dual Control Plane and 16 ProjectDiscovery + 11 Sibling Suite Matrix" width="100%" />
+</div>
+
 ```mermaid
 flowchart TB
     subgraph INTERFACES["4 Synchronized Operator & Agent Surfaces"]
@@ -838,6 +868,10 @@ sequenceDiagram
 ## 17. Small-Pod 2-4-8 GB and Multi-Pod ACI CRDT Fleet Topology
 
 Horizontal scale-out across inexpensive rented Linux pods requires **zero Redis, zero PostgreSQL, and zero Kafka**: Lamping & Veach Jump Consistent Hashing (`ShardConfig`) partitions ownership deterministically while signed `lodestone.sync-delta/v1` snapshots reconcile all 15 CRDT tables over simple SCP/rsync/object storage.
+
+<div align="center">
+  <img src="../assets/diagrams/small-pod-benchmarks.svg" alt="LODESTONE 2 GB Small-Pod Resource Envelope and Verified Sub-Millisecond Pure-Safe-Rust Latencies" width="100%" />
+</div>
 
 ```mermaid
 flowchart LR
@@ -987,7 +1021,7 @@ flowchart LR
 
 ## Cross-References
 
-- Core overview & onboarding: [`README.md`](../README.md) · [`ARCHITECTURE.md`](../ARCHITECTURE.md) · [`THREAT_MODEL.md`](../THREAT_MODEL.md)
+- Core overview, brand & onboarding: [`README.md`](../README.md) · [`ARCHITECTURE.md`](../ARCHITECTURE.md) · [`THREAT_MODEL.md`](../THREAT_MODEL.md) · [`docs/BRAND_IDENTITY.md`](BRAND_IDENTITY.md) · [`docs/BRAND_AND_SEO.md`](BRAND_AND_SEO.md)
 - Machine-readable AI manuals & 3-Skill Suite: [`llms.txt`](../llms.txt) · [`llms-full.txt`](../llms-full.txt) · [`skills/lodestone/SKILL.md`](../skills/lodestone/SKILL.md) · [`skills/lodestone-triage-and-steering/SKILL.md`](../skills/lodestone-triage-and-steering/SKILL.md) · [`skills/lodestone-collision-and-chains/SKILL.md`](../skills/lodestone-collision-and-chains/SKILL.md)
 - Mathematical derivations & citations: [`docs/MATHEMATICS.md`](MATHEMATICS.md) · [`docs/MICRO_AI.md`](MICRO_AI.md) · [`docs/REFERENCES.md`](REFERENCES.md) · [`CITATIONS.bib`](../CITATIONS.bib)
 - Operations, Control Plane & Benchmarks: [`docs/CHAOS_AND_SCOPE.md`](CHAOS_AND_SCOPE.md) · [`docs/SMALL_POD_OPERATIONS.md`](SMALL_POD_OPERATIONS.md) · [`docs/MCP_AND_AGENTS.md`](MCP_AND_AGENTS.md) · [`docs/ECOSYSTEM_INTEGRATION.md`](ECOSYSTEM_INTEGRATION.md) · [`docs/BENCHMARKS.md`](BENCHMARKS.md)

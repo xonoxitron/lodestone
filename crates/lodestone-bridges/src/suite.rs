@@ -1191,7 +1191,7 @@ impl EcosystemBridge for ProofrigBridge {
             } else {
                 "optional private external proofrig binary absent (decoupled; core OSS pipeline unaffected)"
             };
-            return AdapterStatus::DegradedNative {
+            return AdapterStatus::Unavailable {
                 reason: reason.to_string(),
             };
         }
@@ -1270,5 +1270,117 @@ async fn version_doctor(
         Err(err) => AdapterStatus::Unavailable {
             reason: err.to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{BridgeOutput, MockBridgeRunner};
+
+    #[tokio::test]
+    async fn suite_bridges_cover_serve_userspace_debug_impls_and_doctor_error_paths() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = tmp.path();
+
+        // 1. BulkheadBridge::build_serve_userspace_spec with ALL optional paths set + Debug.
+        let bulkhead = BulkheadBridge::from_root(root);
+        let spec = bulkhead.build_serve_userspace_spec(
+            Some(Path::new("/etc/bulkhead.toml")),
+            Some(Path::new("/run/trigger.sock")),
+            Some(Path::new("/run/caplock.sock")),
+        );
+        assert!(spec.args.windows(2).any(|w| w == ["--ebpf-mode", "userspace"]));
+        assert!(spec.args.windows(2).any(|w| w == ["--config", "/etc/bulkhead.toml"]));
+        assert!(spec.args.windows(2).any(|w| w == ["--trigger-sock", "/run/trigger.sock"]));
+        assert!(spec.args.windows(2).any(|w| w == ["--caplock-sock", "/run/caplock.sock"]));
+        assert!(format!("{bulkhead:?}").contains("BulkheadBridge"));
+
+        // 2. Exercise Debug impls on all suite bridges.
+        let lazarus = crate::LazarusBridge::from_root(root);
+        let ironforge = IronforgeBridge::from_root(root);
+        let shearwall = ShearwallBridge::from_root(root);
+        let caisson = CaissonBridge::from_root(root);
+        let studio = BountyStudioBridge::from_root(root);
+        let metamorph = MetamorphBridge::from_root(root);
+        let proofrig = ProofrigBridge::from_root(root);
+        assert!(format!("{lazarus:?}").contains("LazarusBridge"));
+        assert!(format!("{ironforge:?}").contains("IronforgeBridge"));
+        assert!(format!("{shearwall:?}").contains("ShearwallBridge"));
+        assert!(format!("{caisson:?}").contains("CaissonBridge"));
+        assert!(format!("{studio:?}").contains("BountyStudioBridge"));
+        assert!(format!("{metamorph:?}").contains("MetamorphBridge"));
+        assert!(format!("{proofrig:?}").contains("ProofrigBridge"));
+
+        // 3. Exercise non-executable file, non-zero exit, and runner error in version_doctor & ProofrigBridge::doctor.
+        let non_exec = root.join("tool_nonexec");
+        std::fs::write(&non_exec, "#!/bin/sh\n").expect("write non_exec");
+        let exec_bin = root.join("tool_exec");
+        std::fs::write(&exec_bin, "#!/bin/sh\n").expect("write exec_bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 644");
+            std::fs::set_permissions(&exec_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+        let mock = Arc::new(MockBridgeRunner::new());
+        let st_nonexec = version_doctor(&non_exec, mock.as_ref(), "demo").await;
+        #[cfg(unix)]
+        assert!(matches!(
+            st_nonexec,
+            AdapterStatus::Unavailable { ref reason } if reason.contains("not executable")
+        ));
+
+        mock.push_output(BridgeOutput {
+            exit_code: Some(2),
+            stdout: String::new(),
+            stderr: "err".into(),
+            ..BridgeOutput::default()
+        });
+        assert!(matches!(
+            version_doctor(&exec_bin, mock.as_ref(), "demo").await,
+            AdapterStatus::Unavailable { ref reason } if reason.contains("exited")
+        ));
+
+        mock.push_unavailable("spawn failed");
+        assert!(matches!(
+            version_doctor(&exec_bin, mock.as_ref(), "demo").await,
+            AdapterStatus::Unavailable { ref reason } if reason.contains("spawn failed")
+        ));
+
+        // ProofrigBridge doctor: non-exec, non-zero exit, runner error, and workspace.package manifest version!
+        let cargo_toml = root.join("Cargo.toml");
+        std::fs::write(
+            &cargo_toml,
+            "[workspace.package]\nversion = \"2.3.4\"\n",
+        )
+        .expect("write cargo toml");
+        let pr_nonexec = ProofrigBridge::with_runner(&non_exec, &cargo_toml, mock.clone());
+        #[cfg(unix)]
+        assert!(matches!(
+            pr_nonexec.doctor().await,
+            AdapterStatus::Unavailable { ref reason } if reason.contains("not executable")
+        ));
+        assert_eq!(pr_nonexec.manifest_version().as_deref(), Some("2.3.4"));
+
+        let pr_exec = ProofrigBridge::with_runner(&exec_bin, &cargo_toml, mock.clone());
+        mock.push_output(BridgeOutput {
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: "bad".into(),
+            ..BridgeOutput::default()
+        });
+        assert!(matches!(
+            pr_exec.doctor().await,
+            AdapterStatus::DegradedNative { ref reason } if reason.contains("exited")
+        ));
+
+        mock.push_unavailable("missing");
+        assert!(matches!(
+            pr_exec.doctor().await,
+            AdapterStatus::DegradedNative { ref reason } if reason.contains("unavailable")
+        ));
     }
 }

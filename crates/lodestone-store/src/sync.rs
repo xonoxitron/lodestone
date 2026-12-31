@@ -13,16 +13,19 @@
 
 use std::io::{Read, Write};
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use lodestone_core::{
-    blake3_hex, merkle_root_v2_blake3, merkle_root_v2_sha256, to_jcs_bytes, to_jcs_string, Finding,
-    GraphEdge, GraphNode, Hypothesis, ProgramRecord, ShardConfig, StoreError, SyncDeltaBundle,
-    SYNC_DELTA_SIG_DOMAIN, SYNC_DELTA_SIG_DOMAIN_STR,
+    blake3_hex, to_jcs_bytes, Finding, GraphEdge, GraphNode, Hypothesis, ProgramRecord,
+    ShardConfig, StoreError, SyncDeltaBundle, MERKLE_V2_DOMAIN_PREFIX, SYNC_DELTA_SIG_DOMAIN,
+    SYNC_DELTA_SIG_DOMAIN_STR,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::actor::LodestoneStore;
 use crate::models::{
@@ -186,26 +189,44 @@ impl DeltaBundleExporter {
             .read_sync_delta_records_since(cursor_from)
             .await?;
 
-        let mut jcs_lines: Vec<String> = Vec::with_capacity(records.len());
-        for rec in &records {
-            let line = to_jcs_string(rec).map_err(StoreError::Core)?;
-            jcs_lines.push(line);
+        let record_count = records.len() as u64;
+        let mut b3_leaves: Vec<[u8; 32]> = Vec::with_capacity(records.len());
+        let mut sha_leaves: Vec<[u8; 32]> = Vec::with_capacity(records.len());
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+
+        // Stream JCS lines directly into the gzip encoder and 32-byte Merkle leaf digests,
+        // consuming and dropping each `SyncDeltaRecord` as we go so we never materialize full
+        // `Vec<String>` + joined `String` copies in memory.
+        for (idx, rec) in records.into_iter().enumerate() {
+            let line_bytes = to_jcs_bytes(&rec).map_err(StoreError::Core)?;
+            if idx > 0 {
+                gz.write_all(b"\n")
+                    .map_err(|e| StoreError::Serialization(format!("sync gzip write failed: {e}")))?;
+            }
+            gz.write_all(&line_bytes)
+                .map_err(|e| StoreError::Serialization(format!("sync gzip write failed: {e}")))?;
+            b3_leaves.push(merkle_leaf_blake3(&line_bytes));
+            sha_leaves.push(merkle_leaf_sha256(&line_bytes));
         }
 
-        let leaves: Vec<&[u8]> = jcs_lines.iter().map(String::as_bytes).collect();
-        let merkle_root_blake3 = hex::encode(merkle_root_v2_blake3(&leaves));
-        let merkle_root_sha256 = hex::encode(merkle_root_v2_sha256(&leaves));
+        let merkle_root_blake3 = hex::encode(merkle_root_v2_blake3_from_leaves(
+            &mut b3_leaves,
+            record_count,
+        ));
+        drop(b3_leaves);
+        let merkle_root_sha256 = hex::encode(merkle_root_v2_sha256_from_leaves(
+            &mut sha_leaves,
+            record_count,
+        ));
+        drop(sha_leaves);
 
-        let jsonl = jcs_lines.join("\n");
-        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(jsonl.as_bytes())
-            .map_err(|e| StoreError::Serialization(format!("sync gzip write failed: {e}")))?;
         let compressed = gz
             .finish()
             .map_err(|e| StoreError::Serialization(format!("sync gzip finish failed: {e}")))?;
 
         let compressed_payload_blake3 = blake3_hex(&compressed);
         let compressed_jsonl_b64 = base64_encode(&compressed);
+        drop(compressed);
         let effective_cursor_to = cursor_to.max(cursor_from);
 
         let signing_payload = SyncSigningPayload {
@@ -215,7 +236,7 @@ impl DeltaBundleExporter {
             source_shard_total: self.shard.total,
             cursor_from,
             cursor_to: effective_cursor_to,
-            record_count: records.len() as u64,
+            record_count,
             merkle_root_blake3: &merkle_root_blake3,
             merkle_root_sha256: &merkle_root_sha256,
             compressed_payload_blake3: &compressed_payload_blake3,
@@ -231,7 +252,7 @@ impl DeltaBundleExporter {
             source_shard_total: self.shard.total,
             cursor_from,
             cursor_to: effective_cursor_to,
-            record_count: records.len() as u64,
+            record_count,
             merkle_root_blake3,
             merkle_root_sha256,
             compressed_jsonl_b64,
@@ -370,12 +391,16 @@ impl DeltaBundleImporter {
             .verify_strict(&sig_input, &signature)
             .map_err(|e| StoreError::SyncIntegrity(format!("Ed25519 verify_strict failed: {e}")))?;
 
-        let decoder = MultiGzDecoder::new(compressed.as_slice());
-        let mut limited = decoder.take(MAX_SYNC_UNCOMPRESSED_BYTES + 1);
         let mut raw = Vec::new();
-        limited.read_to_end(&mut raw).map_err(|e| {
-            StoreError::SyncIntegrity(format!("corrupt gzip stream in delta bundle: {e}"))
-        })?;
+        {
+            let decoder = MultiGzDecoder::new(compressed.as_slice());
+            let mut limited = decoder.take(MAX_SYNC_UNCOMPRESSED_BYTES + 1);
+            limited.read_to_end(&mut raw).map_err(|e| {
+                StoreError::SyncIntegrity(format!("corrupt gzip stream in delta bundle: {e}"))
+            })?;
+        }
+        // Release the compressed buffer immediately after gunzip to halve peak memory.
+        drop(compressed);
         if (raw.len() as u64) > MAX_SYNC_UNCOMPRESSED_BYTES {
             return Err(StoreError::SyncIntegrity(format!(
                 "delta bundle exceeds max uncompressed cap ({MAX_SYNC_UNCOMPRESSED_BYTES} bytes)"
@@ -386,22 +411,54 @@ impl DeltaBundleImporter {
             StoreError::SyncIntegrity(format!("delta bundle payload is not valid UTF-8: {e}"))
         })?;
 
-        let lines: Vec<&str> = if jsonl.is_empty() {
-            Vec::new()
-        } else {
-            jsonl.split('\n').collect()
-        };
-        if (lines.len() as u64) != bundle.record_count {
+        let max_records = MAX_SYNC_UNCOMPRESSED_BYTES / 16;
+        if bundle.record_count > max_records {
             return Err(StoreError::SyncIntegrity(format!(
-                "record_count mismatch: header claims {}, payload contains {}",
-                bundle.record_count,
-                lines.len()
+                "record_count ({}) exceeds maximum possible records ({max_records}) within uncompressed cap",
+                bundle.record_count
             )));
         }
 
-        let leaves: Vec<&[u8]> = lines.iter().map(|s| s.as_bytes()).collect();
-        let computed_blake3 = hex::encode(merkle_root_v2_blake3(&leaves));
-        let computed_sha256 = hex::encode(merkle_root_v2_sha256(&leaves));
+        let initial_cap = usize::try_from(bundle.record_count).unwrap_or(0).min(4_096);
+        let mut b3_leaves: Vec<[u8; 32]> = Vec::with_capacity(initial_cap);
+        let mut sha_leaves: Vec<[u8; 32]> = Vec::with_capacity(initial_cap);
+        let mut line_count: u64 = 0;
+        if !jsonl.is_empty() {
+            for line in jsonl.split('\n') {
+                if line.is_empty() {
+                    return Err(StoreError::SyncIntegrity(
+                        "delta bundle payload contains an empty NDJSON record line".into(),
+                    ));
+                }
+                line_count = line_count.saturating_add(1);
+                if line_count > bundle.record_count {
+                    return Err(StoreError::SyncIntegrity(format!(
+                        "record_count mismatch: header claims {}, payload contains more lines",
+                        bundle.record_count
+                    )));
+                }
+                let bytes = line.as_bytes();
+                b3_leaves.push(merkle_leaf_blake3(bytes));
+                sha_leaves.push(merkle_leaf_sha256(bytes));
+            }
+        }
+        if line_count != bundle.record_count {
+            return Err(StoreError::SyncIntegrity(format!(
+                "record_count mismatch: header claims {}, payload contains {line_count}",
+                bundle.record_count
+            )));
+        }
+
+        let computed_blake3 = hex::encode(merkle_root_v2_blake3_from_leaves(
+            &mut b3_leaves,
+            line_count,
+        ));
+        drop(b3_leaves);
+        let computed_sha256 = hex::encode(merkle_root_v2_sha256_from_leaves(
+            &mut sha_leaves,
+            line_count,
+        ));
+        drop(sha_leaves);
 
         if computed_blake3 != bundle.merkle_root_blake3 {
             return Err(StoreError::SyncIntegrity(format!(
@@ -416,12 +473,14 @@ impl DeltaBundleImporter {
             )));
         }
 
-        let mut records = Vec::with_capacity(lines.len());
-        for (idx, line) in lines.iter().enumerate() {
-            let rec: SyncDeltaRecord = serde_json::from_str(line).map_err(|e| {
-                StoreError::SyncIntegrity(format!("invalid JSONL record at line {idx}: {e}"))
-            })?;
-            records.push(rec);
+        let mut records = Vec::with_capacity(usize::try_from(line_count).unwrap_or(0));
+        if !jsonl.is_empty() {
+            for (idx, line) in jsonl.split('\n').enumerate() {
+                let rec: SyncDeltaRecord = serde_json::from_str(line).map_err(|e| {
+                    StoreError::SyncIntegrity(format!("invalid JSONL record at line {idx}: {e}"))
+                })?;
+                records.push(rec);
+            }
         }
 
         Ok(records)
@@ -453,6 +512,101 @@ impl DeltaBundleImporter {
     }
 }
 
+fn merkle_leaf_blake3(leaf: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&[0x00]);
+    hasher.update(leaf);
+    *hasher.finalize().as_bytes()
+}
+
+fn merkle_leaf_sha256(leaf: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update([0x00]);
+    hasher.update(leaf);
+    let digest = hasher.finalize();
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Computes the exact RFC 6962 odd-node promotion Merkle v2 BLAKE3 root from pre-hashed
+/// `BLAKE3(0x00 || leaf)` digests in place (bit-for-bit identical to
+/// `lodestone_core::merkle_root_v2_blake3`).
+fn merkle_root_v2_blake3_from_leaves(level: &mut [[u8; 32]], leaf_count: u64) -> [u8; 32] {
+    let tree_root = if level.is_empty() {
+        [0_u8; 32]
+    } else {
+        let mut len = level.len();
+        while len > 1 {
+            let mut write = 0;
+            let mut i = 0;
+            while i < len {
+                if i + 1 < len {
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(&[0x01]);
+                    hasher.update(&level[i]);
+                    hasher.update(&level[i + 1]);
+                    level[write] = *hasher.finalize().as_bytes();
+                } else {
+                    level[write] = level[i];
+                }
+                write += 1;
+                i += 2;
+            }
+            len = write;
+        }
+        level[0]
+    };
+
+    let mut fin = blake3::Hasher::new();
+    fin.update(MERKLE_V2_DOMAIN_PREFIX);
+    fin.update(&leaf_count.to_be_bytes());
+    fin.update(&tree_root);
+    *fin.finalize().as_bytes()
+}
+
+/// Computes the exact RFC 6962 odd-node promotion Merkle v2 SHA-256 root from pre-hashed
+/// `SHA256(0x00 || leaf)` digests in place (bit-for-bit identical to
+/// `lodestone_core::merkle_root_v2_sha256`).
+fn merkle_root_v2_sha256_from_leaves(level: &mut [[u8; 32]], leaf_count: u64) -> [u8; 32] {
+    let tree_root = if level.is_empty() {
+        [0_u8; 32]
+    } else {
+        let mut len = level.len();
+        while len > 1 {
+            let mut write = 0;
+            let mut i = 0;
+            while i < len {
+                if i + 1 < len {
+                    let mut hasher = Sha256::new();
+                    hasher.update([0x01]);
+                    hasher.update(level[i]);
+                    hasher.update(level[i + 1]);
+                    let digest = hasher.finalize();
+                    let mut out = [0_u8; 32];
+                    out.copy_from_slice(&digest);
+                    level[write] = out;
+                } else {
+                    level[write] = level[i];
+                }
+                write += 1;
+                i += 2;
+            }
+            len = write;
+        }
+        level[0]
+    };
+
+    let mut fin = Sha256::new();
+    fin.update(MERKLE_V2_DOMAIN_PREFIX);
+    fin.update(leaf_count.to_be_bytes());
+    fin.update(tree_root);
+    let digest = fin.finalize();
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
 fn build_sync_signing_bytes(payload: &SyncSigningPayload<'_>) -> Result<Vec<u8>, StoreError> {
     let jcs = to_jcs_bytes(payload).map_err(StoreError::Core)?;
     let mut out = Vec::with_capacity(SYNC_DELTA_SIG_DOMAIN.len() + jcs.len());
@@ -461,48 +615,10 @@ fn build_sync_signing_bytes(payload: &SyncSigningPayload<'_>) -> Result<Vec<u8>,
     Ok(out)
 }
 
-const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 /// Pure-safe-Rust RFC 4648 standard Base64 encoder (with `=` padding).
 #[must_use]
 pub(crate) fn base64_encode(input: &[u8]) -> String {
-    if input.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i < input.len() {
-        let b0 = input[i];
-        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
-
-        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-        out.push(B64_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
-        out.push(B64_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
-        if i + 1 < input.len() {
-            out.push(B64_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if i + 2 < input.len() {
-            out.push(B64_ALPHABET[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        i += 3;
-    }
-    out
-}
-
-fn b64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
+    BASE64_STANDARD.encode(input)
 }
 
 /// Pure-safe-Rust strict RFC 4648 standard Base64 decoder (rejects invalid chars, bad padding,
@@ -511,76 +627,42 @@ fn b64_val(b: u8) -> Option<u8> {
 /// # Errors
 /// Returns [`StoreError::SyncIntegrity`] on malformed base64 input.
 pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, StoreError> {
-    let bytes = input.as_bytes();
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    if bytes.len() % 4 != 0 {
-        return Err(StoreError::SyncIntegrity(
-            "invalid base64 length (must be multiple of 4)".into(),
-        ));
-    }
-
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for (chunk_idx, chunk) in bytes.chunks_exact(4).enumerate() {
-        let is_last = (chunk_idx + 1) * 4 == bytes.len();
-        let c0 = b64_val(chunk[0])
-            .ok_or_else(|| StoreError::SyncIntegrity("invalid base64 character".into()))?;
-        let c1 = b64_val(chunk[1])
-            .ok_or_else(|| StoreError::SyncIntegrity("invalid base64 character".into()))?;
-
-        match (chunk[2], chunk[3]) {
-            (b'=', b'=') => {
-                if !is_last {
-                    return Err(StoreError::SyncIntegrity(
-                        "unexpected base64 padding before end".into(),
-                    ));
-                }
-                if (c1 & 0x0f) != 0 {
-                    return Err(StoreError::SyncIntegrity(
-                        "non-canonical trailing base64 bits".into(),
-                    ));
-                }
-                out.push((c0 << 2) | (c1 >> 4));
-            }
-            (b2, b'=') => {
-                if !is_last {
-                    return Err(StoreError::SyncIntegrity(
-                        "unexpected base64 padding before end".into(),
-                    ));
-                }
-                let c2 = b64_val(b2)
-                    .ok_or_else(|| StoreError::SyncIntegrity("invalid base64 character".into()))?;
-                if (c2 & 0x03) != 0 {
-                    return Err(StoreError::SyncIntegrity(
-                        "non-canonical trailing base64 bits".into(),
-                    ));
-                }
-                out.push((c0 << 2) | (c1 >> 4));
-                out.push((c1 << 4) | (c2 >> 2));
-            }
-            (b'=', _) => {
-                return Err(StoreError::SyncIntegrity("malformed base64 padding".into()));
-            }
-            (b2, b3) => {
-                let c2 = b64_val(b2)
-                    .ok_or_else(|| StoreError::SyncIntegrity("invalid base64 character".into()))?;
-                let c3 = b64_val(b3)
-                    .ok_or_else(|| StoreError::SyncIntegrity("invalid base64 character".into()))?;
-                out.push((c0 << 2) | (c1 >> 4));
-                out.push((c1 << 4) | (c2 >> 2));
-                out.push((c2 << 6) | c3);
-            }
-        }
-    }
-    Ok(out)
+    BASE64_STANDARD
+        .decode(input.as_bytes())
+        .map_err(|e| StoreError::SyncIntegrity(format!("invalid base64 payload: {e}")))
 }
 
 #[cfg(test)]
 mod base64_tests {
+    use lodestone_core::{merkle_root_v2_blake3, merkle_root_v2_sha256};
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn streaming_merkle_leaf_compaction_matches_core_across_sizes_0_to_65() {
+        for n in 0..=65_usize {
+            let items: Vec<String> = (0..n).map(|i| format!("leaf-record-{i}")).collect();
+            let slices: Vec<&[u8]> = items.iter().map(String::as_bytes).collect();
+            let expected_b3 = merkle_root_v2_blake3(&slices);
+            let expected_sha = merkle_root_v2_sha256(&slices);
+
+            let mut b3_leaves: Vec<[u8; 32]> =
+                slices.iter().map(|s| merkle_leaf_blake3(s)).collect();
+            let mut sha_leaves: Vec<[u8; 32]> =
+                slices.iter().map(|s| merkle_leaf_sha256(s)).collect();
+            assert_eq!(
+                merkle_root_v2_blake3_from_leaves(&mut b3_leaves, n as u64),
+                expected_b3,
+                "blake3 mismatch at n={n}"
+            );
+            assert_eq!(
+                merkle_root_v2_sha256_from_leaves(&mut sha_leaves, n as u64),
+                expected_sha,
+                "sha256 mismatch at n={n}"
+            );
+        }
+    }
 
     #[test]
     fn rfc4648_vectors_and_strict_rejections() {
@@ -614,7 +696,9 @@ mod verify_bundle_tests {
     use ed25519_dalek::{Signer, SigningKey};
     use flate2::write::GzEncoder;
     use flate2::Compression;
-    use lodestone_core::{PodProfile, SyncDeltaBundle};
+    use lodestone_core::{
+        merkle_root_v2_blake3, merkle_root_v2_sha256, to_jcs_string, PodProfile, SyncDeltaBundle,
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -844,14 +928,62 @@ mod verify_bundle_tests {
         let err = imp.verify_bundle(&bad_utf8).expect_err("invalid UTF-8");
         assert!(err.to_string().contains("not valid UTF-8"));
 
-        // 3. Record count mismatch (validly signed!)
+        // 3. Record count mismatch (both header > payload and header < payload early-reject!)
         let line = sample_prior_line("CWE-918");
         let gz = gzip_bytes(line.as_bytes());
         let bad_count = sign_custom_bundle(&sk, &gz, &[line.as_str()], 0, 1, 2, true);
         let err = imp
             .verify_bundle(&bad_count)
-            .expect_err("record count mismatch");
+            .expect_err("record count mismatch (header > payload)");
         assert!(err.to_string().contains("record_count mismatch"));
+
+        // Payload has 5 non-empty NDJSON lines while header claims 1 -> fails BEFORE hashing excess lines!
+        let many_lines = [line.as_str(); 5].join("\n");
+        let many_gz = gzip_bytes(many_lines.as_bytes());
+        let under_claimed = sign_custom_bundle(&sk, &many_gz, &[line.as_str()], 0, 1, 1, true);
+        let err = imp
+            .verify_bundle(&under_claimed)
+            .expect_err("record count mismatch (header < payload)");
+        assert!(err.to_string().contains("record_count mismatch"));
+
+        // Empty NDJSON lines (e.g. newline-flood DoS from compromised signer) fail immediately on line 1.
+        let empty_flood = "\n".repeat(99);
+        let empty_flood_gz = gzip_bytes(empty_flood.as_bytes());
+        let empty_bundle = sign_custom_bundle(&sk, &empty_flood_gz, &[], 0, 1, 100, true);
+        let err = imp
+            .verify_bundle(&empty_bundle)
+            .expect_err("empty NDJSON lines must fail closed");
+        assert!(err.to_string().contains("empty NDJSON record line"));
+
+        // Trailing empty line also fails closed.
+        let trailing_nl = format!("{line}\n");
+        let trailing_gz = gzip_bytes(trailing_nl.as_bytes());
+        let trailing_bundle = sign_custom_bundle(&sk, &trailing_gz, &[line.as_str(), ""], 0, 1, 2, true);
+        let err = imp
+            .verify_bundle(&trailing_bundle)
+            .expect_err("trailing empty NDJSON line must fail closed");
+        assert!(err.to_string().contains("empty NDJSON record line"));
+
+        // Forged record_count > MAX_SYNC_UNCOMPRESSED_BYTES / 16 fails immediately.
+        let over_cap = sign_custom_bundle(
+            &sk,
+            &gz,
+            &[line.as_str()],
+            0,
+            1,
+            (MAX_SYNC_UNCOMPRESSED_BYTES / 16) + 1,
+            true,
+        );
+        let err = imp
+            .verify_bundle(&over_cap)
+            .expect_err("over-cap record_count must fail");
+        assert!(err.to_string().contains("exceeds maximum possible records"));
+
+        let huge_claim = sign_custom_bundle(&sk, &gz, &[line.as_str()], 0, 1, u64::MAX, true);
+        let err = imp
+            .verify_bundle(&huge_claim)
+            .expect_err("absurd record_count must fail");
+        assert!(err.to_string().contains("exceeds maximum possible records"));
 
         // 4. Malformed JSONL record (validly signed with matching Merkle root!)
         let bogus_line = r#"{"kind":"unknown_record_type","x":1}"#;

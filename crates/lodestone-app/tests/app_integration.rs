@@ -84,7 +84,8 @@ async fn live_doctor_detects_ecosystem_and_pd_binaries() {
     let report = state.doctor_report().await;
     assert!(report.zero_auto_submission_enforced);
     assert!(report.data_dir_writable);
-    assert_eq!(report.ecosystem.tools.len(), 12);
+    assert_eq!(report.ecosystem.tools.len(), 11);
+    assert!(!report.ecosystem.tools.contains_key("proofrig"));
     assert!(report.recon_binaries.len() >= 15);
 
     state.graceful_shutdown().await.expect("shutdown");
@@ -280,6 +281,7 @@ async fn cli_init_demo_verify_evidence_chaos_fixture_and_daemon_smoke() {
         Commands::Daemon {
             with_ui: false,
             max_cycles: Some(1),
+            authorized_active: false,
         },
     ))
     .await

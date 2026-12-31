@@ -15,7 +15,8 @@
 //!   alternate screen, and cursor visibility on `Drop`.
 
 use std::fmt::Write as _;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
@@ -29,10 +30,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, size as terminal_size, Clear, ClearType,
     EnterAlternateScreen, LeaveAlternateScreen,
 };
-use lodestone_core::{
-    build_feed_http_client, read_http_body_bounded, sanitize_ansi_cwe150, FeedHttpClient,
-    GatekeeperVerdict,
-};
+use lodestone_core::{read_http_body_bounded, sanitize_ansi_cwe150, GatekeeperVerdict};
 use lodestone_evidence::CollisionVerdict;
 use lodestone_runner::BatchExecutionLane;
 use lodestone_valuation::{
@@ -799,16 +797,12 @@ pub fn render_frame_string(
             ansi_color,
         ));
     }
-    let mode_tag = match (&view.attached_endpoint, view.read_only_attach) {
-        (Some(url), true) => format!("ATTACH(RO):{} | ", sanitize_cell(url)),
-        (Some(url), false) => format!("ATTACH:{} | ", sanitize_cell(url)),
-        (None, _) if snapshot.meta.read_only => "LOCAL(RO) | ".to_owned(),
-        (None, _) => String::new(),
+    let footer = if inner_w >= 112 {
+        " [1-6]Tabs [j/k]Nav [s]Steer [p]Pause [u]Unstick [f]Focus [b]Boost [a]Accts [v]Pivot [r]Refresh [?]Help [q]Quit"
+    } else {
+        " [1-6]Tabs [j/k]Nav [s]Steer [p]Pause [u]Unstk [r]Refr [?]Help [q]Quit"
     };
-    let footer = format!(
-        " {mode_tag}[1-6]Tabs [j/k]Nav [s]Steer [p]Pause [u]Unstick [f]Focus [b]Boost [a]Accts [v]Pivot [r]Refresh [?]Help [q]Quit"
-    );
-    lines.push(box_row(inner_w, &footer, ANSI_DIM, ansi_color));
+    lines.push(box_row(inner_w, footer, ANSI_DIM, ansi_color));
     lines.push(box_bottom(inner_w, ansi_color));
 
     let mut out = String::with_capacity(lines.len() * (cols + 16));
@@ -840,7 +834,19 @@ fn render_top_status_line(
         (false, false) => "ACTIVE(STALE)",
     };
     let gk_label = if gk_trip { "TRIP" } else { "OK" };
-    let line = if inner_w >= 138 {
+    let mode_full = match (&view.attached_endpoint, view.read_only_attach) {
+        (Some(url), true) => Some(format!("ATTACH(RO):{}", sanitize_cell(url))),
+        (Some(url), false) => Some(format!("ATTACH:{}", sanitize_cell(url))),
+        (None, _) if snapshot.meta.read_only => Some("LOCAL(RO)".to_owned()),
+        (None, _) => None,
+    };
+    let mode_short = match (&view.attached_endpoint, view.read_only_attach) {
+        (Some(_), true) => Some("ATTACH(RO)"),
+        (Some(_), false) => Some("ATTACH"),
+        (None, _) if snapshot.meta.read_only => Some("LOCAL(RO)"),
+        (None, _) => None,
+    };
+    let line = if inner_w >= 148 && mode_full.is_none() {
         format!(
             " LODESTONE v{} {} shard {}/{} | {} | RAM {:.1}% | Alerts [CRIT:{} WARN:{} INFO:{}] | Review:{} | Gatekeeper:{} | ZERO-AUTO-SUBMIT",
             sanitize_cell(&snapshot.meta.version),
@@ -855,9 +861,67 @@ fn render_top_status_line(
             snapshot.overview.findings_pending_review,
             gk_label,
         )
+    } else if inner_w >= 132 {
+        if let Some(ref badge) = mode_full {
+            format!(
+                " LODESTONE {} {}/{} | {} | RAM {:.0}% | C:{} W:{} | Gatekeeper:{} | {} | ZERO-AUTO-SUBMIT",
+                sanitize_cell(&snapshot.meta.profile),
+                snapshot.meta.shard_index,
+                snapshot.meta.shard_total,
+                state_label,
+                snapshot.watchdog.usage_pct,
+                snapshot.alert_counts.critical,
+                snapshot.alert_counts.warn,
+                gk_label,
+                badge,
+            )
+        } else {
+            format!(
+                " LODESTONE {} {}/{} | {} | RAM {:.1}% | C:{} W:{} I:{} | Rev:{} | Gatekeeper:{} | ZERO-AUTO-SUBMIT",
+                sanitize_cell(&snapshot.meta.profile),
+                snapshot.meta.shard_index,
+                snapshot.meta.shard_total,
+                state_label,
+                snapshot.watchdog.usage_pct,
+                snapshot.alert_counts.critical,
+                snapshot.alert_counts.warn,
+                snapshot.alert_counts.info,
+                snapshot.overview.findings_pending_review,
+                gk_label,
+            )
+        }
     } else if inner_w >= 104 {
+        if let Some(ref badge) = mode_full {
+            format!(
+                " LODESTONE {} {}/{}|{}|RAM {:.0}%|C:{} W:{}|GK:{}|{}|ZERO-AUTO-SUBMIT",
+                sanitize_cell(&snapshot.meta.profile),
+                snapshot.meta.shard_index,
+                snapshot.meta.shard_total,
+                state_label,
+                snapshot.watchdog.usage_pct,
+                snapshot.alert_counts.critical,
+                snapshot.alert_counts.warn,
+                gk_label,
+                badge,
+            )
+        } else {
+            format!(
+                " LODESTONE {} {}/{} | {} | RAM {:.1}% | C:{} W:{} I:{} | Rev:{} | Gatekeeper:{} | ZERO-AUTO-SUBMIT",
+                sanitize_cell(&snapshot.meta.profile),
+                snapshot.meta.shard_index,
+                snapshot.meta.shard_total,
+                state_label,
+                snapshot.watchdog.usage_pct,
+                snapshot.alert_counts.critical,
+                snapshot.alert_counts.warn,
+                snapshot.alert_counts.info,
+                snapshot.overview.findings_pending_review,
+                gk_label,
+            )
+        }
+    } else if let Some(badge) = mode_short {
         format!(
-            " LODESTONE {} {}/{} | {} | RAM {:.1}% | C:{} W:{} I:{} | Rev:{} | Gatekeeper:{} | ZERO-AUTO-SUBMIT",
+            " LODESTONE {} {}/{}|{}|{:.0}%|C:{}W:{}|GK:{}|{}|ZERO-AUTO-SUBMIT",
             sanitize_cell(&snapshot.meta.profile),
             snapshot.meta.shard_index,
             snapshot.meta.shard_total,
@@ -865,9 +929,8 @@ fn render_top_status_line(
             snapshot.watchdog.usage_pct,
             snapshot.alert_counts.critical,
             snapshot.alert_counts.warn,
-            snapshot.alert_counts.info,
-            snapshot.overview.findings_pending_review,
             gk_label,
+            badge,
         )
     } else {
         format!(
@@ -2744,14 +2807,53 @@ fn pad_exact(clean: &str, width: usize) -> String {
 }
 
 /// Strictly validates a `--attach` URL as a loopback-only HTTP endpoint (`127.0.0.1`, `[::1]`,
-/// or `localhost` without trailing dot; no credentials, path, query, or fragment).
+/// or `localhost` without trailing dot; strict `http://` authority; no `:0`, credentials, path,
+/// query, fragment, or control chars).
 ///
 /// # Errors
 /// Fails closed on any non-loopback host, non-HTTP scheme, malformed URL, or embedded credentials.
 pub fn validate_loopback_attach_url(raw: &str) -> Result<String> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!("--attach URL must not contain raw control characters");
+    }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || trimmed.contains('\\')
+    {
         bail!("--attach URL must be a non-empty loopback HTTP URL (e.g. http://127.0.0.1:8420)");
+    }
+    if !trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+    {
+        bail!(
+            "refusing --attach URL `{trimmed}`: must start strictly with `http://` (loopback dashboard uses http://)"
+        );
+    }
+    let after_scheme = trimmed.get(7..).unwrap_or("");
+    let raw_authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if raw_authority.is_empty() || raw_authority.contains('@') || raw_authority.contains('%') {
+        bail!("refusing --attach URL with empty, credentialed, or percent-encoded authority");
+    }
+    let raw_host = if let Some(rest) = raw_authority.strip_prefix('[') {
+        let Some((inner, _)) = rest.split_once(']') else {
+            bail!("refusing --attach URL with malformed IPv6 authority");
+        };
+        inner
+    } else {
+        raw_authority
+            .split_once(':')
+            .map_or(raw_authority, |(h, _)| h)
+    };
+    if !(raw_host == "127.0.0.1"
+        || raw_host == "::1"
+        || raw_host.eq_ignore_ascii_case("localhost"))
+    {
+        bail!(
+            "refusing non-loopback or ambiguous --attach host `{raw_host}` (only 127.0.0.1, [::1], or localhost permitted)"
+        );
     }
     let parsed =
         Url::parse(trimmed).with_context(|| format!("invalid --attach URL `{trimmed}`"))?;
@@ -2772,6 +2874,9 @@ pub fn validate_loopback_attach_url(raw: &str) -> Result<String> {
             "refusing --attach URL with non-root path `{}` (pass base origin only, e.g. http://127.0.0.1:8420)",
             parsed.path()
         );
+    }
+    if parsed.port() == Some(0) {
+        bail!("refusing --attach URL with port 0");
     }
     let host_normalized = match parsed.host_str() {
         Some("127.0.0.1") => "127.0.0.1".to_owned(),
@@ -2799,29 +2904,30 @@ pub fn resolve_attach_csrf_token(
     explicit: Option<&str>,
     data_dir: &Path,
 ) -> Option<Zeroizing<String>> {
+    let env_val = std::env::var(TUI_CSRF_ENV_VAR).ok();
+    resolve_attach_csrf_token_with_env(explicit, env_val.as_deref(), data_dir)
+}
+
+fn resolve_attach_csrf_token_with_env(
+    explicit: Option<&str>,
+    env_val: Option<&str>,
+    data_dir: &Path,
+) -> Option<Zeroizing<String>> {
     if let Some(tok) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(Zeroizing::new(tok.to_owned()));
     }
-    if let Ok(env_tok) = std::env::var(TUI_CSRF_ENV_VAR) {
-        let trimmed = env_tok.trim();
-        if !trimmed.is_empty() {
-            return Some(Zeroizing::new(trimmed.to_owned()));
-        }
+    if let Some(trimmed) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(Zeroizing::new(trimmed.to_owned()));
     }
     let path = data_dir.join(TUI_ATTACH_CSRF_FILENAME);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let file = std::fs::File::open(&path).ok()?;
-    let mut buf = Zeroizing::new(Vec::new());
-    file.take(MAX_CSRF_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > MAX_CSRF_FILE_BYTES {
-        return None;
-    }
-    let text = Zeroizing::new(String::from_utf8(buf.to_vec()).ok()?);
+    let text = Zeroizing::new(
+        crate::config::read_regular_file_utf8_bounded(
+            &path,
+            usize::try_from(MAX_CSRF_FILE_BYTES).unwrap_or(256),
+            "ui-session.csrf",
+        )
+        .ok()?,
+    );
     let trimmed = text.trim();
     if trimmed.is_empty() {
         None
@@ -2830,10 +2936,43 @@ pub fn resolve_attach_csrf_token(
     }
 }
 
+/// Strict loopback-only DNS resolver pinning `localhost` exclusively to `127.0.0.1` / `::1`
+/// without querying system DNS or `/etc/hosts` (eliminates public-IP resolution bypasses).
+#[derive(Debug, Clone, Copy, Default)]
+struct LoopbackOnlyResolver;
+
+fn resolve_loopback_attach_host(host: &str) -> io::Result<Vec<SocketAddr>> {
+    let norm = host.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "127.0.0.1" => Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))]),
+        "::1" | "[::1]" => Ok(vec![SocketAddr::from((Ipv6Addr::LOCALHOST, 0))]),
+        "localhost" => Ok(vec![
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+        ]),
+        other => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("LoopbackOnlyResolver rejected non-loopback host `{other}`"),
+        )),
+    }
+}
+
+impl reqwest::dns::Resolve for LoopbackOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let resolved = resolve_loopback_attach_host(name.as_str());
+        Box::pin(async move {
+            let addrs = resolved
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Strictly loopback-only HTTP client for `lodestone tui --attach`.
 pub struct AttachClient {
     base_url: String,
-    http: FeedHttpClient,
+    http: reqwest::Client,
     csrf_token: Option<Zeroizing<String>>,
 }
 
@@ -2843,14 +2982,24 @@ impl AttachClient {
     /// # Errors
     /// Returns an error if `attach_url` is not a strictly valid loopback HTTP origin.
     pub fn new(attach_url: &str, csrf_token: Option<Zeroizing<String>>) -> Result<Self> {
+        Self::new_with_timeout(attach_url, csrf_token, Duration::from_secs(10))
+    }
+
+    fn new_with_timeout(
+        attach_url: &str,
+        csrf_token: Option<Zeroizing<String>>,
+        timeout: Duration,
+    ) -> Result<Self> {
         let base_url = validate_loopback_attach_url(attach_url)?;
-        let http = build_feed_http_client(
-            ["127.0.0.1", "localhost", "::1"],
-            Duration::from_secs(10),
-            concat!("lodestone-tui/", env!("CARGO_PKG_VERSION")),
-            true,
-        )
-        .context("failed to initialize loopback attach HTTP client")?;
+        let http = reqwest::Client::builder()
+            .dns_resolver(Arc::new(LoopbackOnlyResolver))
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .connect_timeout(timeout.min(Duration::from_secs(10)))
+            .user_agent(concat!("lodestone-tui/", env!("CARGO_PKG_VERSION")))
+            .no_proxy()
+            .build()
+            .context("failed to initialize loopback attach HTTP client")?;
         Ok(Self {
             base_url,
             http,
@@ -2878,7 +3027,7 @@ impl AttachClient {
         let url = format!("{}/api/control-plane", self.base_url);
         let resp = self
             .http
-            .get(&url)?
+            .get(&url)
             .send()
             .await
             .with_context(|| format!("failed to reach `{url}`"))?;
@@ -2915,7 +3064,7 @@ impl AttachClient {
             HeaderValue::from_str(&self.base_url).context("invalid attach Origin header")?;
         let resp = self
             .http
-            .request(Method::POST, &url)?
+            .request(Method::POST, &url)
             .header(csrf_hdr, csrf_val)
             .header(reqwest::header::ORIGIN, origin_val)
             .header("sec-fetch-site", "same-origin")
@@ -2954,7 +3103,7 @@ impl AttachClient {
             HeaderValue::from_str(&self.base_url).context("invalid attach Origin header")?;
         let resp = self
             .http
-            .request(Method::POST, &url)?
+            .request(Method::POST, &url)
             .header(csrf_hdr, csrf_val)
             .header(reqwest::header::ORIGIN, origin_val)
             .header("sec-fetch-site", "same-origin")
@@ -3136,7 +3285,7 @@ async fn run_tui_with_backend(
     mut view: TuiViewState,
     opts: TuiOptions,
 ) -> Result<()> {
-    let mut snapshot = backend.fetch_snapshot().await?;
+    let snapshot = backend.fetch_snapshot().await?;
     view.clamp_selection(&snapshot);
     let ansi_color = !opts.plain;
 
@@ -3150,6 +3299,45 @@ async fn run_tui_with_backend(
     }
 
     let _guard = TerminalGuard::enter()?;
+    run_interactive_loop(
+        &backend,
+        cancel,
+        wait_for_tui_shutdown_signal(),
+        snapshot,
+        view,
+        &opts,
+        ansi_color,
+        poll_crossterm_event,
+        draw_to_terminal,
+    )
+    .await
+}
+
+fn poll_crossterm_event() -> Option<io::Result<Event>> {
+    if event::poll(Duration::ZERO).unwrap_or(false) {
+        Some(event::read())
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_interactive_loop<F, R, W>(
+    backend: &ControlPlaneBackend,
+    cancel: CancellationToken,
+    shutdown: F,
+    mut snapshot: ControlPlaneSnapshot,
+    mut view: TuiViewState,
+    opts: &TuiOptions,
+    ansi_color: bool,
+    mut next_event: R,
+    mut draw: W,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()>,
+    R: FnMut() -> Option<io::Result<Event>>,
+    W: FnMut(&ControlPlaneSnapshot, &TuiViewState, &TuiOptions, bool) -> Result<()>,
+{
     let refresh_period = Duration::from_millis(
         opts.refresh_ms
             .clamp(MIN_TUI_REFRESH_MS, MAX_TUI_REFRESH_MS),
@@ -3160,9 +3348,8 @@ async fn run_tui_with_backend(
     let mut input_tick = tokio::time::interval(Duration::from_millis(50));
     input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    draw_to_terminal(&snapshot, &view, &opts, ansi_color)?;
+    draw(&snapshot, &view, opts, ansi_color)?;
 
-    let shutdown = wait_for_tui_shutdown_signal();
     tokio::pin!(shutdown);
 
     loop {
@@ -3181,12 +3368,12 @@ async fn run_tui_with_backend(
                         view.status_toast = Some(format!("Error refreshing snapshot: {err}"));
                     }
                 }
-                draw_to_terminal(&snapshot, &view, &opts, ansi_color)?;
+                draw(&snapshot, &view, opts, ansi_color)?;
             }
             _ = input_tick.tick() => {
                 let mut needs_redraw = false;
-                while event::poll(Duration::ZERO).unwrap_or(false) {
-                    match event::read() {
+                while let Some(ev_res) = next_event() {
+                    match ev_res {
                         Ok(Event::Key(key)) => {
                             match handle_key_event(&mut view, &snapshot, key) {
                                 TuiKeyIntent::Noop => {}
@@ -3268,7 +3455,7 @@ async fn run_tui_with_backend(
                     }
                 }
                 if needs_redraw {
-                    draw_to_terminal(&snapshot, &view, &opts, ansi_color)?;
+                    draw(&snapshot, &view, opts, ansi_color)?;
                 }
             }
         }
@@ -3295,18 +3482,28 @@ fn draw_to_terminal(
     opts: &TuiOptions,
     ansi_color: bool,
 ) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    draw_frame_to_writer(&mut stdout, snapshot, view, opts, ansi_color)
+}
+
+fn draw_frame_to_writer<W: io::Write>(
+    writer: &mut W,
+    snapshot: &ControlPlaneSnapshot,
+    view: &TuiViewState,
+    opts: &TuiOptions,
+    ansi_color: bool,
+) -> Result<()> {
     let (cols, rows) = resolve_frame_dims(opts, false);
     let frame = render_frame_string(snapshot, view, cols, rows, ansi_color);
-    let mut stdout = io::stdout().lock();
-    execute!(stdout, MoveTo(0, 0), Clear(ClearType::All))?;
+    execute!(writer, MoveTo(0, 0), Clear(ClearType::All))?;
     // Raw mode requires explicit `\r\n` line endings for clean column-0 alignment.
     for (idx, line) in frame.split('\n').enumerate() {
         if idx > 0 {
-            write!(stdout, "\r\n")?;
+            write!(writer, "\r\n")?;
         }
-        write!(stdout, "{line}")?;
+        write!(writer, "{line}")?;
     }
-    stdout.flush()?;
+    writer.flush()?;
     Ok(())
 }
 
@@ -4051,12 +4248,63 @@ mod tests {
             "http://127.0.0.1:8420/api/status",
             "http://127.0.0.1:8420/?x=1",
             "http://127.0.0.1:8420/#frag",
+            "http:127.0.0.1:8420",
+            "http:///127.0.0.1:8420",
+            "http:\\\\127.0.0.1:8420",
+            "http://@127.0.0.1:8420",
+            "http://127.0.0.1:0",
+            "http://[::1]:0",
+            "http://localhost:0",
+            "http://2130706433:8420",
+            "http://0x7f000001:8420",
+            "http://0177.0.0.1:8420",
+            "http://127.0.0.1:8420\n",
+            "http://[::1%25lo]:8420",
         ] {
             assert!(
                 validate_loopback_attach_url(bad).is_err(),
                 "expected `{bad}` to be rejected fail-closed"
             );
         }
+
+        // LoopbackOnlyResolver pins localhost strictly to loopback IPs (127.0.0.1 / ::1)
+        // and rejects any non-loopback hostname without querying external DNS.
+        let lh_addrs = resolve_loopback_attach_host("localhost").expect("localhost pinned");
+        assert!(!lh_addrs.is_empty());
+        assert!(lh_addrs.iter().all(|a| a.ip().is_loopback()));
+        let v4_addrs = resolve_loopback_attach_host("127.0.0.1").expect("127.0.0.1 pinned");
+        assert_eq!(v4_addrs.len(), 1);
+        assert!(v4_addrs[0].ip().is_loopback());
+        let v6_addrs = resolve_loopback_attach_host("::1").expect("::1 pinned");
+        assert_eq!(v6_addrs.len(), 1);
+        assert!(v6_addrs[0].ip().is_loopback());
+        for bad_host in ["evil.example", "localhost.", "169.254.169.254", "127.0.0.2", ""] {
+            assert!(
+                resolve_loopback_attach_host(bad_host).is_err(),
+                "LoopbackOnlyResolver must reject `{bad_host}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_client_localhost_connects_via_pinned_loopback_resolver() {
+        let app = Router::new().route(
+            "/api/control-plane",
+            get(|| async { Json(rich_snapshot()) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = AttachClient::new(&format!("http://localhost:{port}"), None)
+            .expect("localhost attach client");
+        assert_eq!(client.base_url(), format!("http://localhost:{port}"));
+        let snap = client.fetch_snapshot().await.expect("fetch via localhost");
+        assert_eq!(snap.meta.profile, "2gb");
+
+        srv.abort();
     }
 
     #[test]
@@ -5011,5 +5259,1105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn attach_footer_never_truncates_help_or_quit_and_badge_lives_in_top_strip() {
+        let mut snap = rich_snapshot();
+
+        for (attached, ro_attach, local_ro, expected_badge_wide, expected_badge_narrow) in [
+            (
+                Some("http://127.0.0.1:8420"),
+                false,
+                false,
+                "ATTACH:http://127.0.0.1:8420",
+                "ATTACH",
+            ),
+            (
+                Some("http://127.0.0.1:8420"),
+                true,
+                false,
+                "ATTACH(RO):http://127.0.0.1:8420",
+                "ATTACH(RO)",
+            ),
+            (None, false, true, "LOCAL(RO)", "LOCAL(RO)"),
+        ] {
+            snap.meta.read_only = local_ro;
+            let mut view = TuiViewState::new(TuiTab::OverviewAlerts);
+            view.attached_endpoint = attached.map(str::to_owned);
+            view.read_only_attach = ro_attach;
+
+            for width in [80_u16, 120, 140, 160] {
+                let frame = render_frame_string(&snap, &view, width, 24, false);
+                let lines: Vec<&str> = frame.lines().collect();
+                let top_status = lines[1];
+                let footer_line = lines[lines.len() - 2];
+
+                // Footer must NEVER truncate [?]Help [q]Quit and must NOT hold ATTACH/LOCAL(RO).
+                assert!(
+                    footer_line.contains("[?]Help [q]Quit"),
+                    "footer truncated at width={width} (badge={expected_badge_narrow}): `{footer_line}`"
+                );
+                assert!(!footer_line.contains("ATTACH"));
+                assert!(!footer_line.contains("LOCAL(RO)"));
+
+                // Top status strip holds the mode badge cleanly alongside ZERO-AUTO-SUBMIT.
+                if width >= 120 {
+                    assert!(
+                        top_status.contains(expected_badge_wide),
+                        "top status missing `{expected_badge_wide}` at width={width}: `{top_status}`"
+                    );
+                } else {
+                    assert!(
+                        top_status.contains(expected_badge_narrow),
+                        "top status missing `{expected_badge_narrow}` at width={width}: `{top_status}`"
+                    );
+                }
+                assert!(
+                    top_status.contains("ZERO-AUTO-SUBMIT"),
+                    "top status clipped ZERO-AUTO-SUBMIT at width={width}: `{top_status}`"
+                );
+                for line in &lines {
+                    assert_eq!(str_display_width(line), usize::from(width));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn control_plane_backend_toggle_global_pause_and_steering_local_and_attach() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().to_path_buf();
+        let daemon = DaemonState::open(cfg).await.expect("open daemon");
+
+        let now = now_unix_secs();
+        let inc_kind = lodestone_core::AssetKind::WildcardDomain {
+            base_domain: "acme-backend.example".into(),
+            include_apex: true,
+        };
+        let mut prog = lodestone_core::ProgramRecord {
+            program_id: "hackerone:acme".into(),
+            platform: Platform::HackerOne,
+            name: "Acme".into(),
+            url: "https://hackerone.com/acme".into(),
+            active: true,
+            offers_bounty: true,
+            managed: true,
+            policy: lodestone_core::ProgramPolicy::default(),
+            payout_table: lodestone_core::PayoutTable::default(),
+            includes: vec![lodestone_core::ScopeRule {
+                rule_id: lodestone_scope::compute_rule_id(&inc_kind, "*.acme-backend.example", false),
+                raw_identifier: "*.acme-backend.example".into(),
+                kind: inc_kind,
+                canonical: "*.acme-backend.example".into(),
+                is_exclusion: false,
+                eligible_for_bounty: true,
+                eligible_for_submission: true,
+                max_severity: None,
+                instruction: None,
+            }],
+            excludes: Vec::new(),
+            scope_blake3: String::new(),
+            policy_blake3: String::new(),
+            fetched_at_unix: now,
+        };
+        lodestone_scope::finalize_program_record(&mut prog).expect("finalize");
+        daemon
+            .store
+            .scope_snapshot_swap(prog, Vec::new(), Vec::new())
+            .await
+            .expect("swap");
+
+        // 1. Local backend toggle_global_pause + fetch_snapshot + apply_steering.
+        let local = ControlPlaneBackend::Local(daemon.clone());
+        assert!(local.toggle_global_pause(false).await.expect("local pause"));
+        assert!(local.fetch_snapshot().await.expect("snap paused").meta.paused);
+        assert!(!local.toggle_global_pause(true).await.expect("local resume"));
+        assert!(!local.fetch_snapshot().await.expect("snap resumed").meta.paused);
+        let outcome = local
+            .apply_steering(tui_steering_cmd(
+                SteeringAction::PauseProgram {
+                    program_id: "hackerone:acme".into(),
+                },
+                "local backend test",
+            ))
+            .await
+            .expect("local steer");
+        assert!(outcome.accepted);
+
+        // 2. Attach backend toggle_global_pause + fetch_snapshot + apply_steering + read-only err.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let csrf = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff".to_owned();
+        let st = MockAttachState {
+            snapshot: rich_snapshot(),
+            expected_csrf: csrf.clone(),
+        };
+        let app = Router::new()
+            .route("/api/control-plane", get(mock_cp_handler))
+            .route("/api/steer", post(mock_steer_handler))
+            .route(
+                "/api/pause",
+                post(|| async { (StatusCode::OK, Json(serde_json::json!({"paused": true}))) }),
+            )
+            .route(
+                "/api/resume",
+                post(|| async { (StatusCode::OK, Json(serde_json::json!({"paused": false}))) }),
+            )
+            .with_state(st);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let attach_rw = ControlPlaneBackend::Attach(
+            AttachClient::new(&base, Some(Zeroizing::new(csrf))).expect("rw"),
+        );
+        assert!(attach_rw.toggle_global_pause(false).await.expect("attach pause"));
+        assert!(!attach_rw.toggle_global_pause(true).await.expect("attach resume"));
+        assert_eq!(attach_rw.fetch_snapshot().await.expect("attach snap").meta.profile, "2gb");
+        assert!(
+            attach_rw
+                .apply_steering(tui_steering_cmd(
+                    SteeringAction::PauseProgram {
+                        program_id: "hackerone:acme".into(),
+                    },
+                    "attach backend test",
+                ))
+                .await
+                .expect("attach steer")
+                .accepted
+        );
+
+        let attach_ro = ControlPlaneBackend::Attach(AttachClient::new(&base, None).expect("ro"));
+        assert!(attach_ro.toggle_global_pause(false).await.is_err());
+
+        srv.abort();
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn intent_builders_cover_accounts_unstick_and_all_empty_program_fallbacks() {
+        let mut snap = rich_snapshot();
+
+        // Tab 4 with onboarding item already tested; now test Tab 2 with selected program -> 2 roles.
+        let mut view = TuiViewState::new(TuiTab::ProgramsSteering);
+        assert!(matches!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('a'))),
+            TuiKeyIntent::ExecuteSteering(SteeringCommand {
+                action: SteeringAction::MarkTestAccountsProvisioned {
+                    asset_canonical: None,
+                    role_count: 2,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(default_roles_vec(0).is_empty());
+        assert_eq!(default_roles_vec(1).len(), 1);
+        assert_eq!(default_roles_vec(2).len(), 2);
+
+        // Selected program on Tab 2 paused -> ResumeProgram; boosted -> toggle OFF; non-finite RPS -> 1.0 base.
+        view.selected_row = 1; // bugcrowd:beta (paused, priority_multiplier=2.0, pin_fast_lane=true)
+        assert!(matches!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('p'))),
+            TuiKeyIntent::ExecuteSteering(SteeringCommand {
+                action: SteeringAction::ResumeProgram { program_id },
+                ..
+            }) if program_id == "bugcrowd:beta"
+        ));
+        assert!(matches!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('b'))),
+            TuiKeyIntent::ExecuteSteering(SteeringCommand {
+                action: SteeringAction::BoostPriority {
+                    multiplier,
+                    pin_fast_lane: false,
+                    ..
+                },
+                ..
+            }) if (multiplier - 1.0).abs() < 1e-6
+        ));
+        snap.programs[1].effective_rps_cap = f64::NAN;
+        assert!(matches!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('d'))),
+            TuiKeyIntent::ExecuteSteering(SteeringCommand {
+                action: SteeringAction::SetRpsCap { max_rps, .. },
+                ..
+            }) if (max_rps - 0.5).abs() < 1e-6
+        ));
+
+        // Tab switching keys 1, 3, 6, Down/Up/k-at-0, Esc when no overlay, unknown key.
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('1'))), TuiKeyIntent::Redraw);
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('k'))), TuiKeyIntent::Noop);
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Esc)), TuiKeyIntent::Noop);
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('z'))), TuiKeyIntent::Noop);
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('3'))), TuiKeyIntent::Redraw);
+        assert_eq!(view.active_tab, TuiTab::RankingsQueue);
+        // `selected_program` on Tab 3 and `v` pivot on non-Tab-5.
+        assert!(matches!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('f'))),
+            TuiKeyIntent::ExecuteSteering(SteeringCommand {
+                action: SteeringAction::SetFocusMode { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('v'))),
+            TuiKeyIntent::ExecuteSteering(SteeringCommand {
+                action: SteeringAction::ForceNonCollidingPivot { .. },
+                ..
+            })
+        ));
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('6'))), TuiKeyIntent::Redraw);
+        assert_eq!(view.active_tab, TuiTab::GatekeeperScorecardDoctor);
+        // Enter on non-Tab-1 -> Noop.
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Enter)), TuiKeyIntent::Noop);
+
+        // Tab 1 unstick fallbacks: alert without program_id -> dead_letter program -> first program.
+        view.active_tab = TuiTab::OverviewAlerts;
+        view.selected_row = 0;
+        snap.alerts[0].program_id = None;
+        assert!(matches!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('u'))),
+            TuiKeyIntent::ExecuteSteering(SteeringCommand {
+                action: SteeringAction::UnstickProgram { program_id, .. },
+                ..
+            }) if program_id == "hackerone:acme"
+        ));
+        snap.programs[0].dead_letter_count = 0;
+        snap.programs[0].backoff_count = 0;
+        assert!(matches!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('u'))),
+            TuiKeyIntent::ExecuteSteering(SteeringCommand {
+                action: SteeringAction::UnstickProgram { program_id, .. },
+                ..
+            }) if program_id == "hackerone:acme"
+        ));
+        // Alert with remediation = None -> Enter is Noop.
+        snap.alerts[0].remediation = None;
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Enter)), TuiKeyIntent::Noop);
+
+        // Empty programs with onboarding item remaining: build_accounts_intent falls back to onboarding item!
+        snap.programs.clear();
+        view.active_tab = TuiTab::ProgramsSteering;
+        assert!(matches!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('a'))),
+            TuiKeyIntent::ExecuteSteering(SteeringCommand {
+                action: SteeringAction::MarkTestAccountsProvisioned {
+                    asset_canonical: Some(ref a),
+                    ..
+                },
+                ..
+            }) if a == "app.acme.example"
+        ));
+
+        // Empty programs + empty onboarding + empty pivots -> all builders fall back gracefully!
+        snap.auth_lanes.plan.self_service_account_queue.clear();
+        snap.auth_lanes.plan.provisioned_account_wait_queue.clear();
+        snap.hypotheses_and_collisions.collision_pivots.clear();
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Down)), TuiKeyIntent::Noop);
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('p'))), TuiKeyIntent::ToggleGlobalPause);
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('u'))), TuiKeyIntent::Redraw);
+        assert!(view.status_toast.as_deref().unwrap().contains("unstick"));
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('f'))), TuiKeyIntent::Redraw);
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('b'))), TuiKeyIntent::Redraw);
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('d'))), TuiKeyIntent::Redraw);
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('a'))), TuiKeyIntent::Redraw);
+        assert!(view.status_toast.as_deref().unwrap().contains("No program or onboarding"));
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('v'))), TuiKeyIntent::Redraw);
+        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('x'))), TuiKeyIntent::Redraw);
+    }
+
+    #[test]
+    fn format_top_eig_action_summary_covers_empty_execute_and_optimal_stop() {
+        use lodestone_valuation::TestAccountRoiPlan;
+
+        assert_eq!(format_top_eig_action_summary(&[]), "none");
+
+        let make_stop = |tid: &str, h: f64, rankings: Vec<EigActionRanking>| EigPolicySummary {
+            target_id: tid.into(),
+            eig_decision: EigPlanDecision::OptimalStop {
+                max_eig_roi: 0.0,
+                min_roi_floor: 1.0,
+                remaining_entropy_bits: h,
+                reason: "converged".into(),
+            },
+            top_action_rankings: rankings,
+            inferred_role_hierarchy: Vec::new(),
+            anomalies: Vec::new(),
+            test_account_roi: TestAccountRoiPlan {
+                target_id: tid.into(),
+                current_provisioned_roles: 0,
+                has_privileged_role: false,
+                recommended_next_tier: None,
+                total_unlockable_ev_usd: 0.0,
+                tier_rankings: Vec::new(),
+            },
+            passive_analysis_only: true,
+            auto_submit_prohibited: true,
+        };
+
+        // 1. Pure OptimalStop (no positive-ROI fallback actions) reports min entropy.
+        let pure_stops = vec![
+            make_stop("prog:a", 0.45, Vec::new()),
+            make_stop("prog:b", 0.12, Vec::new()),
+        ];
+        assert_eq!(format_top_eig_action_summary(&pure_stops), "OptimalStop(H=0.12b)");
+
+        // 2. OptimalStop with positive-ROI fallback action chooses highest fallback ROI.
+        let fallback_act = EigActionRanking {
+            action: ProbeAction::PassiveInspect,
+            eig_bits: 0.25,
+            prior_entropy_bits: 0.80,
+            expected_posterior_entropy_bits: 0.55,
+            expected_portfolio_value_usd: 500.0,
+            step_cost: 1.0,
+            compliance_risk: 0.1,
+            eig_roi_usd_bits_per_step: 112.5,
+        };
+        let with_fallback = vec![make_stop("prog:c", 0.20, vec![fallback_act])];
+        let fb_str = format_top_eig_action_summary(&with_fallback);
+        assert!(fb_str.contains("PassiveInspect"));
+        assert!(fb_str.contains("112.5"));
+        assert!(fb_str.contains("prog:c"));
+
+        // 3. ExecuteAction overrides fallback and picks the higher ROI action.
+        let exec_low = EigActionRanking {
+            action: ProbeAction::PassiveInspect,
+            eig_bits: 0.30,
+            prior_entropy_bits: 1.0,
+            expected_posterior_entropy_bits: 0.7,
+            expected_portfolio_value_usd: 600.0,
+            step_cost: 2.0,
+            compliance_risk: 0.1,
+            eig_roi_usd_bits_per_step: 90.0,
+        };
+        let exec_high = EigActionRanking {
+            action: ProbeAction::AuthzDiffCheck,
+            eig_bits: 0.70,
+            prior_entropy_bits: 1.2,
+            expected_posterior_entropy_bits: 0.5,
+            expected_portfolio_value_usd: 2500.0,
+            step_cost: 1.5,
+            compliance_risk: 0.2,
+            eig_roi_usd_bits_per_step: 640.0,
+        };
+        let mut s1 = make_stop("prog:lo", 0.5, vec![exec_low.clone()]);
+        s1.eig_decision = EigPlanDecision::ExecuteAction {
+            best: exec_low,
+            ranked: Vec::new(),
+            reason: "lo".into(),
+        };
+        let mut s2 = make_stop("prog:hi", 0.5, vec![exec_high.clone()]);
+        s2.eig_decision = EigPlanDecision::ExecuteAction {
+            best: exec_high,
+            ranked: Vec::new(),
+            reason: "hi".into(),
+        };
+        let exec_str = format_top_eig_action_summary(&[s1, s2]);
+        assert!(exec_str.contains("AuthzDiffCheck"));
+        assert!(exec_str.contains("640.0"));
+        assert!(exec_str.contains("prog:hi"));
+    }
+
+    #[tokio::test]
+    async fn attach_client_error_handling_timeout_500_invalid_json_readonly_and_auto_csrf() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        // 1. CSRF resolution edge cases (env var, oversized file, empty file, invalid UTF-8, dir).
+        let dir = tempdir().expect("tempdir");
+        assert_eq!(
+            resolve_attach_csrf_token_with_env(None, Some("  env_tok_123  "), dir.path())
+                .unwrap()
+                .as_str(),
+            "env_tok_123"
+        );
+        let csrf_path = dir.path().join(TUI_ATTACH_CSRF_FILENAME);
+        std::fs::write(&csrf_path, "x".repeat(300)).unwrap();
+        assert!(resolve_attach_csrf_token_with_env(None, None, dir.path()).is_none());
+        std::fs::write(&csrf_path, "   \n  ").unwrap();
+        assert!(resolve_attach_csrf_token_with_env(None, None, dir.path()).is_none());
+        std::fs::write(&csrf_path, [0xff_u8, 0xfe]).unwrap();
+        assert!(resolve_attach_csrf_token_with_env(None, None, dir.path()).is_none());
+        std::fs::remove_file(&csrf_path).unwrap();
+        std::fs::create_dir(&csrf_path).unwrap();
+        assert!(resolve_attach_csrf_token_with_env(None, None, dir.path()).is_none());
+        std::fs::remove_dir(&csrf_path).unwrap();
+
+        // 2. Mock server cycling HTTP 500 -> invalid JSON -> slow timeout -> valid snapshot.
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_cp = mode.clone();
+        let snap_ok = rich_snapshot();
+        let app = Router::new()
+            .route(
+                "/api/control-plane",
+                get(move || {
+                    let m = mode_cp.load(AtomicOrdering::SeqCst);
+                    let snap = snap_ok.clone();
+                    async move {
+                        match m {
+                            0 => (StatusCode::INTERNAL_SERVER_ERROR, "boom 500".to_owned()),
+                            1 => (StatusCode::OK, "{not-valid-json".to_owned()),
+                            2 => {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                (StatusCode::OK, serde_json::to_string(&snap).unwrap())
+                            }
+                            _ => (StatusCode::OK, serde_json::to_string(&snap).unwrap()),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/steer",
+                post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "steer 500") }),
+            )
+            .route(
+                "/api/pause",
+                post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "pause 500") }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://127.0.0.1:{}", addr.port());
+
+        let fast_client = AttachClient::new_with_timeout(
+            &base,
+            Some(Zeroizing::new("tok_ok".into())),
+            Duration::from_millis(120),
+        )
+        .expect("fast client");
+
+        // HTTP 500 on fetch_snapshot
+        mode.store(0, AtomicOrdering::SeqCst);
+        let err_500 = fast_client.fetch_snapshot().await.unwrap_err().to_string();
+        assert!(err_500.contains("HTTP 500"));
+
+        // Invalid JSON on fetch_snapshot
+        mode.store(1, AtomicOrdering::SeqCst);
+        assert!(fast_client.fetch_snapshot().await.is_err());
+
+        // Timeout on fetch_snapshot
+        mode.store(2, AtomicOrdering::SeqCst);
+        assert!(fast_client.fetch_snapshot().await.is_err());
+
+        // HTTP 500 on send_steering & set_global_paused
+        assert!(fast_client
+            .send_steering(&tui_steering_cmd(
+                SteeringAction::PauseProgram {
+                    program_id: "hackerone:acme".into(),
+                },
+                "err 500"
+            ))
+            .await
+            .is_err());
+        assert!(fast_client.set_global_paused(true).await.is_err());
+
+        // Invalid CSRF header chars rejected cleanly
+        let bad_hdr_client =
+            AttachClient::new(&base, Some(Zeroizing::new("bad\nheader".into()))).unwrap();
+        assert!(bad_hdr_client
+            .send_steering(&tui_steering_cmd(
+                SteeringAction::PauseProgram {
+                    program_id: "hackerone:acme".into(),
+                },
+                "bad hdr"
+            ))
+            .await
+            .is_err());
+        assert!(bad_hdr_client.set_global_paused(true).await.is_err());
+
+        // Read-only pause rejection
+        let ro_client = AttachClient::new(&base, None).unwrap();
+        assert!(ro_client.set_global_paused(true).await.is_err());
+
+        // 3. `run_tui_attach`: missing URL fails; auto-CSRF discovery + RO both succeed WITHOUT opening SQLite.
+        assert!(run_tui_attach(dir.path(), TuiOptions::default()).await.is_err());
+
+        mode.store(3, AtomicOrdering::SeqCst);
+        std::fs::write(&csrf_path, "auto_discovered_csrf_token_0123456789\n").unwrap();
+        run_tui_attach(
+            dir.path(),
+            TuiOptions {
+                once: true,
+                plain: true,
+                attach_url: Some(base.clone()),
+                width: Some(120),
+                height: Some(26),
+                ..TuiOptions::default()
+            },
+        )
+        .await
+        .expect("run_tui_attach auto-CSRF");
+        assert!(
+            !dir.path().join("lodestone.db").exists(),
+            "run_tui_attach must NOT create local SQLite DB"
+        );
+
+        std::fs::remove_file(&csrf_path).unwrap();
+        run_tui_attach(
+            dir.path(),
+            TuiOptions {
+                once: true,
+                plain: true,
+                attach_url: Some(base),
+                width: Some(120),
+                height: Some(26),
+                ..TuiOptions::default()
+            },
+        )
+        .await
+        .expect("run_tui_attach RO");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn run_interactive_loop_exercises_keys_refresh_steering_pause_draw_and_cancel() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().to_path_buf();
+        let daemon = DaemonState::open(cfg).await.expect("open daemon");
+        let now = now_unix_secs();
+
+        // Seed a program so Tab 2 steering actions execute end-to-end.
+        let inc_kind = lodestone_core::AssetKind::WildcardDomain {
+            base_domain: "tui-loop.example".into(),
+            include_apex: true,
+        };
+        let mut prog = lodestone_core::ProgramRecord {
+            program_id: "hackerone:tui-loop".into(),
+            platform: Platform::HackerOne,
+            name: "TUI Loop".into(),
+            url: "https://hackerone.com/tui-loop".into(),
+            active: true,
+            offers_bounty: true,
+            managed: true,
+            policy: lodestone_core::ProgramPolicy::default(),
+            payout_table: lodestone_core::PayoutTable::default(),
+            includes: vec![lodestone_core::ScopeRule {
+                rule_id: lodestone_scope::compute_rule_id(&inc_kind, "*.tui-loop.example", false),
+                raw_identifier: "*.tui-loop.example".into(),
+                kind: inc_kind,
+                canonical: "*.tui-loop.example".into(),
+                is_exclusion: false,
+                eligible_for_bounty: true,
+                eligible_for_submission: true,
+                max_severity: None,
+                instruction: None,
+            }],
+            excludes: Vec::new(),
+            scope_blake3: String::new(),
+            policy_blake3: String::new(),
+            fetched_at_unix: now,
+        };
+        lodestone_scope::finalize_program_record(&mut prog).expect("finalize");
+        daemon
+            .store
+            .scope_snapshot_swap(prog, Vec::new(), Vec::new())
+            .await
+            .expect("swap");
+
+        let backend = ControlPlaneBackend::Local(daemon.clone());
+        let initial_snap = backend.fetch_snapshot().await.expect("snap");
+        let opts = TuiOptions {
+            refresh_ms: 100,
+            plain: true,
+            width: Some(120),
+            height: Some(26),
+            ..TuiOptions::default()
+        };
+
+        // 1. Drive scripted key sequence covering: help toggle, tab switch, refresh, global pause+resume,
+        //    steering trigger (Tab 2 focus mode), resize, ignored focus event, read err, and quit.
+        let mut events: VecDeque<io::Result<Event>> = VecDeque::from(vec![
+            Ok(Event::Key(press(KeyCode::Char('?')))),
+            Err(io::Error::other("frame break 1")),
+            Ok(Event::Key(press(KeyCode::Esc))),
+            Ok(Event::Key(press(KeyCode::Char('r')))),
+            Ok(Event::Key(press(KeyCode::Char('p')))), // pause globally
+            Ok(Event::Key(press(KeyCode::Char('p')))), // resume globally
+            Ok(Event::Key(press(KeyCode::Char('2')))), // switch to ProgramsSteering
+            Ok(Event::Key(press(KeyCode::Char('f')))), // steering: cycle focus mode
+            Ok(Event::Resize(120, 26)),
+            Ok(Event::FocusGained),
+            Ok(Event::Key(press(KeyCode::Char('z')))), // Noop
+            Err(io::Error::other("simulated poll break")),
+            Ok(Event::Key(press(KeyCode::Char('q')))), // Quit on next tick
+        ]);
+        let mut draw_buf = Vec::new();
+        let mut draw_count = 0_usize;
+        run_interactive_loop(
+            &backend,
+            CancellationToken::new(),
+            std::future::pending(),
+            initial_snap.clone(),
+            TuiViewState::new(TuiTab::OverviewAlerts),
+            &opts,
+            false,
+            || events.pop_front(),
+            |snap, view, o, color| {
+                draw_count += 1;
+                draw_buf.clear();
+                draw_frame_to_writer(&mut draw_buf, snap, view, o, color)
+            },
+        )
+        .await
+        .expect("interactive loop quit");
+        assert!(draw_count >= 3);
+        let rendered = String::from_utf8_lossy(&draw_buf);
+        assert!(rendered.contains("LODESTONE"));
+        assert!(rendered.contains("\r\n"));
+
+        // 2. Exercise periodic refresh tick + CancellationToken exit.
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let mut ticks = 0_usize;
+        run_interactive_loop(
+            &backend,
+            cancel,
+            std::future::pending(),
+            initial_snap.clone(),
+            TuiViewState::new(TuiTab::OverviewAlerts),
+            &opts,
+            false,
+            || None,
+            |_, _, _, _| {
+                ticks += 1;
+                if ticks >= 2 {
+                    cancel_clone.cancel();
+                }
+                Ok(())
+            },
+        )
+        .await
+        .expect("interactive loop cancel");
+        assert!(ticks >= 2);
+
+        // 3. Exercise shutdown signal branch directly.
+        run_interactive_loop(
+            &backend,
+            CancellationToken::new(),
+            std::future::ready(()),
+            initial_snap.clone(),
+            TuiViewState::new(TuiTab::OverviewAlerts),
+            &opts,
+            false,
+            || None,
+            |_, _, _, _| Ok(()),
+        )
+        .await
+        .expect("interactive loop shutdown");
+
+        // 4. Exercise error toasts (refresh error, pause error, Gatekeeper-denied & error steer)
+        //    via a mock attach server!
+        let fail_cp = Arc::new(AtomicBool::new(true));
+        let fail_cp_cl = fail_cp.clone();
+        let csrf = "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234".to_owned();
+        let st = MockAttachState {
+            snapshot: rich_snapshot(),
+            expected_csrf: csrf.clone(),
+        };
+        let app = Router::new()
+            .route(
+                "/api/control-plane",
+                get(move |AxumState(s): AxumState<MockAttachState>| {
+                    let f = fail_cp_cl.load(AtomicOrdering::SeqCst);
+                    async move {
+                        if f {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({"error": "cp down"})),
+                            )
+                        } else {
+                            (StatusCode::OK, Json(serde_json::to_value(s.snapshot).unwrap()))
+                        }
+                    }
+                }),
+            )
+            .route("/api/steer", post(mock_steer_handler))
+            .route(
+                "/api/pause",
+                post(|| async { (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "no"}))) }),
+            )
+            .with_state(st);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://127.0.0.1:{}", addr.port());
+
+        // 4a. Failing refresh tick, failing 'r', failing 'p', and failing steer (read-only attach).
+        let ro_backend = ControlPlaneBackend::Attach(AttachClient::new(&base, None).unwrap());
+        let mut err_events: VecDeque<io::Result<Event>> = VecDeque::from(vec![
+            Ok(Event::Key(press(KeyCode::Char('r')))),
+            Ok(Event::Key(press(KeyCode::Char('p')))),
+            Ok(Event::Key(press(KeyCode::Char('2')))),
+            Ok(Event::Key(press(KeyCode::Char('f')))),
+        ]);
+        let err_cancel = CancellationToken::new();
+        let err_cancel_cl = err_cancel.clone();
+        let mut saw_stale = false;
+        let mut err_draws = 0_usize;
+        run_interactive_loop(
+            &ro_backend,
+            err_cancel,
+            std::future::pending(),
+            rich_snapshot(),
+            TuiViewState::new(TuiTab::OverviewAlerts),
+            &opts,
+            false,
+            || err_events.pop_front(),
+            |_, view, _, _| {
+                err_draws += 1;
+                if !view.last_refresh_ok {
+                    saw_stale = true;
+                }
+                if err_draws >= 3 {
+                    err_cancel_cl.cancel();
+                }
+                Ok(())
+            },
+        )
+        .await
+        .expect("error loop");
+        assert!(saw_stale);
+
+        // 4b. Gatekeeper-denied 422 outcome toast in interactive loop.
+        fail_cp.store(false, AtomicOrdering::SeqCst);
+        let rw_backend = ControlPlaneBackend::Attach(
+            AttachClient::new(&base, Some(Zeroizing::new(csrf))).unwrap(),
+        );
+        let mut deny_snap = rich_snapshot();
+        // Inject a Tab 1 alert whose remediation triggers mock_steer_handler's `force_deny` 422!
+        deny_snap.alerts[0].remediation = Some(AlertRemediation {
+            label: "Force deny".into(),
+            key_hint: Some("Enter".into()),
+            steering_action: Some(SteeringAction::EmergencyHaltProgram {
+                program_id: "hackerone:acme".into(),
+                reason: "force_deny".into(),
+            }),
+            cli_hint: None,
+        });
+        let mut deny_events: VecDeque<Option<io::Result<Event>>> = VecDeque::from(vec![
+            Some(Ok(Event::Key(press(KeyCode::Enter)))),
+            None, // flush draw after Gatekeeper denial toast before quitting
+            Some(Ok(Event::Key(press(KeyCode::Char('q'))))),
+        ]);
+        let mut saw_denied = false;
+        run_interactive_loop(
+            &rw_backend,
+            CancellationToken::new(),
+            std::future::pending(),
+            deny_snap,
+            TuiViewState::new(TuiTab::OverviewAlerts),
+            &opts,
+            false,
+            || deny_events.pop_front().flatten(),
+            |_, view, _, _| {
+                if view
+                    .status_toast
+                    .as_deref()
+                    .is_some_and(|t| t.contains("DENIED by Gatekeeper"))
+                {
+                    saw_denied = true;
+                }
+                Ok(())
+            },
+        )
+        .await
+        .expect("deny loop");
+        assert!(saw_denied);
+
+        // Also test resolve_frame_dims defaults (width/height = None).
+        let (ow, oh) = resolve_frame_dims(&TuiOptions::default(), true);
+        assert_eq!((ow, oh), (120, 36));
+        let (iw, ih) = resolve_frame_dims(&TuiOptions::default(), false);
+        assert!((60..=240).contains(&iw));
+        assert!((16..=120).contains(&ih));
+
+        srv.abort();
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn render_branch_coverage_styles_helpers_and_edge_variants() {
+        use lodestone_valuation::{
+            PolicyAnomaly, PolicyVerb, ProgramLiquidityAssessment, TestAccountTierRoi,
+        };
+
+        // Helper unit branches.
+        assert_eq!(format_half_life(-1.0), "-");
+        assert_eq!(format_half_life(f64::NAN), "-");
+        assert_eq!(format_half_life(1200.0), ">999h");
+        assert_eq!(format_half_life(150.4), "150h");
+        assert_eq!(format_half_life(12.34), "12.3h");
+        assert_eq!(short_zombie_tag(ZombieProgramVerdict::SlowSlaDegraded), "SLOW");
+        assert_eq!(short_account_tier(TestAccountTier::SingleUserAccount), "1R-User");
+        assert_eq!(short_account_tier(TestAccountTier::PrivilegedAdminAccount), "Priv-Admin");
+        assert_eq!(short_stress_level(ComplianceStressLevel::Healthy), "OK");
+        assert_eq!(short_stress_level(ComplianceStressLevel::ElevatedWarn), "WARN");
+        assert_eq!(short_focus(ProgramFocusMode::FreshDeltasOnly), "deltas");
+        assert_eq!(short_focus(ProgramFocusMode::CredentialedOnly), "cred_only");
+        assert_eq!(char_display_width('\u{0301}'), 0);
+        assert_eq!(char_display_width('\u{200B}'), 0);
+        assert_eq!(fit_str("abc", 0), "");
+        assert_eq!(fit_str("日本語", 1), "…");
+        assert_eq!(pad_exact("日本語", 4), "日… ");
+        assert!(validate_loopback_attach_url("http://127.0.0.1:0").is_err());
+        assert!(validate_loopback_attach_url("http://127.0.0.1:\x078420").is_err());
+
+        // Exercise alternate render styles & enum variants across all 6 tabs.
+        let mut snap = populated_frontiers_snapshot();
+        snap.meta.paused = true;
+        // Remove critical alert so top banner shows WARN and alerts table shows INFO.
+        snap.alerts.remove(0);
+        snap.alerts[0].remediation = None;
+        snap.alerts.push(AlertItem {
+            id: "alt_info_1".into(),
+            severity: AlertSeverity::Info,
+            kind: AlertKind::DependencyDegraded,
+            program_id: None,
+            asset_canonical: None,
+            title: "Optional sibling tool not built".into(),
+            detail: "info detail".into(),
+            remediation: None,
+            triggered_at_unix: 1_750_000_000,
+        });
+        snap.alert_counts = AlertCounts::from_alerts(&snap.alerts);
+
+        // Programs: HALTED + INACT + SlowSlaDegraded + zombie-only fallback (without assessment).
+        snap.programs[0].emergency_halted = true;
+        snap.programs[1].paused = false;
+        snap.programs[1].active = false;
+        snap.programs[1].focus_mode = ProgramFocusMode::FreshDeltasOnly;
+        snap.frontiers.race_summary.assessments.clear();
+        snap.frontiers.race_summary.zombie_alerts = vec![ProgramLiquidityAssessment {
+            program_id: "bugcrowd:beta".into(),
+            expected_triage_hours: 180.0,
+            expected_payout_hours: 400.0,
+            p_responsive: 0.60,
+            sla_liquidity_factor: 0.45,
+            verdict: ZombieProgramVerdict::SlowSlaDegraded,
+            recommended_throttle_factor: 0.5,
+            rationale: "slow".into(),
+        }];
+
+        // Rankings: ExplorationFloor + PartialOverlap + empty tags/cwes, and EvExploitation + HighCollision.
+        let mut r2 = snap.rankings[0].clone();
+        r2.entry.allocation_slice = AllocationSlice::ExplorationFloor;
+        r2.collision_verdict = CollisionVerdict::PartialOverlap;
+        r2.rarity.rare_corner_reasons.clear();
+        r2.entry.recommended_cwes.clear();
+        let mut r3 = snap.rankings[0].clone();
+        r3.entry.allocation_slice = AllocationSlice::EvExploitation;
+        r3.collision_verdict = CollisionVerdict::HighCollisionDuplicate;
+        snap.rankings.push(r2);
+        snap.rankings.push(r3);
+
+        // Auth lanes: BFLA anomaly, ImmediateUnauth/ImmediateCredentialed lanes, self_signup=true without hints, session without asset/exp.
+        snap.frontiers.eig_policy_summary[0].anomalies = vec![PolicyAnomaly {
+            kind: PolicyAnomalyKind::VerbMethodSymmetryGap,
+            resource_template: "/api/v2/delete".into(),
+            verb: PolicyVerb::Delete,
+            involved_roles: vec!["user_a".into()],
+            confidence: 0.75,
+            recommended_action: ProbeAction::AuthzDiffCheck,
+            rationale: "verb gap".into(),
+            requires_human_review: true,
+        }];
+        snap.frontiers.eig_policy_summary[0].test_account_roi.tier_rankings = vec![
+            TestAccountTierRoi {
+                tier: TestAccountTier::SingleUserAccount,
+                already_provisioned: false,
+                unlocked_surface_count: 3,
+                estimated_eig_bits_gain: 0.4,
+                unlocked_ev_usd: 900.0,
+                effort_cost: 1.0,
+                marginal_roi_score: 500.0,
+                rationale: "1r".into(),
+            },
+        ];
+        snap.auth_lanes.plan.self_service_account_queue[0].program_email_rule = None;
+        snap.auth_lanes.plan.self_service_account_queue[0].signup_url_hints.clear();
+        snap.auth_lanes.plan.self_service_account_queue[0].lane = BatchExecutionLane::ImmediateUnauth;
+        snap.auth_lanes.plan.provisioned_account_wait_queue[0].lane =
+            BatchExecutionLane::ImmediateCredentialed;
+        snap.auth_lanes.sessions[0].asset_canonical = None;
+        snap.auth_lanes.sessions[0].expires_at_unix = None;
+
+        // Findings/Pivots: non-pending finding, posture regression without boiling-frog, blast radius vendor-only.
+        snap.findings_review.findings[0].status = FindingStatus::Candidate;
+        snap.frontiers.posture_regressions.total_boiling_frog_alerts = 0;
+        snap.frontiers.posture_regressions.recent_reports[0].boiling_frog_alert = None;
+        snap.frontiers.blast_radius.top_opportunities.clear();
+
+        // Gatekeeper/Doctor: non-Allow receipt, crc_threshold=None, auto_demoted=true, ElevatedWarn stress, info degraded item.
+        snap.gatekeeper_and_health.gatekeeper.recent_receipts[0].verdict =
+            GatekeeperVerdict::Reroute {
+                reason: lodestone_core::DerailmentReason::ScopeDenied,
+                suggested_fallback: "passive_inspect".into(),
+            };
+        snap.gatekeeper_and_health.scorecard.crc_threshold = None;
+        snap.gatekeeper_and_health.scorecard.crc_target_alpha = None;
+        snap.gatekeeper_and_health.scorecard.crc_empirical_risk = None;
+        snap.gatekeeper_and_health.scorecard.auto_demoted = true;
+        snap.frontiers.compliance_stress.active_advisories[0].level =
+            ComplianceStressLevel::ElevatedWarn;
+        snap.gatekeeper_and_health.doctor.degraded_items[0].category = "sibling".into();
+
+        for tab in TuiTab::ALL {
+            let mut view = TuiViewState::new(tab);
+            view.last_refresh_ok = false; // PAUSED(STALE)
+            let styled = render_frame_string(&snap, &view, 80, 20, true);
+            assert!(styled.contains("\x1b["));
+            let wide = render_frame_string(&snap, &view, 140, 28, false);
+            assert!(!wide.contains('\x1b'));
+        }
+
+        // Also exercise Healthy compliance stress with tracked_origins > 0 and compact Tab 6 budget (< 14).
+        snap.frontiers.compliance_stress.active_advisories.clear();
+        snap.frontiers.race_summary.zombie_program_count = 0;
+        snap.frontiers.posture_regressions.total_regressions_detected = 0;
+        let t1_cyan = render_frame_string(
+            &snap,
+            &TuiViewState::new(TuiTab::OverviewAlerts),
+            120,
+            24,
+            true,
+        );
+        assert!(t1_cyan.contains("\x1b["));
+        let t6_tiny = render_frame_string(
+            &snap,
+            &TuiViewState::new(TuiTab::GatekeeperScorecardDoctor),
+            100,
+            16,
+            false,
+        );
+        assert!(!t6_tiny.contains('\x1b'));
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::{fit_str, pad_exact, sanitize_cell, str_display_width};
+
+        fn has_forbidden_terminal_chars(s: &str) -> bool {
+            s.chars().any(|ch| {
+                let cp = ch as u32;
+                ch == '\x1b'
+                    || ch == '\n'
+                    || ch == '\r'
+                    || ch == '\t'
+                    || ch.is_control()
+                    || (0x80..=0x9F).contains(&cp)
+                    || matches!(
+                        cp,
+                        0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+                    )
+            })
+        }
+
+        proptest! {
+            #[test]
+            fn proptest_sanitize_cell_strips_all_esc_controls_and_bidi(
+                prefix in ".*",
+                payload in ".*",
+                suffix in ".*",
+            ) {
+                let adversarial = format!(
+                    "{prefix}\x1b[31m{payload}\x1b]0;title\x07\x1bX{payload}\x1b\\\u{009c}\u{202E}\u{2066}\u{061C}\r\n\t{suffix}"
+                );
+                let clean = sanitize_cell(&adversarial);
+                prop_assert!(
+                    !has_forbidden_terminal_chars(&clean),
+                    "sanitize_cell leaked forbidden char in `{clean:?}`"
+                );
+            }
+
+            #[test]
+            fn proptest_fit_str_and_pad_exact_invariants(
+                raw in ".*",
+                max_cols in 0usize..=160,
+            ) {
+                let fitted = fit_str(&raw, max_cols);
+                prop_assert!(
+                    str_display_width(&fitted) <= max_cols,
+                    "fit_str exceeded max_cols={max_cols}: width={} str={fitted:?}",
+                    str_display_width(&fitted)
+                );
+                prop_assert!(
+                    !has_forbidden_terminal_chars(&fitted),
+                    "fit_str leaked forbidden terminal char in `{fitted:?}`"
+                );
+
+                if max_cols >= 1 {
+                    let clean = sanitize_cell(&raw);
+                    let padded = pad_exact(&clean, max_cols);
+                    prop_assert_eq!(str_display_width(&padded), max_cols);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tui_tab_prev_and_overview_alert_program_selection_and_stress_sorting() {
+        let mut tab = TuiTab::OverviewAlerts;
+        let expected_prev = [
+            TuiTab::GatekeeperScorecardDoctor,
+            TuiTab::HypothesesCollisionsFindings,
+            TuiTab::AuthBatchLanes,
+            TuiTab::RankingsQueue,
+            TuiTab::ProgramsSteering,
+            TuiTab::OverviewAlerts,
+        ];
+        for exp in expected_prev {
+            tab = tab.prev();
+            assert_eq!(tab, exp);
+        }
+
+        let mut snap = rich_snapshot();
+        let view = TuiViewState::new(TuiTab::OverviewAlerts);
+        assert_eq!(
+            selected_program(&view, &snap).map(|p| p.program_id.as_str()),
+            Some("hackerone:acme")
+        );
+
+        // Multiple compliance stress advisories exercise sorting comparator.
+        snap.frontiers.compliance_stress.tracked_origins = 2;
+        snap.frontiers.compliance_stress.active_advisories = vec![
+            lodestone_valuation::ComplianceThrottleAdvisory {
+                origin_key: "https://a.acme.example".into(),
+                level: lodestone_valuation::ComplianceStressLevel::ElevatedWarn,
+                e_value: 25.0,
+                ville_threshold: 100.0,
+                alpha_false_pause: 0.01,
+                recommended_rps_scale: 0.75,
+                observations: 12,
+                ewma_stress: 0.4,
+                reason: std::borrow::Cow::Borrowed("elevated 429 rate"),
+            },
+            lodestone_valuation::ComplianceThrottleAdvisory {
+                origin_key: "https://b.acme.example".into(),
+                level: lodestone_valuation::ComplianceStressLevel::ThrottleRequired,
+                e_value: 120.0,
+                ville_threshold: 100.0,
+                alpha_false_pause: 0.01,
+                recommended_rps_scale: 0.25,
+                observations: 20,
+                ewma_stress: 0.85,
+                reason: std::borrow::Cow::Borrowed("sustained waf challenge"),
+            },
+        ];
+        let mut view6 = TuiViewState::new(TuiTab::GatekeeperScorecardDoctor);
+        view6.selected_row = 0;
+        let rendered = render_frame_string(&snap, &view6, 120, 42, false);
+        assert!(rendered.contains("a.acme.example") || rendered.contains("b.acme.example"));
     }
 }

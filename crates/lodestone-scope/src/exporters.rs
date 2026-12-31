@@ -284,12 +284,17 @@ pub fn export_caplock_toml(
                 }
             }
             AssetKind::IpAddr { ip } => {
-                if is_hard_blocked_ip(*ip, false).is_none()
+                let ip_str = ip.to_string();
+                if let Some(exc_id) = ast.host_has_path_specific_exclusion(&ip_str, None) {
+                    warnings.push(format!(
+                        "IP `{ip}` withheld from caplock allow_domains (path-specific exclusion `{exc_id}`; enforced by Lodestone proxy)"
+                    ));
+                } else if is_hard_blocked_ip(*ip, false).is_none()
                     && ast
                         .evaluate(&ScopeCandidate::Ip { ip: *ip }, ScopeAction::Passive)
                         .is_allowed()
                 {
-                    allow_domains.insert(ip.to_string());
+                    allow_domains.insert(ip_str);
                 } else {
                     warnings.push(format!(
                         "IP `{ip}` rejected from caplock allow_domains (hard-blocked or excluded)"
@@ -315,24 +320,49 @@ pub fn export_caplock_toml(
     // Add pre-verified concrete FQDNs (strictly re-validated through CompiledScopeAst!).
     if program.active && !has_unparseable_excl {
         for fqdn in cleared_fqdns {
-            if let Some(exc_id) = ast.host_has_path_specific_exclusion(fqdn, None) {
+            let trimmed = fqdn.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(exc_id) = ast.host_has_path_specific_exclusion(trimmed, None) {
                 warnings.push(format!(
-                    "cleared FQDN `{fqdn}` withheld from caplock export (path-specific exclusion `{exc_id}`; enforced by Lodestone proxy)"
+                    "cleared FQDN `{trimmed}` withheld from caplock export (path-specific exclusion `{exc_id}`; enforced by Lodestone proxy)"
+                ));
+                continue;
+            }
+            if ast.is_host_only_path_restricted(trimmed, None) {
+                warnings.push(format!(
+                    "cleared FQDN `{trimmed}` withheld from caplock export (host is only authorized via path-restricted UrlPrefix; enforced by Lodestone proxy)"
                 ));
                 continue;
             }
             if ast
                 .evaluate(
-                    &ScopeCandidate::Host { host: fqdn.clone() },
+                    &ScopeCandidate::Host {
+                        host: trimmed.to_owned(),
+                    },
                     ScopeAction::Passive,
                 )
                 .is_allowed()
             {
-                let has_sub_excl = ast.wildcard_has_overlapping_exclusion(fqdn);
-                if opts.strict_apex_isolation || has_sub_excl {
-                    forward_allowlist.insert(format!("https://{fqdn}"));
+                let unbracketed = trimmed
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(trimmed);
+                if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+                    let ip_str = ip.to_string();
+                    let url_host = match ip {
+                        std::net::IpAddr::V4(_) => ip_str,
+                        std::net::IpAddr::V6(_) => format!("[{ip_str}]"),
+                    };
+                    forward_allowlist.insert(format!("https://{url_host}"));
                 } else {
-                    allow_domains.insert(fqdn.clone());
+                    let has_sub_excl = ast.wildcard_has_overlapping_exclusion(trimmed);
+                    if opts.strict_apex_isolation || has_sub_excl {
+                        forward_allowlist.insert(format!("https://{trimmed}"));
+                    } else {
+                        allow_domains.insert(trimmed.to_owned());
+                    }
                 }
             }
         }
@@ -591,12 +621,17 @@ pub fn export_lazarus_allow_txt(
                 }
             }
             AssetKind::IpAddr { ip } => {
-                if is_hard_blocked_ip(*ip, false).is_none()
+                let ip_str = ip.to_string();
+                if let Some(exc_id) = ast.host_has_path_specific_exclusion(&ip_str, None) {
+                    warnings.push(format!(
+                        "IP `{ip}` withheld from L.A.Z.A.R.U.S. allow.txt (path-specific exclusion `{exc_id}` enforced by Lodestone proxy)"
+                    ));
+                } else if is_hard_blocked_ip(*ip, false).is_none()
                     && ast
                         .evaluate(&ScopeCandidate::Ip { ip: *ip }, ScopeAction::Passive)
                         .is_allowed()
                 {
-                    pos_entries.insert(ip.to_string());
+                    pos_entries.insert(ip_str);
                 } else {
                     warnings.push(format!(
                         "IP `{ip}` omitted from L.A.Z.A.R.U.S. allow.txt (hard-blocked or excluded)"
@@ -903,4 +938,34 @@ fn write_file_atomic(target: &Path, content: &[u8]) -> Result<(), ScopeGovError>
             "failed to allocate unique atomic temp file",
         )
     })))
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn format_helpers_cover_ipv6_and_ports() {
+        assert_eq!(
+            format_url_candidate(Some("https"), "2606:4700::1", Some(8443), "/v2"),
+            "https://[2606:4700::1]:8443/v2"
+        );
+        assert_eq!(
+            format_url_candidate(None, "api.example.com", None, "/"),
+            "https://api.example.com/"
+        );
+        assert_eq!(
+            format_lazarus_host_port("2606:4700::1", Some(8443)),
+            "[2606:4700::1]:8443"
+        );
+        assert_eq!(format_lazarus_host_port("2606:4700::1", None), "2606:4700::1");
+        assert_eq!(
+            format_lazarus_host_port("api.example.com", Some(8080)),
+            "api.example.com:8080"
+        );
+        assert_eq!(
+            format_lazarus_host_port("api.example.com", None),
+            "api.example.com"
+        );
+    }
 }

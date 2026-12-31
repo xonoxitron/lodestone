@@ -111,6 +111,8 @@ pub enum MemoryPressureLevel {
 pub struct ActiveChildHandle {
     /// Leased `work_units.work_id`.
     pub work_id: String,
+    /// Owning program identifier so `EmergencyHaltProgram` cancels in-flight children immediately (`#320 #10`).
+    pub program_id: String,
     /// Scheduled priority / EV score (`$/pod-sec`; lowest gets preempted first).
     pub priority_score: f64,
     /// True for memory-heavy stages (`nuclei`, `katana`, `dnsx`, `naabu`, `subfinder`).
@@ -260,13 +262,18 @@ pub fn parse_proc_meminfo(meminfo_text: &str, fallback_limit_bytes: u64) -> Opti
     })
 }
 
-impl MemoryReader for LinuxCgroupMemoryReader {
-    fn read_memory(&self, fallback_limit_mib: u64) -> MemoryReading {
+impl LinuxCgroupMemoryReader {
+    fn read_memory_from_paths(
+        cg2_cur: &Path,
+        cg2_max: &Path,
+        cg1_cur: &Path,
+        cg1_max: &Path,
+        proc_meminfo: &Path,
+        fallback_limit_mib: u64,
+    ) -> MemoryReading {
         let fallback_limit_bytes = fallback_limit_mib.max(128).saturating_mul(1024 * 1024);
 
         // 1. Cgroup v2
-        let cg2_cur = Path::new("/sys/fs/cgroup/memory.current");
-        let cg2_max = Path::new("/sys/fs/cgroup/memory.max");
         if let (Ok(cur), Ok(max)) = (
             std::fs::read_to_string(cg2_cur),
             std::fs::read_to_string(cg2_max),
@@ -277,8 +284,6 @@ impl MemoryReader for LinuxCgroupMemoryReader {
         }
 
         // 2. Cgroup v1
-        let cg1_cur = Path::new("/sys/fs/cgroup/memory/memory.usage_in_bytes");
-        let cg1_max = Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes");
         if let (Ok(cur), Ok(max)) = (
             std::fs::read_to_string(cg1_cur),
             std::fs::read_to_string(cg1_max),
@@ -289,7 +294,7 @@ impl MemoryReader for LinuxCgroupMemoryReader {
         }
 
         // 3. /proc/meminfo fallback
-        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+        if let Ok(meminfo) = std::fs::read_to_string(proc_meminfo) {
             if let Some(reading) = parse_proc_meminfo(&meminfo, fallback_limit_bytes) {
                 return reading;
             }
@@ -300,6 +305,19 @@ impl MemoryReader for LinuxCgroupMemoryReader {
             limit_bytes: fallback_limit_bytes,
             source: MemorySource::ProcMeminfo,
         }
+    }
+}
+
+impl MemoryReader for LinuxCgroupMemoryReader {
+    fn read_memory(&self, fallback_limit_mib: u64) -> MemoryReading {
+        Self::read_memory_from_paths(
+            Path::new("/sys/fs/cgroup/memory.current"),
+            Path::new("/sys/fs/cgroup/memory.max"),
+            Path::new("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+            Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+            Path::new("/proc/meminfo"),
+            fallback_limit_mib,
+        )
     }
 }
 
@@ -399,6 +417,27 @@ impl MemoryWatchdog {
     /// Unregisters a completed child handle.
     pub fn unregister_child(&self, work_id: &str) {
         self.active_children.lock().remove(work_id);
+    }
+
+    /// Immediately cancels every active child process belonging to `program_id`
+    /// (invoked by `SteeringAction::EmergencyHaltProgram`, `#320 #10`).
+    pub fn cancel_program_children(&self, program_id: &str) -> usize {
+        let victims: Vec<ActiveChildHandle> = {
+            let mut guard = self.active_children.lock();
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, h)| h.program_id == program_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| guard.remove(&k))
+                .collect()
+        };
+        let count = victims.len();
+        for child in victims {
+            child.cancel.cancel();
+        }
+        count
     }
 
     /// Returns the most recently evaluated [`WatchdogSnapshot`].
@@ -606,6 +645,7 @@ mod tests {
         let cancel_high = CancellationToken::new();
         wd.register_child(ActiveChildHandle {
             work_id: "wk-low".into(),
+            program_id: "hackerone:acme".into(),
             priority_score: 1.2,
             is_heavy: true,
             checkpoint_json: Some(r#"{"cursor":17,"preempted":true}"#.into()),
@@ -613,6 +653,7 @@ mod tests {
         });
         wd.register_child(ActiveChildHandle {
             work_id: "wk-high".into(),
+            program_id: "hackerone:acme".into(),
             priority_score: 9.5,
             is_heavy: true,
             checkpoint_json: None,
@@ -754,6 +795,7 @@ mod tests {
         let c2 = CancellationToken::new();
         wd.register_child(ActiveChildHandle {
             work_id: "light-a".into(),
+            program_id: "hackerone:acme".into(),
             priority_score: 2.0,
             is_heavy: false,
             checkpoint_json: None,
@@ -761,6 +803,7 @@ mod tests {
         });
         wd.register_child(ActiveChildHandle {
             work_id: "light-b".into(),
+            program_id: "hackerone:acme".into(),
             priority_score: 5.0,
             is_heavy: false,
             checkpoint_json: None,
@@ -777,5 +820,110 @@ mod tests {
             Some("light-a")
         );
         assert_eq!(preemptor.preempted.lock().as_slice(), &["light-a"]);
+    }
+
+    #[tokio::test]
+    async fn cancellation_child_preemptor_cancels_active_child_at_92pct() {
+        let reader = Arc::new(MockMemoryReader::new(1920, 2048));
+        let preemptor = Arc::new(CancellationChildPreemptor);
+        let wd = MemoryWatchdog::with_backends(2048, Duration::from_millis(100), reader, preemptor);
+
+        let tok = CancellationToken::new();
+        wd.register_child(ActiveChildHandle {
+            work_id: "active-nuclei-1".into(),
+            program_id: "hackerone:acme".into(),
+            priority_score: 1.5,
+            is_heavy: true,
+            checkpoint_json: Some(r#"{"cursor":7}"#.into()),
+            cancel: tok.clone(),
+        });
+        assert!(!tok.is_cancelled());
+        let snap = wd.evaluate_once(None).await;
+        assert_eq!(snap.preempted_work_id.as_deref(), Some("active-nuclei-1"));
+        assert!(tok.is_cancelled(), "CancellationChildPreemptor must cancel token");
+    }
+
+    struct FailingPreemptor;
+
+    #[async_trait]
+    impl ChildPreemptor for FailingPreemptor {
+        async fn preempt(&self, _child: &ActiveChildHandle) -> Result<(), String> {
+            Err("simulated preempt error".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn linux_reader_fallback_tiers_and_cancel_program_children_and_preempt_error() {
+        let dir = tempdir().expect("tempdir");
+        let missing = dir.path().join("missing");
+
+        // 1. Cgroup v2 path succeeds first.
+        let cg2_cur = dir.path().join("cg2.cur");
+        let cg2_max = dir.path().join("cg2.max");
+        std::fs::write(&cg2_cur, "536870912\n").expect("write");
+        std::fs::write(&cg2_max, "1073741824\n").expect("write");
+        let r_v2 = LinuxCgroupMemoryReader::read_memory_from_paths(
+            &cg2_cur, &cg2_max, &missing, &missing, &missing, 2048,
+        );
+        assert_eq!(r_v2.source, MemorySource::CgroupV2);
+
+        // 2. Cgroup v1 fallback when v2 is absent.
+        let cg1_cur = dir.path().join("cg1.cur");
+        let cg1_max = dir.path().join("cg1.max");
+        std::fs::write(&cg1_cur, "268435456\n").expect("write");
+        std::fs::write(&cg1_max, "1073741824\n").expect("write");
+        let r_v1 = LinuxCgroupMemoryReader::read_memory_from_paths(
+            &missing, &missing, &cg1_cur, &cg1_max, &missing, 2048,
+        );
+        assert_eq!(r_v1.source, MemorySource::CgroupV1);
+
+        // 3. /proc/meminfo fallback when both cgroups are absent.
+        let meminfo = dir.path().join("meminfo");
+        std::fs::write(&meminfo, "MemTotal: 1048576 kB\nMemAvailable: 524288 kB\n").expect("write");
+        let r_mi = LinuxCgroupMemoryReader::read_memory_from_paths(
+            &missing, &missing, &missing, &missing, &meminfo, 2048,
+        );
+        assert_eq!(r_mi.source, MemorySource::ProcMeminfo);
+
+        // 4. Final self-RSS fallback when all files are missing.
+        let r_rss = LinuxCgroupMemoryReader::read_memory_from_paths(
+            &missing, &missing, &missing, &missing, &missing, 2048,
+        );
+        assert_eq!(r_rss.source, MemorySource::ProcMeminfo);
+        assert_eq!(r_rss.limit_bytes, 2048 * 1024 * 1024);
+
+        // 5. cancel_program_children cancels ONLY matching program's children (#320 #10).
+        let reader = Arc::new(MockMemoryReader::new(1950, 2048));
+        let wd = MemoryWatchdog::with_backends(
+            2048,
+            Duration::from_millis(100),
+            reader,
+            Arc::new(FailingPreemptor),
+        );
+        let tok_a = CancellationToken::new();
+        let tok_b = CancellationToken::new();
+        wd.register_child(ActiveChildHandle {
+            work_id: "w-a".into(),
+            program_id: "hackerone:alpha".into(),
+            priority_score: 1.0,
+            is_heavy: true,
+            checkpoint_json: None,
+            cancel: tok_a.clone(),
+        });
+        wd.register_child(ActiveChildHandle {
+            work_id: "w-b".into(),
+            program_id: "hackerone:beta".into(),
+            priority_score: 2.0,
+            is_heavy: true,
+            checkpoint_json: None,
+            cancel: tok_b.clone(),
+        });
+        assert_eq!(wd.cancel_program_children("hackerone:alpha"), 1);
+        assert!(tok_a.is_cancelled());
+        assert!(!tok_b.is_cancelled());
+
+        // 6. FailingPreemptor error path logs gracefully and still reports preempted_work_id.
+        let snap = wd.evaluate_once(None).await;
+        assert_eq!(snap.preempted_work_id.as_deref(), Some("w-b"));
     }
 }

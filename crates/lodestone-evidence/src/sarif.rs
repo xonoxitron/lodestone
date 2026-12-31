@@ -57,24 +57,594 @@ impl Default for SarifExportOptions {
     }
 }
 
-fn extra_disclosure_secret_rules() -> &'static [(Regex, &'static str)] {
-    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        let specs: &[(&str, &'static str)] = &[
-            (
-                r"(?i)(\b(?:x-api-key|api-key|x-auth-token|x-amz-security-token|x-mcp-token|x-mcp-api-key|x-goog-api-key|x-openai-api-key|x-anthropic-api-key|x-session-token|x-csrf-token|x-xsrf-token|private-token|ocp-apim-subscription-key)\s*:\s*)[^\r\n]{8,}",
-                "${1}<REDACTED_API_KEY>",
-            ),
-            (
-                r"(?im)((?:^|[?&#])(?:access_token|id_token|refresh_token|api_key|apikey|client_secret|client_assertion|auth_token|session_token|mcp_token|token|sig)=)[A-Za-z0-9%._~+/=-]{12,}",
-                "${1}<REDACTED_SECRET>",
-            ),
-        ];
-        specs
-            .iter()
-            .filter_map(|(p, r)| Regex::new(p).ok().map(|re| (re, *r)))
-            .collect()
+fn disclosure_header_prefix_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        let names = concat!(
+            r"proxy-authorization|authorization|set-cookie|cookie|",
+            r"x-api-key|api-key|x-auth-token|x-amz-security-token|",
+            r"x-mcp-token|x-mcp-api-key|x-goog-api-key|x-openai-api-key|",
+            r"x-anthropic-api-key|x-session-token|x-csrf-token|",
+            r"x-xsrf-token|private-token|ocp-apim-subscription-key"
+        );
+        // Use `[ \t]*:[ \t]*` (never `\s*:\s*`) so line breaks are handled explicitly by the
+        // POSIX quoted shell-word scanner without clobbering adjacent unquoted lines.
+        // Disable Unicode word/case tables (`(?i-u)`) since HTTP header names are strictly ASCII.
+        Regex::new(&format!(r"(?im-u)\b({names})[ \t]*:[ \t]*")).ok()
     })
+    .as_ref()
+}
+
+fn extra_disclosure_query_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?im)((?:^|[?&#\s;,'"(])(?:access_token|id_token|refresh_token|api_key|apikey|client_secret|client_assertion|auth_token|session_token|mcp_token|token|sig)=)[A-Za-z0-9%._~+/=-]{12,}"#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn is_known_auth_scheme(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "bearer"
+            | "basic"
+            | "token"
+            | "digest"
+            | "aws4-hmac-sha256"
+            | "negotiate"
+            | "ntlm"
+            | "oauth"
+            | "apikey"
+            | "api-key"
+            | "bot"
+            | "mac"
+    )
+}
+
+fn is_exact_redacted_placeholder(tok: &str) -> bool {
+    matches!(
+        tok,
+        "[REDACTED]"
+            | "[REDACTED_COOKIE]"
+            | "<REDACTED_HEADER>"
+            | "<REDACTED_API_KEY>"
+            | "<REDACTED_SECRET>"
+            | "<REDACTED>"
+    )
+}
+
+fn is_already_redacted_auth_value(val: &str) -> bool {
+    let v = val.trim();
+    if v.is_empty() || is_exact_redacted_placeholder(v) {
+        return true;
+    }
+    if let Some((scheme, rest)) = v.split_once(char::is_whitespace) {
+        if is_known_auth_scheme(scheme) && is_exact_redacted_placeholder(rest.trim()) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_preceded_by_odd_backslashes(bytes: &[u8], idx: usize) -> bool {
+    let mut count = 0_usize;
+    let mut i = idx;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        count += 1;
+        i -= 1;
+    }
+    (count & 1) == 1
+}
+
+#[inline]
+const fn is_header_word_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t'
+            | b'\r'
+            | b'\n'
+            | b';'
+            | b'|'
+            | b'&'
+            | b'<'
+            | b'>'
+            | b'('
+            | b')'
+            | b','
+            | b'}'
+            | b']'
+    )
+}
+
+/// Scans a JSON-escaped double-quoted header (`\"Header: value\"`) strictly within a single line
+/// (`val_start..line_end`) so repeated escaped quotes can never scan past the line boundary.
+///
+/// Returns `(val_end, next_cursor, was_concatenated, closed_escaped_quote)`.
+fn find_json_escaped_quote_end(
+    input: &str,
+    val_start: usize,
+    line_end: usize,
+) -> (usize, usize, bool, bool) {
+    let bytes = input.as_bytes();
+    let mut i = val_start;
+    let mut in_escaped_quote = true;
+    let mut first_close_idx: Option<usize> = None;
+    let mut was_concatenated = false;
+
+    while i < line_end {
+        if in_escaped_quote {
+            if bytes[i] == b'\\' && i + 1 < line_end {
+                if bytes[i + 1] == b'"' {
+                    if first_close_idx.is_none() {
+                        first_close_idx = Some(i);
+                    }
+                    i += 2;
+                    in_escaped_quote = false;
+                } else {
+                    let next_len = input[i + 1..line_end]
+                        .chars()
+                        .next()
+                        .map_or(0, char::len_utf8);
+                    i += 1 + next_len;
+                }
+            } else if bytes[i] == b'"' {
+                // Closing quote of the enclosing JSON string reached before an inner `\"`.
+                return (i, i, was_concatenated, false);
+            } else {
+                i += 1;
+            }
+        } else {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < line_end && bytes[i + 1] == b'"' {
+                was_concatenated = true;
+                in_escaped_quote = true;
+                i += 2;
+            } else if b == b'"' || is_header_word_delimiter(b) {
+                if !was_concatenated {
+                    if let Some(close_idx) = first_close_idx {
+                        return (close_idx, (close_idx + 2).min(line_end), false, true);
+                    }
+                }
+                let ends_with_escaped = i >= val_start + 2
+                    && bytes[i - 2] == b'\\'
+                    && bytes[i - 1] == b'"';
+                let val_end = if ends_with_escaped { i - 2 } else { i };
+                return (val_end, i, was_concatenated, ends_with_escaped);
+            } else if b == b'\\' && i + 1 < line_end {
+                if matches!(bytes[i + 1], b'n' | b'r' | b't') {
+                    if !was_concatenated {
+                        if let Some(close_idx) = first_close_idx {
+                            return (close_idx, (close_idx + 2).min(line_end), false, true);
+                        }
+                    }
+                    let ends_with_escaped = i >= val_start + 2
+                        && bytes[i - 2] == b'\\'
+                        && bytes[i - 1] == b'"';
+                    let val_end = if ends_with_escaped { i - 2 } else { i };
+                    return (val_end, i, was_concatenated, ends_with_escaped);
+                }
+                was_concatenated = true;
+                let next_len = input[i + 1..line_end]
+                    .chars()
+                    .next()
+                    .map_or(0, char::len_utf8);
+                i += 1 + next_len;
+            } else {
+                was_concatenated = true;
+                i += 1;
+            }
+        }
+    }
+
+    if !in_escaped_quote && !was_concatenated {
+        if let Some(close_idx) = first_close_idx {
+            return (close_idx, (close_idx + 2).min(line_end), false, true);
+        }
+    }
+    (line_end, line_end, was_concatenated, false)
+}
+
+/// Scans a POSIX shell word that opened with `open_quote` (`'` or `"`) before a sensitive
+/// header name, starting at `val_start` (immediately after `Header:[ \t]*`).
+///
+/// Consumes multiline quoted values as well as all adjacent shell-concatenated segments
+/// (`''`, `'"..."'`, `'\''`, `""`, and adjacent unquoted word characters) until an unquoted
+/// shell/JSON delimiter or end-of-input.
+///
+/// Returns `Some((word_end, inner_end_if_single_segment, was_concatenated))` when the opening
+/// quote is closed cleanly (or closed and truncated inside a subsequent concatenated segment),
+/// or `None` ONLY when EOF is reached without ever closing the opening quote.
+fn find_posix_quoted_word_end(
+    input: &str,
+    val_start: usize,
+    open_quote: u8,
+) -> Option<(usize, usize, bool)> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuoteState {
+        Single,
+        Double,
+        Unquoted,
+    }
+
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut state = if open_quote == b'\'' {
+        QuoteState::Single
+    } else {
+        QuoteState::Double
+    };
+    let mut i = val_start;
+    let mut first_close_idx: Option<usize> = None;
+    let mut was_concatenated = false;
+
+    while i < len {
+        match state {
+            QuoteState::Single => {
+                if bytes[i] == b'\'' {
+                    if first_close_idx.is_none() {
+                        first_close_idx = Some(i);
+                    }
+                    i += 1;
+                    state = QuoteState::Unquoted;
+                } else {
+                    i += 1;
+                }
+            }
+            QuoteState::Double => {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    let next_len = input[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i += 1 + next_len;
+                } else if bytes[i] == b'"' {
+                    if first_close_idx.is_none() {
+                        first_close_idx = Some(i);
+                    }
+                    i += 1;
+                    state = QuoteState::Unquoted;
+                } else {
+                    i += 1;
+                }
+            }
+            QuoteState::Unquoted => {
+                let b = bytes[i];
+                if b == b'\'' {
+                    was_concatenated = true;
+                    i += 1;
+                    state = QuoteState::Single;
+                } else if b == b'"' {
+                    was_concatenated = true;
+                    i += 1;
+                    state = QuoteState::Double;
+                } else if b == b'\\' && i + 1 < len {
+                    was_concatenated = true;
+                    let next_len = input[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i += 1 + next_len;
+                } else if is_header_word_delimiter(b) {
+                    return first_close_idx.map(|close_idx| (i, close_idx, was_concatenated));
+                } else {
+                    was_concatenated = true;
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    first_close_idx.map(|close_idx| {
+        let truncated_concat = state != QuoteState::Unquoted;
+        (len, close_idx, was_concatenated || truncated_concat)
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HeaderRedaction<'a> {
+    AuthWithScheme(&'a str),
+    AuthPlain,
+    Cookie,
+    ApiKey,
+}
+
+impl HeaderRedaction<'_> {
+    fn write_into(self, buf: &mut String, hdr_name: &str) {
+        buf.push_str(hdr_name);
+        match self {
+            Self::AuthWithScheme(scheme) => {
+                buf.push_str(": ");
+                buf.push_str(scheme);
+                buf.push_str(" [REDACTED]");
+            }
+            Self::AuthPlain => buf.push_str(": [REDACTED]"),
+            Self::Cookie => buf.push_str(": [REDACTED_COOKIE]"),
+            Self::ApiKey => buf.push_str(": <REDACTED_API_KEY>"),
+        }
+    }
+
+    fn to_owned_header(self, hdr_name: &str) -> String {
+        let mut s = String::with_capacity(hdr_name.len() + 28);
+        self.write_into(&mut s, hdr_name);
+        s
+    }
+}
+
+fn classify_header_redaction<'a>(
+    hdr_name: &str,
+    hdr_val: &'a str,
+    was_concatenated: bool,
+) -> Option<HeaderRedaction<'a>> {
+    let trimmed = hdr_val.trim();
+
+    if hdr_name.eq_ignore_ascii_case("authorization")
+        || hdr_name.eq_ignore_ascii_case("proxy-authorization")
+    {
+        if !was_concatenated && is_already_redacted_auth_value(trimmed) {
+            return None;
+        }
+        if let Some((first_tok, rest)) = trimmed.split_once(char::is_whitespace) {
+            if !rest.trim().is_empty() && is_known_auth_scheme(first_tok) {
+                return Some(HeaderRedaction::AuthWithScheme(first_tok));
+            }
+        }
+        return Some(HeaderRedaction::AuthPlain);
+    }
+
+    if hdr_name.eq_ignore_ascii_case("cookie") || hdr_name.eq_ignore_ascii_case("set-cookie") {
+        if !was_concatenated
+            && (trimmed.is_empty()
+                || matches!(
+                    trimmed,
+                    "[REDACTED_COOKIE]"
+                        | "[REDACTED]"
+                        | "<REDACTED_HEADER>"
+                        | "<REDACTED_SECRET>"
+                        | "<REDACTED>"
+                ))
+        {
+            return None;
+        }
+        return Some(HeaderRedaction::Cookie);
+    }
+
+    if !was_concatenated
+        && (trimmed.is_empty()
+            || matches!(trimmed, "<REDACTED_HEADER>" | "<REDACTED_API_KEY>"))
+    {
+        return None;
+    }
+    Some(HeaderRedaction::ApiKey)
+}
+
+fn emit_masked_header_placeholder(buf: &mut String, headers: &mut Vec<String>, header_text: String) {
+    let idx = headers.len();
+    headers.push(header_text);
+    buf.push('\0');
+    buf.push('H');
+    buf.push_str(&idx.to_string());
+    buf.push('\0');
+}
+
+fn restore_masked_headers(input: &str, headers: &[String]) -> String {
+    if headers.is_empty() || !input.contains('\0') {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0_usize;
+    let mut last = 0_usize;
+
+    while i < len {
+        if bytes[i] == b'\0' && i + 2 < len && bytes[i + 1] == b'H' {
+            let mut j = i + 2;
+            while j < len && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 2 && j < len && bytes[j] == b'\0' {
+                if let Ok(idx) = input[i + 2..j].parse::<usize>() {
+                    if let Some(rep) = headers.get(idx) {
+                        out.push_str(&input[last..i]);
+                        out.push_str(rep);
+                        i = j + 1;
+                        last = i;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&input[last..]);
+    out
+}
+
+#[cfg(test)]
+fn scrub_extra_disclosure_headers(input: &str) -> String {
+    scrub_extra_disclosure_headers_inner(input, None).into_owned()
+}
+
+fn scrub_extra_disclosure_headers_inner<'a>(
+    input: &'a str,
+    mut masked_headers: Option<&mut Vec<String>>,
+) -> std::borrow::Cow<'a, str> {
+    let Some(re) = disclosure_header_prefix_regex() else {
+        return std::borrow::Cow::Borrowed(input);
+    };
+    let bytes = input.as_bytes();
+    let len = input.len();
+    let mut cursor = 0_usize;
+    let mut last_emitted = 0_usize;
+    let mut out: Option<String> = None;
+    // Monotonic EOF high-water marks: once `find_posix_quoted_word_end` confirms no closing quote
+    // of a kind exists anywhere in `input[pos..len]`, subsequent matches of that kind at `>= pos`
+    // skip the EOF scan in `O(1)`, guaranteeing strict `O(n)` worst-case runtime on all inputs.
+    let mut no_closing_single_from = usize::MAX;
+    let mut no_closing_double_from = usize::MAX;
+
+    while cursor < len {
+        let Some(full) = re.find_at(input, cursor) else {
+            break;
+        };
+        let match_start = full.start();
+        let val_start = full.end();
+        let hdr_name = full
+            .as_str()
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end();
+
+        let line_end = input[val_start..]
+            .find(['\r', '\n'])
+            .map_or(len, |rel| val_start + rel);
+
+        let is_escaped_double = match_start > 0
+            && bytes[match_start - 1] == b'"'
+            && is_preceded_by_odd_backslashes(bytes, match_start - 1);
+
+        if is_escaped_double {
+            let (val_end, next_cursor, was_concatenated, closed_escaped) =
+                find_json_escaped_quote_end(input, val_start, line_end);
+            let raw_val = &input[val_start..val_end];
+            let redaction = classify_header_redaction(hdr_name, raw_val, was_concatenated);
+            if closed_escaped || val_end < line_end {
+                if match_start >= last_emitted {
+                    if let Some(ref mut headers) = masked_headers {
+                        let text = redaction.map_or_else(
+                            || input[match_start..val_end].to_owned(),
+                            |r| r.to_owned_header(hdr_name),
+                        );
+                        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                        buf.push_str(&input[last_emitted..match_start]);
+                        emit_masked_header_placeholder(buf, headers, text);
+                        last_emitted = val_end;
+                    } else if let Some(rep) = redaction {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                        buf.push_str(&input[last_emitted..match_start]);
+                        rep.write_into(buf, hdr_name);
+                        last_emitted = val_end;
+                    }
+                }
+            } else if let Some(rep) = redaction {
+                if match_start >= last_emitted {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                    buf.push_str(&input[last_emitted..match_start]);
+                    rep.write_into(buf, hdr_name);
+                    last_emitted = val_end;
+                }
+            }
+            cursor = next_cursor.max(val_start);
+            continue;
+        }
+
+        let open_quote = if match_start > 0
+            && (bytes[match_start - 1] == b'\'' || bytes[match_start - 1] == b'"')
+        {
+            Some(bytes[match_start - 1])
+        } else {
+            None
+        };
+
+        if let Some(q_byte) = open_quote {
+            let word_start = match_start - 1;
+            let known_unclosed = match q_byte {
+                b'\'' => val_start >= no_closing_single_from,
+                _ => val_start >= no_closing_double_from,
+            };
+            let quoted_span = if known_unclosed {
+                None
+            } else {
+                let res = find_posix_quoted_word_end(input, val_start, q_byte);
+                if res.is_none() {
+                    match q_byte {
+                        b'\'' => no_closing_single_from = no_closing_single_from.min(val_start),
+                        _ => no_closing_double_from = no_closing_double_from.min(val_start),
+                    }
+                }
+                res
+            };
+
+            if let Some((word_end, first_close_idx, was_concatenated)) = quoted_span {
+                let raw_val = if was_concatenated {
+                    &input[val_start..word_end]
+                } else {
+                    &input[val_start..first_close_idx]
+                };
+                let redaction = classify_header_redaction(hdr_name, raw_val, was_concatenated);
+                if word_start >= last_emitted {
+                    let q_ch = char::from(q_byte);
+                    if let Some(ref mut headers) = masked_headers {
+                        let text = redaction.map_or_else(
+                            || input[match_start..first_close_idx].to_owned(),
+                            |r| r.to_owned_header(hdr_name),
+                        );
+                        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                        buf.push_str(&input[last_emitted..word_start]);
+                        buf.push(q_ch);
+                        emit_masked_header_placeholder(buf, headers, text);
+                        buf.push(q_ch);
+                        last_emitted = word_end;
+                    } else if let Some(rep) = redaction {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                        buf.push_str(&input[last_emitted..word_start]);
+                        buf.push(q_ch);
+                        rep.write_into(buf, hdr_name);
+                        buf.push(q_ch);
+                        last_emitted = word_end;
+                    }
+                }
+                cursor = word_end.max(val_start);
+                continue;
+            }
+
+            // Unclosed quoted header: if value starts on the very next line (`Header:\nSECRET`),
+            // scrub through the end of that next line so truncated multiline secrets cannot leak.
+            let unclosed_end = if input[val_start..line_end].trim().is_empty() && line_end < len {
+                let mut next_start = line_end;
+                if bytes[next_start] == b'\r' {
+                    next_start += 1;
+                }
+                if next_start < len && bytes[next_start] == b'\n' {
+                    next_start += 1;
+                }
+                input[next_start..]
+                    .find(['\r', '\n'])
+                    .map_or(len, |rel| next_start + rel)
+            } else {
+                line_end
+            };
+            let raw_val = &input[val_start..unclosed_end];
+            if let Some(rep) = classify_header_redaction(hdr_name, raw_val, false) {
+                if match_start >= last_emitted {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                    buf.push_str(&input[last_emitted..match_start]);
+                    rep.write_into(buf, hdr_name);
+                    last_emitted = unclosed_end;
+                }
+            }
+            cursor = unclosed_end.max(val_start);
+            continue;
+        }
+
+        let raw_val = &input[val_start..line_end];
+        if let Some(rep) = classify_header_redaction(hdr_name, raw_val, false) {
+            if match_start >= last_emitted {
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[last_emitted..match_start]);
+                rep.write_into(buf, hdr_name);
+                last_emitted = line_end;
+            }
+        }
+        cursor = line_end.max(val_start);
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[last_emitted..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(input),
+    }
 }
 
 /// Safely POSIX-single-quotes a string for shell command snippets (`'` -> `'\''`),
@@ -89,11 +659,33 @@ pub(crate) fn shell_single_quote(input: &str) -> String {
 /// so emitted SARIF payloads contain zero live credentials and pass `bounty-report-studio lint --strict`.
 #[must_use]
 pub fn scrub_for_disclosure(input: &str) -> String {
-    let no_nul = input.replace('\0', "");
+    let no_nul: std::borrow::Cow<'_, str> = if input.contains('\0') {
+        std::borrow::Cow::Owned(input.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    };
     let clean_ctrl = sanitize_ansi_cwe150(&no_nul);
-    let mut scrubbed = SecretRedactor::new().scrub(&clean_ctrl);
-    for (re, replacement) in extra_disclosure_secret_rules() {
-        scrubbed = re.replace_all(&scrubbed, *replacement).into_owned();
+    let mut masked_headers = Vec::new();
+    let pre_headers = scrub_extra_disclosure_headers_inner(&clean_ctrl, Some(&mut masked_headers));
+    let (redacted_cow, redactor_hits) = SecretRedactor::new().redact_cow(pre_headers.as_ref());
+    let mut scrubbed = if masked_headers.is_empty() {
+        redacted_cow.into_owned()
+    } else {
+        restore_masked_headers(redacted_cow.as_ref(), &masked_headers)
+    };
+    if redactor_hits > 0 {
+        if let std::borrow::Cow::Owned(updated) = scrub_extra_disclosure_headers_inner(&scrubbed, None) {
+            scrubbed = updated;
+        }
+    }
+    if scrubbed.contains('=') {
+        if let Some(re) = extra_disclosure_query_regex() {
+            if let std::borrow::Cow::Owned(updated) =
+                re.replace_all(&scrubbed, "${1}<REDACTED_SECRET>")
+            {
+                scrubbed = updated;
+            }
+        }
     }
     scrubbed
 }
@@ -143,15 +735,13 @@ fn normalize_sarif_title(raw_title: &str, rule_id: &str, target: &str) -> String
     title
 }
 
-fn default_remediation(finding: &Finding) -> String {
-    let cwe = finding
-        .cwe_id
-        .as_deref()
-        .unwrap_or(finding.rule_id.as_str());
-    format!(
-        "Enforce strict server-side validation and authorization boundary controls for {cwe} on {}, and add an automated regression test reproducing the negative and positive oracle probes.",
-        scrub_for_disclosure(&finding.target_url)
-    )
+fn default_remediation(clean_cwe: Option<&str>, clean_rule_id: &str, clean_target: &str) -> String {
+    let cwe = clean_cwe
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(clean_rule_id);
+    scrub_for_disclosure(&format!(
+        "Enforce strict server-side validation and authorization boundary controls for {cwe} on {clean_target}, and add an automated regression test reproducing the negative and positive oracle probes."
+    ))
 }
 
 /// Emits an OASIS SARIF 2.1.0 [`serde_json::Value`] compatible with `bounty-report-studio/core/sarif.mjs`.
@@ -190,6 +780,7 @@ pub fn emit_sarif_value(findings: &[Finding], options: &SarifExportOptions) -> V
                 s
             }
         };
+        let clean_finding_key = scrub_for_disclosure(&finding.finding_key);
         let clean_program = scrub_for_disclosure(&finding.program_id);
         let clean_title = normalize_sarif_title(&finding.title, &clean_rule_id, &clean_target);
         let clean_evidence = scrub_for_disclosure(&finding.redacted_evidence);
@@ -233,7 +824,9 @@ pub fn emit_sarif_value(findings: &[Finding], options: &SarifExportOptions) -> V
                     .first()
                     .map(|c| scrub_for_disclosure(&c.remediation_summary))
             })
-            .unwrap_or_else(|| default_remediation(finding));
+            .unwrap_or_else(|| {
+                default_remediation(clean_cwe.as_deref(), &clean_rule_id, &clean_target)
+            });
 
         let level = sarif_level(finding.severity);
         let res_kind = if finding.status == FindingStatus::DisputedNeedsHumanReview {
@@ -242,62 +835,55 @@ pub fn emit_sarif_value(findings: &[Finding], options: &SarifExportOptions) -> V
             "fail"
         };
 
-        // Register rule once per distinct rule_id.
+        // Register rule once per distinct rule_id with strictly program- and asset-agnostic
+        // metadata so shared rules never leak one program's target_url or program_id into another.
         let rule_index = if let Some(&idx) = rule_index_by_id.get(&clean_rule_id) {
             idx
         } else {
             let idx = rules.len();
             rule_index_by_id.insert(clean_rule_id.clone(), idx);
 
-            let mut tags = vec![
-                "security".to_owned(),
-                "lodestone".to_owned(),
-                finding.platform.bounty_studio_adapter().to_owned(),
-            ];
+            let mut rule_tags = vec!["security".to_owned(), "lodestone".to_owned()];
             if let Some(cwe) = clean_cwe.as_ref().filter(|s| !s.is_empty()) {
-                tags.push(cwe.clone());
-            }
-            if let Some(cve) = clean_cve.as_ref().filter(|s| !s.is_empty()) {
-                tags.push(cve.clone());
-            }
-            if is_kev {
-                tags.push("CISA-KEV".to_owned());
+                rule_tags.push(cwe.clone());
             }
 
             let mut rule_props = Map::new();
-            rule_props.insert("tags".into(), json!(tags));
+            rule_props.insert("tags".into(), json!(rule_tags));
             rule_props.insert("security-severity".into(), json!(score_str));
             rule_props.insert("precision".into(), json!("high"));
             if let Some(ref cwe) = clean_cwe {
                 rule_props.insert("cwe".into(), json!(cwe));
                 rule_props.insert("cweIds".into(), json!([cwe]));
             }
-            if let Some(ref cve) = clean_cve {
-                rule_props.insert("cveIds".into(), json!([cve]));
-            }
-            if let Some(ref v31) = cvss31 {
-                rule_props.insert("cvssV3_1".into(), json!(v31));
-            }
-            if let Some(ref v40) = cvss40 {
-                rule_props.insert("cvssV4_0".into(), json!(v40));
-            }
-            if is_kev {
-                rule_props.insert("kev".into(), json!(true));
-            }
-            if let Some(e) = epss {
-                rule_props.insert("epss".into(), json!(e));
-            }
 
-            let full_desc = format!(
-                "Deterministic verification rule `{clean_rule_id}` detected a verified security boundary violation at `{clean_target}` under program `{clean_program}`."
-            );
+            let rule_short_desc = match clean_cwe.as_deref().filter(|s| !s.is_empty()) {
+                Some(cwe) => format!("Verified Security Boundary Rule `{clean_rule_id}` ({cwe})"),
+                None => format!("Verified Security Boundary Rule `{clean_rule_id}`"),
+            };
+            let full_desc = match clean_cwe.as_deref().filter(|s| !s.is_empty()) {
+                Some(cwe) => format!(
+                    "Deterministic verification rule `{clean_rule_id}` ({cwe}) detects verified security boundary violations via reproducible differential replay."
+                ),
+                None => format!(
+                    "Deterministic verification rule `{clean_rule_id}` detects verified security boundary violations via reproducible differential replay."
+                ),
+            };
+            let rule_help = match clean_cwe.as_deref().filter(|s| !s.is_empty()) {
+                Some(cwe) => format!(
+                    "Enforce strict server-side validation and authorization boundary controls for {cwe} (`{clean_rule_id}`), and add automated regression tests reproducing negative and positive oracle probes."
+                ),
+                None => format!(
+                    "Enforce strict server-side validation and authorization boundary controls for rule `{clean_rule_id}`, and add automated regression tests reproducing negative and positive oracle probes."
+                ),
+            };
 
             rules.push(json!({
                 "id": clean_rule_id,
-                "name": clean_title,
-                "shortDescription": { "text": clean_title },
-                "fullDescription": { "text": full_desc },
-                "help": { "text": remediation_text },
+                "name": clean_rule_id,
+                "shortDescription": { "text": scrub_for_disclosure(&rule_short_desc) },
+                "fullDescription": { "text": scrub_for_disclosure(&full_desc) },
+                "help": { "text": scrub_for_disclosure(&rule_help) },
                 "defaultConfiguration": { "level": level },
                 "properties": Value::Object(rule_props),
             }));
@@ -331,13 +917,13 @@ pub fn emit_sarif_value(findings: &[Finding], options: &SarifExportOptions) -> V
                     " Deterministic replay oracle passed {}/{} positive probes with negative control cleanly rejected (receipt {}).",
                     receipt.positive_passes(),
                     receipt.total_positive_attempts(),
-                    receipt.receipt_id()
+                    scrub_for_disclosure(receipt.receipt_id())
                 ));
             }
             if !matching_chains.is_empty() {
-                let chain_names: Vec<&str> = matching_chains
+                let chain_names: Vec<String> = matching_chains
                     .iter()
-                    .map(|c| c.score.rule_name.as_str())
+                    .map(|c| scrub_for_disclosure(&c.score.rule_name))
                     .collect();
                 msg.push_str(&format!(
                     " Correlated compound chain(s): {}.",
@@ -347,11 +933,27 @@ pub fn emit_sarif_value(findings: &[Finding], options: &SarifExportOptions) -> V
             scrub_for_disclosure(&msg)
         };
 
+        let mut result_tags = vec![
+            "security".to_owned(),
+            "lodestone".to_owned(),
+            finding.platform.bounty_studio_adapter().to_owned(),
+        ];
+        if let Some(cwe) = clean_cwe.as_ref().filter(|s| !s.is_empty()) {
+            result_tags.push(cwe.clone());
+        }
+        if let Some(cve) = clean_cve.as_ref().filter(|s| !s.is_empty()) {
+            result_tags.push(cve.clone());
+        }
+        if is_kev {
+            result_tags.push("CISA-KEV".to_owned());
+        }
+
         let mut result_props = Map::new();
+        result_props.insert("tags".into(), json!(result_tags));
         result_props.insert("target".into(), json!(clean_program));
         result_props.insert("severity".into(), json!(finding.severity.as_str()));
         result_props.insert("security-severity".into(), json!(score_str));
-        result_props.insert("findingKey".into(), json!(finding.finding_key));
+        result_props.insert("findingKey".into(), json!(clean_finding_key));
         result_props.insert("findingStatus".into(), json!(finding.status));
         result_props.insert(
             "platformAdapter".into(),
@@ -381,11 +983,17 @@ pub fn emit_sarif_value(findings: &[Finding], options: &SarifExportOptions) -> V
             result_props.insert("epss".into(), json!(e));
         }
         if let Some(ref receipt) = finding.oracle_receipt {
-            result_props.insert("oracleReceiptId".into(), json!(receipt.receipt_id()));
-            result_props.insert("evidenceSha256".into(), json!(receipt.evidence_sha256()));
+            result_props.insert(
+                "oracleReceiptId".into(),
+                json!(scrub_for_disclosure(receipt.receipt_id())),
+            );
+            result_props.insert(
+                "evidenceSha256".into(),
+                json!(scrub_for_disclosure(receipt.evidence_sha256())),
+            );
             result_props.insert(
                 "transcriptBlake3".into(),
-                json!(receipt.transcript_blake3()),
+                json!(scrub_for_disclosure(receipt.transcript_blake3())),
             );
             result_props.insert("flakyWarning".into(), json!(receipt.is_flaky_warning()));
         }
@@ -401,19 +1009,29 @@ pub fn emit_sarif_value(findings: &[Finding], options: &SarifExportOptions) -> V
             .merkle_roots_by_finding_key
             .get(&finding.finding_key)
         {
-            result_props.insert("merkleRootBlake3".into(), json!(b3));
-            result_props.insert("merkleRootSha256".into(), json!(s256));
+            result_props.insert("merkleRootBlake3".into(), json!(scrub_for_disclosure(b3)));
+            result_props.insert("merkleRootSha256".into(), json!(scrub_for_disclosure(s256)));
         }
         if !matching_chains.is_empty() {
             let chain_summaries: Vec<Value> = matching_chains
                 .iter()
                 .map(|c| {
+                    let clean_cap_path: Vec<String> = c
+                        .capability_path
+                        .iter()
+                        .map(|s| scrub_for_disclosure(s))
+                        .collect();
+                    let safe_cvss = if c.score.combined_cvss.is_finite() {
+                        c.score.combined_cvss
+                    } else {
+                        0.0
+                    };
                     json!({
-                        "chainId": c.chain_id,
-                        "ruleName": c.score.rule_name,
-                        "combinedCvss": c.score.combined_cvss,
-                        "combinedSeverity": c.score.combined_severity,
-                        "capabilityPath": c.capability_path,
+                        "chainId": scrub_for_disclosure(&c.chain_id),
+                        "ruleName": scrub_for_disclosure(&c.score.rule_name),
+                        "combinedCvss": safe_cvss,
+                        "combinedSeverity": scrub_for_disclosure(&c.score.combined_severity),
+                        "capabilityPath": clean_cap_path,
                     })
                 })
                 .collect();
@@ -426,6 +1044,12 @@ pub fn emit_sarif_value(findings: &[Finding], options: &SarifExportOptions) -> V
             );
         }
 
+        let neg_flow_msg = scrub_for_disclosure(&format!(
+            "Send benign negative-control probe to confirm baseline rejection for rule `{clean_rule_id}`."
+        ));
+        let pos_flow_msg = scrub_for_disclosure(&format!(
+            "Execute positive replay probe against `{clean_target}` and verify deterministic security boundary violation."
+        ));
         let code_flows = json!([
             {
                 "threadFlows": [
@@ -437,7 +1061,7 @@ pub fn emit_sarif_value(findings: &[Finding], options: &SarifExportOptions) -> V
                                         "artifactLocation": { "uri": clean_target }
                                     },
                                     "message": {
-                                        "text": format!("Send benign negative-control probe to confirm baseline rejection for rule `{clean_rule_id}`.")
+                                        "text": neg_flow_msg
                                     }
                                 }
                             },
@@ -447,7 +1071,7 @@ pub fn emit_sarif_value(findings: &[Finding], options: &SarifExportOptions) -> V
                                         "artifactLocation": { "uri": clean_target }
                                     },
                                     "message": {
-                                        "text": format!("Execute positive replay probe against `{clean_target}` and verify deterministic security boundary violation.")
+                                        "text": pos_flow_msg
                                     }
                                 }
                             }
@@ -482,12 +1106,16 @@ pub fn emit_sarif_value(findings: &[Finding], options: &SarifExportOptions) -> V
                 }
             ],
             "partialFingerprints": {
-                "lodestone/v1": finding.finding_key,
-                "primaryLocationLineHash": finding.finding_key
+                "lodestone/v1": clean_finding_key,
+                "primaryLocationLineHash": clean_finding_key
             },
             "properties": Value::Object(result_props)
         }));
     }
+
+    let clean_tool_name = scrub_for_disclosure(&options.tool_name);
+    let clean_tool_version = scrub_for_disclosure(&options.tool_version);
+    let clean_info_uri = scrub_for_disclosure(&options.information_uri);
 
     json!({
         "$schema": SARIF_SCHEMA_URI,
@@ -496,10 +1124,10 @@ pub fn emit_sarif_value(findings: &[Finding], options: &SarifExportOptions) -> V
             {
                 "tool": {
                     "driver": {
-                        "name": options.tool_name,
-                        "version": options.tool_version,
-                        "semanticVersion": options.tool_version,
-                        "informationUri": options.information_uri,
+                        "name": clean_tool_name,
+                        "version": clean_tool_version,
+                        "semanticVersion": clean_tool_version,
+                        "informationUri": clean_info_uri,
                         "rules": rules
                     }
                 },
@@ -551,6 +1179,7 @@ mod tests {
         )
         .expect("receipt");
 
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
         let f = Finding {
             finding_key: "c".repeat(64),
             program_id: "hackerone:acme".into(),
@@ -565,8 +1194,9 @@ mod tests {
             cve_id: None,
             cvss_vector: Some("CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N".into()),
             cvss_score: Some(6.5),
-            redacted_evidence: "AKIAIOSFODNN7EXAMPLE Cookie: session=secret_cookie_1234567890"
-                .into(),
+            redacted_evidence: format!(
+                "{aws_tok} Cookie: session=secret_cookie_1234567890"
+            ),
             oracle_receipt: Some(receipt),
             duplicate_risk: None,
             first_seen_unix: 1_700_000_000,
@@ -577,7 +1207,7 @@ mod tests {
         assert!(!sarif_str.contains("live_secret_token_9999999"));
         assert!(!sarif_str.contains("abcdef1234567890"));
         assert!(!sarif_str.contains("live_query_secret_999999"));
-        assert!(!sarif_str.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!sarif_str.contains(&aws_tok));
         assert!(!sarif_str.contains("secret_cookie_1234567890"));
 
         let doc: Value = serde_json::from_str(&sarif_str).expect("valid json");
@@ -884,6 +1514,284 @@ mod tests {
         assert_eq!(
             snippet,
             "curl -i -sS 'https://api.acme.test/a'\\''b'\\'';uname'"
+        );
+    }
+
+    #[test]
+    fn scrub_for_disclosure_respects_single_quote_boundaries_for_curl_headers() {
+        // Already-redacted single-quoted curl header + URL must NOT be clobbered.
+        let preserved =
+            "curl -i -sS --max-redirs 0 -H 'X-Api-Key: <REDACTED_HEADER>' 'https://api.acme.test/v1/export'";
+        assert_eq!(scrub_for_disclosure(preserved), preserved);
+
+        // Multiple single-quoted live headers + secret query param scrub independently while
+        // preserving quotes and URL structure.
+        let key1 = ["live", "xapikey", "secret", "11112222"].join("_");
+        let key2 = ["live", "openai", "header", "33334444"].join("_");
+        let qtok = ["live", "query", "oauth", "555566667777"].join("_");
+        let cmd = format!(
+            "curl -H 'X-Api-Key: {key1}' -H 'X-OpenAI-API-Key: {key2}' 'https://api.acme.test/v1?access_token={qtok}'"
+        );
+        let scrubbed = scrub_for_disclosure(&cmd);
+        assert!(!scrubbed.contains(&key1));
+        assert!(!scrubbed.contains(&key2));
+        assert!(!scrubbed.contains(&qtok));
+        assert_eq!(
+            scrubbed,
+            "curl -H 'X-Api-Key: <REDACTED_API_KEY>' -H 'X-OpenAI-API-Key: <REDACTED_API_KEY>' 'https://api.acme.test/v1?access_token=<REDACTED_SECRET>'"
+        );
+        // Idempotent across repeated scrubbing passes.
+        assert_eq!(scrub_for_disclosure(&scrubbed), scrubbed);
+    }
+
+    #[test]
+    fn sarif_rules_are_program_agnostic_and_all_fields_including_chains_are_scrubbed() {
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+        let gh_tok = ["ghp", "1234567890abcdefghijklmnopqrstuv1234"].join("_");
+        let q_tok = ["live", "chain", "query", "999988887777"].join("_");
+        let hdr_tok = ["live", "chain", "header", "111122223333"].join("_");
+
+        let key_a = "1".repeat(64);
+        let key_b = "2".repeat(64);
+        let f_alpha = Finding {
+            finding_key: key_a.clone(),
+            program_id: "hackerone:alpha-secret-prog".into(),
+            platform: Platform::HackerOne,
+            target_url: format!("https://alpha-private.internal/v1/export?access_token={q_tok}"),
+            rule_id: format!("shared-bola-rule-{aws_tok}"),
+            matcher_name: "m".into(),
+            title: "Alpha Confidential Program Finding Title".into(),
+            severity: FindingSeverity::High,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some(format!("CWE-639-{gh_tok}")),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(8.0),
+            redacted_evidence: format!("X-OpenAI-API-Key: {hdr_tok}"),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: 1_700_000_000,
+            last_seen_unix: 1_700_000_000,
+        };
+        let f_beta = Finding {
+            finding_key: key_b,
+            program_id: "bugcrowd:beta-prog".into(),
+            platform: Platform::Bugcrowd,
+            target_url: "https://api.beta.test/v2/invoices".into(),
+            rule_id: format!("shared-bola-rule-{aws_tok}"),
+            matcher_name: "m".into(),
+            title: "Beta Independent Program Finding Title".into(),
+            severity: FindingSeverity::High,
+            status: FindingStatus::Corroborated,
+            cwe_id: Some(format!("CWE-639-{gh_tok}")),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(7.5),
+            redacted_evidence: "clean beta evidence excerpt".into(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: 1_700_000_000,
+            last_seen_unix: 1_700_000_000,
+        };
+
+        let mut opts = SarifExportOptions::default();
+        opts.chains.push(ChainFinding {
+            chain_id: format!("chain-{aws_tok}"),
+            program_id: "hackerone:alpha-secret-prog".into(),
+            member_finding_ids: vec![key_a],
+            capability_path: vec![
+                format!("Sink:{gh_tok}"),
+                format!("https://a.test?api_key={q_tok}"),
+            ],
+            score: lodestone_core::ChainScore {
+                combined_cvss: 9.1,
+                combined_severity: format!("critical-{aws_tok}"),
+                rule_name: format!("compound-rule-X-OpenAI-API-Key: {hdr_tok}"),
+            },
+            remediation_summary: format!("Rotate token={q_tok} and lock down endpoint."),
+        });
+
+        let sarif_json = emit_sarif_json(&[f_alpha, f_beta], &opts).expect("emit sarif");
+
+        // Zero raw secrets anywhere in emitted SARIF document (rules, default_remediation,
+        // correlatedChains, messages, properties, codeFlows).
+        for secret in [&aws_tok, &gh_tok, &q_tok, &hdr_tok] {
+            assert!(
+                !sarif_json.contains(secret),
+                "secret `{secret}` leaked into SARIF output: {sarif_json}"
+            );
+        }
+
+        // Shared `rules` section must be completely program- and asset-agnostic (zero leak from
+        // Program A into shared rule definitions referenced by Program B).
+        let doc: Value = serde_json::from_str(&sarif_json).expect("valid sarif json");
+        let rules_json =
+            serde_json::to_string(&doc["runs"][0]["tool"]["driver"]["rules"]).expect("rules json");
+        assert_eq!(
+            doc["runs"][0]["tool"]["driver"]["rules"]
+                .as_array()
+                .expect("rules")
+                .len(),
+            1
+        );
+        for leaked_program_a in [
+            "alpha-private.internal",
+            "alpha-secret-prog",
+            "Alpha Confidential Program",
+        ] {
+            assert!(
+                !rules_json.contains(leaked_program_a),
+                "Program A detail `{leaked_program_a}` leaked into shared SARIF rules: {rules_json}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_for_disclosure_blocks_posix_quote_concatenation_and_multiline_curl_headers() {
+        // Reproducer 1: adjacent single-quote concatenation (`''`) on Authorization header.
+        let r1 = "curl -H 'Authorization: Bearer s1''LIVE_SECRET_999' 'https://ex.com'";
+        let s1 = scrub_for_disclosure(r1);
+        assert!(!s1.contains("s1"));
+        assert!(!s1.contains("LIVE_SECRET_999"));
+        assert_eq!(
+            s1,
+            "curl -H 'Authorization: Bearer [REDACTED]' 'https://ex.com'"
+        );
+        assert_eq!(scrub_for_disclosure(&s1), s1);
+
+        // Reproducer 2: mixed single/double quote concatenation (`'"'"'`) on X-Api-Key header.
+        let r2 = r#"curl -H 'X-Api-Key: p1'"'"'LIVE_SECRET_999' 'https://ex.com'"#;
+        let s2 = scrub_for_disclosure(r2);
+        assert!(!s2.contains("p1"));
+        assert!(!s2.contains("LIVE_SECRET_999"));
+        assert_eq!(
+            s2,
+            "curl -H 'X-Api-Key: <REDACTED_API_KEY>' 'https://ex.com'"
+        );
+        assert_eq!(scrub_for_disclosure(&s2), s2);
+
+        // Also without a trailing URL (reaches EOF cleanly).
+        let r2_eof = r#"curl -H 'X-Api-Key: p1'"'"'LIVE_SECRET_999'"#;
+        let s2_eof = scrub_for_disclosure(r2_eof);
+        assert!(!s2_eof.contains("p1"));
+        assert!(!s2_eof.contains("LIVE_SECRET_999"));
+        assert_eq!(s2_eof, "curl -H 'X-Api-Key: <REDACTED_API_KEY>'");
+
+        // Reproducer 3: multiline single-quoted header with POSIX `'\''` escaped quote.
+        let r3 = "curl -H 'X-Api-Key:\npart1'\\''LIVE_SECRET' 'https://ex.com'";
+        let s3 = scrub_for_disclosure(r3);
+        assert!(!s3.contains("part1"));
+        assert!(!s3.contains("LIVE_SECRET"));
+        assert_eq!(
+            s3,
+            "curl -H 'X-Api-Key: <REDACTED_API_KEY>' 'https://ex.com'"
+        );
+        assert_eq!(scrub_for_disclosure(&s3), s3);
+
+        // Also without trailing URL and unclosed multiline truncated variant.
+        let r3_eof = "curl -H 'X-Api-Key:\npart1'\\''LIVE_SECRET'";
+        let s3_eof = scrub_for_disclosure(r3_eof);
+        assert!(!s3_eof.contains("part1"));
+        assert!(!s3_eof.contains("LIVE_SECRET"));
+        assert_eq!(s3_eof, "curl -H 'X-Api-Key: <REDACTED_API_KEY>'");
+
+        let r3_unclosed = "curl -H 'X-Api-Key:\nTRUNCATED_LIVE_SECRET";
+        let s3_unclosed = scrub_for_disclosure(r3_unclosed);
+        assert!(!s3_unclosed.contains("TRUNCATED_LIVE_SECRET"));
+        assert!(s3_unclosed.contains("<REDACTED_API_KEY>"));
+
+        // Single-quoted multi-header Cookie + Authorization concatenation preserves trailing URL.
+        let sq_multi = "curl -H 'Authorization: Bearer s1''LIVE_SECRET_888' -H 'Cookie: sid=c1''LIVE_COOKIE_777' 'https://ex.com'";
+        let s_sq_multi = scrub_for_disclosure(sq_multi);
+        assert!(!s_sq_multi.contains("LIVE_SECRET_888"));
+        assert!(!s_sq_multi.contains("LIVE_COOKIE_777"));
+        assert_eq!(
+            s_sq_multi,
+            "curl -H 'Authorization: Bearer [REDACTED]' -H 'Cookie: [REDACTED_COOKIE]' 'https://ex.com'"
+        );
+
+        // Double-quoted concatenation and JSON-embedded header scrubbing: zero secret leakage
+        // through `scrub_for_disclosure`, and exact quote-boundary preservation in
+        // `scrub_extra_disclosure_headers`.
+        let dq = r#"curl -H "Authorization: Bearer s1""LIVE_SECRET_888" -H 'Cookie: sid=c1''LIVE_COOKIE_777' 'https://ex.com'"#;
+        let s_dq_hdr = scrub_extra_disclosure_headers(dq);
+        assert_eq!(
+            s_dq_hdr,
+            r#"curl -H "Authorization: Bearer [REDACTED]" -H 'Cookie: [REDACTED_COOKIE]' 'https://ex.com'"#
+        );
+        let s_dq = scrub_for_disclosure(dq);
+        assert!(!s_dq.contains("s1"));
+        assert!(!s_dq.contains("LIVE_SECRET_888"));
+        assert!(!s_dq.contains("LIVE_COOKIE_777"));
+
+        let json_embedded = r#"{"header":"X-Api-Key: live_json_secret_123","safe":"keep_me"}"#;
+        assert_eq!(
+            scrub_extra_disclosure_headers(json_embedded),
+            r#"{"header":"X-Api-Key: <REDACTED_API_KEY>","safe":"keep_me"}"#
+        );
+        let s_json = scrub_for_disclosure(json_embedded);
+        assert!(!s_json.contains("live_json_secret_123"));
+        assert_eq!(
+            s_json,
+            r#"{"header":"X-Api-Key: <REDACTED_API_KEY>","safe":"keep_me"}"#
+        );
+        assert_eq!(scrub_for_disclosure(&s_json), s_json);
+    }
+
+    #[test]
+    fn scrub_for_disclosure_is_linear_on_repeated_escaped_and_unclosed_quotes_and_preserves_json_escaped_curl() {
+        // 1. JSON-escaped curl header preserves trailing `https://ex.com` and valid JSON structure.
+        let json_escaped =
+            r#"{"cmd":"curl -H \"Authorization: Bearer SECRET_TOKEN_999\" https://ex.com"}"#;
+        let scrubbed_json = scrub_for_disclosure(json_escaped);
+        assert!(!scrubbed_json.contains("SECRET_TOKEN_999"));
+        assert_eq!(
+            scrubbed_json,
+            r#"{"cmd":"curl -H \"Authorization: Bearer [REDACTED]\" https://ex.com"}"#
+        );
+        assert!(scrubbed_json.contains("https://ex.com"));
+        assert!(
+            serde_json::from_str::<Value>(&scrubbed_json).is_ok(),
+            "scrubbed JSON must remain valid JSON: {scrubbed_json}"
+        );
+        assert_eq!(scrub_for_disclosure(&scrubbed_json), scrubbed_json);
+
+        // 2. Repeated escaped `\"X-Api-Key: a\n` x 30,000 must run in strict O(n) (< 250 ms in release,
+        //    >60x below the old quadratic >15,000 ms bug, without flaking under parallel test CPU load).
+        let repeated_escaped = "\\\"X-Api-Key: a\n".repeat(30_000);
+        let t0 = std::time::Instant::now();
+        let scrubbed_escaped = scrub_for_disclosure(&repeated_escaped);
+        let elapsed_escaped = t0.elapsed();
+        assert!(scrubbed_escaped.contains("X-Api-Key: <REDACTED_API_KEY>"));
+        let budget_ms: u128 = if cfg!(not(debug_assertions)) {
+            250
+        } else {
+            1_500
+        };
+        assert!(
+            elapsed_escaped.as_millis() < budget_ms,
+            "30k repeated escaped-quote headers must run in strict O(n) (< {budget_ms} ms), took {elapsed_escaped:?}"
+        );
+
+        // 3. Repeated unclosed single- and double-quoted headers also stay O(n) via EOF high-water marks.
+        let repeated_unclosed_sq = "'X-Api-Key: a\n".repeat(5_000);
+        let t1 = std::time::Instant::now();
+        let scrubbed_sq = scrub_for_disclosure(&repeated_unclosed_sq);
+        let elapsed_sq = t1.elapsed();
+        assert!(scrubbed_sq.contains("X-Api-Key: <REDACTED_API_KEY>"));
+        assert!(
+            elapsed_sq.as_millis() < budget_ms,
+            "5k repeated unclosed single-quoted headers must stay O(n) (< {budget_ms} ms), took {elapsed_sq:?}"
+        );
+
+        let repeated_unclosed_dq = "\"X-Api-Key: a\n".repeat(5_000);
+        let t2 = std::time::Instant::now();
+        let scrubbed_dq = scrub_for_disclosure(&repeated_unclosed_dq);
+        let elapsed_dq = t2.elapsed();
+        assert!(scrubbed_dq.contains("X-Api-Key: <REDACTED_API_KEY>"));
+        assert!(
+            elapsed_dq.as_millis() < budget_ms,
+            "5k repeated unclosed double-quoted headers must stay O(n) (< {budget_ms} ms), took {elapsed_dq:?}"
         );
     }
 }

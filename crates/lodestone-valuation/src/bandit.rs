@@ -376,6 +376,12 @@ pub struct ContextualBandit {
     applied_immediate_ids: BTreeSet<String>,
     applied_delayed_order: VecDeque<String>,
     applied_delayed_ids: BTreeSet<String>,
+    /// Cached `24x24` Cholesky factor `L` of `A = lambda_r * I + sum_s M_s`.
+    cached_l_chol: [[f64; CONTEXT_DIM]; CONTEXT_DIM],
+    /// Cached ridge solution `w_hat = A^{-1} b`.
+    cached_w_hat: ContextVec,
+    /// Invalidated on local linear-system feedback updates or CRDT shard merges.
+    linear_cache_dirty: bool,
 }
 
 impl ContextualBandit {
@@ -399,6 +405,9 @@ impl ContextualBandit {
             applied_immediate_ids: BTreeSet::new(),
             applied_delayed_order: VecDeque::new(),
             applied_delayed_ids: BTreeSet::new(),
+            cached_l_chol: [[0.0_f64; CONTEXT_DIM]; CONTEXT_DIM],
+            cached_w_hat: [0.0_f64; CONTEXT_DIM],
+            linear_cache_dirty: true,
         }
     }
 
@@ -412,6 +421,7 @@ impl ContextualBandit {
     pub fn merge_crdt_state(&mut self, remote: &BanditCrdtState) {
         self.crdt.merge_from(remote);
         self.crdt.shards.entry(self.shard_id.clone()).or_default();
+        self.linear_cache_dirty = true;
     }
 
     /// Returns the aggregated fleet posterior for `arm`.
@@ -534,12 +544,19 @@ impl ContextualBandit {
         let theta_0 = prior_alpha / (prior_alpha + prior_beta);
         let mu_0 = prior_gamma_k / prior_gamma_lambda;
 
-        let (a_mat, b_vec) = self.aggregated_linear_system();
-        let l_chol = cholesky_decompose_spd(&a_mat);
-        let w_hat = cholesky_solve(&l_chol, &b_vec);
+        if self.linear_cache_dirty {
+            let (a_mat, b_vec) = self.aggregated_linear_system();
+            let l_chol = cholesky_decompose_spd(&a_mat);
+            let w_hat = cholesky_solve(&l_chol, &b_vec);
+            self.cached_l_chol = l_chol;
+            self.cached_w_hat = w_hat;
+            self.linear_cache_dirty = false;
+        }
+        let l_chol = &self.cached_l_chol;
+        let w_hat = &self.cached_w_hat;
 
         // Exact non-negative epistemic std: sigma = ||L^{-1} phi||_2 = sqrt(phi^T A^{-1} phi).
-        let linv_phi = solve_lower(&l_chol, &clean_phi);
+        let linv_phi = solve_lower(l_chol, &clean_phi);
         let var_phi: f64 = linv_phi.iter().map(|v| v * v).sum();
         let uncertainty_sigma = if var_phi.is_finite() && var_phi > 0.0 {
             var_phi.sqrt()
@@ -554,7 +571,7 @@ impl ContextualBandit {
             ExploreMode::DeterministicLinUcb => {
                 let theta_mean = post.alpha / (post.alpha + post.beta);
                 let mu_mean = post.gamma_k / post.gamma_lambda;
-                let mean_dot = dot(&w_hat, &clean_phi);
+                let mean_dot = dot(w_hat, &clean_phi);
                 let ucb = mean_dot + ucb_alpha * uncertainty_sigma;
                 (theta_mean, mu_mean, ucb)
             }
@@ -571,7 +588,7 @@ impl ContextualBandit {
                     *slot = StandardNormal.sample(&mut self.rng);
                 }
                 // Solve L^T delta = z => Cov(delta) = (L L^T)^{-1} = A^{-1}.
-                let delta = solve_upper_transpose(&l_chol, &z);
+                let delta = solve_upper_transpose(l_chol, &z);
                 let mut w_tilde = [0.0_f64; CONTEXT_DIM];
                 for i in 0..CONTEXT_DIM {
                     w_tilde[i] = w_hat[i] + ts_scale_nu * delta[i];
@@ -747,6 +764,7 @@ impl ContextualBandit {
                     shard.lin_b[r] = gamma * clean_b + pr * y_resid;
                 }
                 shard.lin_updates = shard.lin_updates.saturating_add(1);
+                self.linear_cache_dirty = true;
             }
         }
 
@@ -1952,5 +1970,81 @@ mod tests {
             let w = cholesky_solve(&l, &b);
             prop_assert!(w.iter().all(|v| v.is_finite()));
         }
+    }
+
+    #[test]
+    fn cached_cholesky_matches_fresh_solve_across_quotes_feedback_and_crdt_merge() {
+        let mut bandit = ContextualBandit::new("cache-s0", BanditConfig::default());
+        let mut peer = ContextualBandit::new("cache-s1", BanditConfig::default());
+        let arm = BanditArmKey::new("h1:cache", Stage::TargetedDetection);
+
+        let verify_cache_parity = |b: &mut ContextualBandit, phi: &ContextVec| {
+            let q = b.quote(
+                arm.clone(),
+                50.0,
+                2.0,
+                phi,
+                ExploreMode::DeterministicLinUcb,
+            );
+            let (a_mat, b_vec) = b.aggregated_linear_system();
+            let l_ref = cholesky_decompose_spd(&a_mat);
+            let w_ref = cholesky_solve(&l_ref, &b_vec);
+            let linv_phi = solve_lower(&l_ref, &sanitize_context(phi));
+            let expected_sigma = linv_phi.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let expected_mult = (dot(&w_ref, &sanitize_context(phi))
+                + b.config.ucb_alpha * expected_sigma)
+                .clamp(-1.5, 1.5)
+                .exp();
+            assert!(
+                (q.uncertainty_sigma - expected_sigma).abs() < 1e-12,
+                "sigma mismatch: got {}, expected {expected_sigma}",
+                q.uncertainty_sigma
+            );
+            assert!(
+                (q.contextual_multiplier - expected_mult).abs() < 1e-12,
+                "mult mismatch: got {}, expected {expected_mult}",
+                q.contextual_multiplier
+            );
+            q
+        };
+
+        // 1. Multiple consecutive quotes hit cache identically
+        let phi_a = unit_phi(2);
+        let phi_b = unit_phi(9);
+        let q1 = verify_cache_parity(&mut bandit, &phi_a);
+        let _q2 = verify_cache_parity(&mut bandit, &phi_b);
+
+        // 2. Non-zero feedback invalidates cache and matches fresh Cholesky solve
+        bandit.record_feedback(&BanditFeedback {
+            decision_id: q1.decision_id,
+            arm: arm.clone(),
+            fallback_context: None,
+            outcome: FeedbackKind::Delayed(DelayedOutcome::TriagedValid {
+                bounty_usd: 8_000.0,
+                severity: FindingSeverity::High,
+            }),
+        });
+        let _q3 = verify_cache_parity(&mut bandit, &phi_a);
+        let _q4 = verify_cache_parity(&mut bandit, &phi_b);
+
+        // 3. CRDT shard merge invalidates cache and matches fresh Cholesky solve
+        let qp = peer.quote(
+            arm.clone(),
+            75.0,
+            1.5,
+            &phi_b,
+            ExploreMode::DeterministicLinUcb,
+        );
+        peer.record_feedback(&BanditFeedback {
+            decision_id: qp.decision_id,
+            arm: arm.clone(),
+            fallback_context: None,
+            outcome: FeedbackKind::Immediate(ProxyOutcome::CorroboratedFinding {
+                severity: FindingSeverity::Critical,
+            }),
+        });
+        bandit.merge_crdt_state(&peer.export_crdt_state());
+        let _q5 = verify_cache_parity(&mut bandit, &phi_a);
+        let _q6 = verify_cache_parity(&mut bandit, &phi_b);
     }
 }

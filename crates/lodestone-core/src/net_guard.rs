@@ -111,6 +111,28 @@ pub trait ScopeEvaluator: Send + Sync {
     /// program exclusions (per `#14 §5`).
     fn evaluate_cname_chain(&self, cnames: &[String], action: ScopeAction) -> ScopeDecision;
 
+    /// Evaluates a proxy `CONNECT` tunnel destination `(host, port)` fail-closed.
+    ///
+    /// Defaults to evaluating the host or IP literal via [`Self::evaluate`]. Implementations
+    /// tracking URL-path restrictions or wildcard URL exclusions (such as
+    /// `lodestone_scope::CompiledScopeAst`) override this to enforce full host/port/path safety.
+    fn evaluate_connect_target(&self, host: &str, port: u16, action: ScopeAction) -> ScopeDecision {
+        let _ = port;
+        let trimmed = host
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host.trim());
+        let candidate = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            ScopeCandidate::Ip { ip }
+        } else {
+            ScopeCandidate::Host {
+                host: host.to_string(),
+            }
+        };
+        self.evaluate(&candidate, action)
+    }
+
     /// Returns whether local loopback simulation is explicitly enabled (always `false` in production).
     fn allow_loopback_sim(&self) -> bool {
         false
@@ -741,30 +763,43 @@ fn parse_and_check_url_hygiene(raw_url: &str) -> Result<Url, ScopeDenyReason> {
             detail: "URL authority or path contains raw backslash `\\`".into(),
         });
     }
-    if let Some((_, after_scheme)) = pre_query.split_once("://") {
-        let (authority, raw_path) = match after_scheme.find('/') {
-            Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
-            None => (after_scheme, ""),
-        };
-        if authority.contains('@') {
-            return Err(ScopeDenyReason::MalformedCandidate {
-                detail: "URL userinfo (`@`) is forbidden".into(),
-            });
-        }
-        if authority.contains('%') {
-            return Err(ScopeDenyReason::MalformedCandidate {
-                detail: "URL authority contains percent-encoding or IPv6 zone-ID".into(),
-            });
-        }
-        // Check raw path BEFORE `Url::parse` normalizes `%2e%2e` so reverse-proxy
-        // parser differentials are blocked fail-closed.
-        if !raw_path.is_empty() && contains_encoded_path_evasion(raw_path) {
-            return Err(ScopeDenyReason::MalformedCandidate {
-                detail: format!(
-                    "raw URL path `{raw_path}` contains encoded traversal, slash, NUL, or double-slash evasion"
-                ),
-            });
-        }
+    let Some((raw_scheme, after_scheme)) = pre_query.split_once("://") else {
+        return Err(ScopeDenyReason::MalformedCandidate {
+            detail: format!("URL `{raw_url}` must contain strict `scheme://authority` separator"),
+        });
+    };
+    if !raw_scheme.eq_ignore_ascii_case("http") && !raw_scheme.eq_ignore_ascii_case("https") {
+        return Err(ScopeDenyReason::MalformedCandidate {
+            detail: format!("unsupported URL scheme `{raw_scheme}`"),
+        });
+    }
+    let (authority, raw_path) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    if authority.is_empty() {
+        return Err(ScopeDenyReason::MalformedCandidate {
+            detail: format!("URL `{raw_url}` has empty authority (missing host or triple-slash)"),
+        });
+    }
+    if authority.contains('@') {
+        return Err(ScopeDenyReason::MalformedCandidate {
+            detail: "URL userinfo (`@`) is forbidden".into(),
+        });
+    }
+    if authority.contains('%') {
+        return Err(ScopeDenyReason::MalformedCandidate {
+            detail: "URL authority contains percent-encoding or IPv6 zone-ID".into(),
+        });
+    }
+    // Check raw path BEFORE `Url::parse` normalizes `%2e%2e` so reverse-proxy
+    // parser differentials are blocked fail-closed.
+    if !raw_path.is_empty() && contains_encoded_path_evasion(raw_path) {
+        return Err(ScopeDenyReason::MalformedCandidate {
+            detail: format!(
+                "raw URL path `{raw_path}` contains encoded traversal, slash, NUL, or double-slash evasion"
+            ),
+        });
     }
 
     let parsed = Url::parse(raw_url).map_err(|e| ScopeDenyReason::MalformedCandidate {
@@ -1609,5 +1644,313 @@ mod tests {
         assert!(is_hard_blocked_hostname("example.com?foo=bar", false));
         assert!(is_hard_blocked_hostname("example.com#section", false));
         assert!(!is_hard_blocked_hostname("api.example.com", false));
+    }
+
+    #[test]
+    fn whatwg_missing_slash_and_triple_slash_urls_rejected_fail_closed() {
+        let allowed = BTreeSet::from(["chaos-data.projectdiscovery.io".to_owned()]);
+        for bad in [
+            "https:chaos-data.projectdiscovery.io/v2/%2e%2e/index.json",
+            "https:/chaos-data.projectdiscovery.io/index.json",
+            "https:@chaos-data.projectdiscovery.io/index.json",
+            "https:///@chaos-data.projectdiscovery.io/index.json",
+            "https:///chaos-data.projectdiscovery.io/index.json",
+            "ftp://chaos-data.projectdiscovery.io/index.json",
+        ] {
+            assert!(
+                matches!(
+                    validate_feed_url(bad, &allowed, false),
+                    Err(ScopeDenyReason::MalformedCandidate { .. })
+                ),
+                "expected MalformedCandidate for `{bad}`"
+            );
+            assert!(
+                matches!(
+                    validate_scoped_url(bad, &DenyAllScope, ScopeAction::ActiveSafe, false),
+                    Err(ScopeDenyReason::MalformedCandidate { .. })
+                ),
+                "expected MalformedCandidate for scoped `{bad}`"
+            );
+        }
+    }
+
+    struct DenyIpAfterHostAllowScope;
+    impl ScopeEvaluator for DenyIpAfterHostAllowScope {
+        fn evaluate(&self, candidate: &ScopeCandidate, _action: ScopeAction) -> ScopeDecision {
+            match candidate {
+                ScopeCandidate::Host { host } if host == "localhost" => ScopeDecision::Allow {
+                    program_id: "sim:ipdeny".into(),
+                    rule_id: "h1".into(),
+                    eligible_for_bounty: true,
+                },
+                _ => ScopeDecision::Deny {
+                    reason: ScopeDenyReason::NotInScope,
+                },
+            }
+        }
+        fn evaluate_ip(&self, _ip: IpAddr, _action: ScopeAction) -> ScopeDecision {
+            ScopeDecision::Deny {
+                reason: ScopeDenyReason::ExplicitlyExcluded {
+                    rule_id: "excl_ip".into(),
+                },
+            }
+        }
+        fn evaluate_cname_chain(&self, _cnames: &[String], _action: ScopeAction) -> ScopeDecision {
+            ScopeDecision::Allow {
+                program_id: "sim:ipdeny".into(),
+                rule_id: "c1".into(),
+                eligible_for_bounty: true,
+            }
+        }
+        fn allow_loopback_sim(&self) -> bool {
+            true
+        }
+    }
+
+    struct AllowPublicV6Scope;
+    impl ScopeEvaluator for AllowPublicV6Scope {
+        fn evaluate(&self, candidate: &ScopeCandidate, _action: ScopeAction) -> ScopeDecision {
+            match candidate {
+                ScopeCandidate::Url { .. } | ScopeCandidate::Ip { .. } => ScopeDecision::Allow {
+                    program_id: "prog:v6".into(),
+                    rule_id: "r_v6".into(),
+                    eligible_for_bounty: true,
+                },
+                _ => ScopeDecision::Deny {
+                    reason: ScopeDenyReason::NotInScope,
+                },
+            }
+        }
+        fn evaluate_ip(&self, ip: IpAddr, _action: ScopeAction) -> ScopeDecision {
+            if ip.is_ipv6() {
+                ScopeDecision::Allow {
+                    program_id: "prog:v6".into(),
+                    rule_id: "r_v6".into(),
+                    eligible_for_bounty: true,
+                }
+            } else {
+                ScopeDecision::Deny {
+                    reason: ScopeDenyReason::NotInScope,
+                }
+            }
+        }
+        fn evaluate_cname_chain(&self, _cnames: &[String], _action: ScopeAction) -> ScopeDecision {
+            ScopeDecision::Allow {
+                program_id: "prog:v6".into(),
+                rule_id: "r_v6".into(),
+                eligible_for_bounty: true,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resolvers_direct_and_live_localhost_ipv6_head_and_chunked_cap_coverage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Direct HardBlockOnlyResolver::resolve coverage.
+        let feed_resolver = HardBlockOnlyResolver::new(["allowed.example"], false);
+        assert!(feed_resolver
+            .resolve(Name::from_str("not-allowed.example").expect("name"))
+            .await
+            .is_err());
+
+        let meta_feed_resolver =
+            HardBlockOnlyResolver::new(["metadata.google.internal", "localhost"], false);
+        assert!(meta_feed_resolver
+            .resolve(Name::from_str("metadata.google.internal").expect("name"))
+            .await
+            .is_err());
+        assert!(meta_feed_resolver
+            .resolve(Name::from_str("localhost").expect("name"))
+            .await
+            .is_err());
+
+        let sim_feed_resolver = HardBlockOnlyResolver::new(["localhost"], true);
+        let addrs: Vec<SocketAddr> = sim_feed_resolver
+            .resolve(Name::from_str("localhost").expect("name"))
+            .await
+            .expect("localhost sim resolve")
+            .collect();
+        assert!(!addrs.is_empty());
+        assert!(addrs.iter().all(|a| a.ip().is_loopback()));
+
+        // 2. Direct PinnedScopeResolver::resolve coverage.
+        let deny_resolver =
+            PinnedScopeResolver::new(Arc::new(DenyAllScope), ScopeAction::ActiveSafe, false);
+        assert!(format!("{deny_resolver:?}").contains("PinnedScopeResolver"));
+        assert!(deny_resolver
+            .resolve(Name::from_str("metadata.google.internal").expect("name"))
+            .await
+            .is_err());
+        assert!(deny_resolver
+            .resolve(Name::from_str("denied.example").expect("name"))
+            .await
+            .is_err());
+
+        let sim_scope: Arc<dyn ScopeEvaluator> = Arc::new(LoopbackPathScope {
+            allowed_prefix: "/allowed".into(),
+        });
+        let sim_resolver =
+            PinnedScopeResolver::new(Arc::clone(&sim_scope), ScopeAction::ActiveSafe, true);
+        let pinned_addrs: Vec<SocketAddr> = sim_resolver
+            .resolve(Name::from_str("localhost").expect("name"))
+            .await
+            .expect("localhost pinned resolve")
+            .collect();
+        assert!(!pinned_addrs.is_empty());
+
+        let ip_deny_resolver = PinnedScopeResolver::new(
+            Arc::new(DenyIpAfterHostAllowScope),
+            ScopeAction::ActiveSafe,
+            true,
+        );
+        assert!(ip_deny_resolver
+            .resolve(Name::from_str("localhost").expect("name"))
+            .await
+            .is_err());
+
+        // 3. Live `http://localhost:<port>` exercises `reqwest` -> `Resolve::resolve` end-to-end,
+        //    plus `head()` and chunked-transfer body overflow (without Content-Length).
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            for i in 0..3_usize {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0_u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    if i < 2 {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n",
+                            )
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let sim_feed = build_feed_http_client(
+            ["localhost", "127.0.0.1"],
+            Duration::from_secs(5),
+            "lodestone-test/0.1",
+            true,
+        )
+        .expect("feed client");
+        let head_url = format!("http://localhost:{}/allowed/check", addr.port());
+        let r1 = sim_feed
+            .head(&head_url)
+            .expect("head")
+            .send()
+            .await
+            .expect("ok");
+        assert_eq!(r1.status().as_u16(), 200);
+
+        let sim_scoped = build_scoped_http_client(
+            sim_scope,
+            ScopeAction::ActiveSafe,
+            Duration::from_secs(5),
+            "lodestone-test/0.1",
+            true,
+        )
+        .expect("scoped client");
+        assert!(format!("{sim_scoped:?}").contains("ScopedHttpClient"));
+        let r2 = sim_scoped
+            .head(&head_url)
+            .expect("scoped head")
+            .send()
+            .await
+            .expect("ok");
+        assert_eq!(r2.status().as_u16(), 200);
+
+        // Chunked response with no Content-Length exceeding max_bytes fails closed in stream loop.
+        let r3 = sim_feed
+            .get(&format!("http://127.0.0.1:{}/allowed/chunked", addr.port()))
+            .expect("get chunked")
+            .send()
+            .await
+            .expect("ok");
+        assert!(read_http_body_bounded(r3, 4).await.is_err());
+        let _ = srv.await;
+
+        // 4. IPv6 URL validation branches for both feed and scoped validators + trait helpers.
+        let pub_v6 = "2606:2800:220:1:248:1893:25c8:1946";
+        let v6_url = format!("https://[{pub_v6}]/ok");
+        let allowed_v6 = BTreeSet::from([pub_v6.to_owned()]);
+        assert!(validate_feed_url(&v6_url, &allowed_v6, false).is_ok());
+        assert!(matches!(
+            validate_feed_url(
+                &v6_url,
+                &BTreeSet::from(["other.example".to_owned()]),
+                false
+            ),
+            Err(ScopeDenyReason::FeedHostNotAllowed { .. })
+        ));
+        assert!(matches!(
+            validate_feed_url("https://[::1]/", &allowed_v6, false),
+            Err(ScopeDenyReason::HardBlockedInfra { .. })
+        ));
+
+        assert!(validate_scoped_url(
+            &v6_url,
+            &AllowPublicV6Scope,
+            ScopeAction::ActiveSafe,
+            false
+        )
+        .is_ok());
+        assert!(matches!(
+            validate_scoped_url(&v6_url, &DenyAllScope, ScopeAction::ActiveSafe, false),
+            Err(ScopeDenyReason::NotInScope)
+        ));
+        assert!(matches!(
+            validate_scoped_url("https://[::1]/", &DenyAllScope, ScopeAction::ActiveSafe, false),
+            Err(ScopeDenyReason::HardBlockedInfra { .. })
+        ));
+        assert!(matches!(
+            validate_scoped_url(
+                "https://metadata.google.internal/",
+                &DenyAllScope,
+                ScopeAction::ActiveSafe,
+                false
+            ),
+            Err(ScopeDenyReason::HardBlockedInfra { .. })
+        ));
+
+        // 5. Trait defaults & small helpers.
+        assert!(ScopeAction::ActiveSafe.is_active());
+        assert!(ScopeAction::AuthorizedAuthDiff.is_active());
+        assert!(!ScopeAction::Passive.is_active());
+        assert!(!ScopeAction::WhiteboxRepo.is_active());
+        assert!(!DenyAllScope.allow_loopback_sim());
+        assert!(!DenyAllScope
+            .evaluate_connect_target("api.example.com", 443, ScopeAction::ActiveSafe)
+            .is_allowed());
+        assert!(AllowPublicV6Scope
+            .evaluate_connect_target(&format!("[{pub_v6}]"), 443, ScopeAction::ActiveSafe)
+            .is_allowed());
+
+        // 6. Ambiguous IPv4 edge error paths.
+        for non_ip in [
+            "",
+            "1.2.3.4.5",
+            "1..2",
+            "256.1.1.1",
+            "1.16777216",
+            "1.2.65536",
+            "1.2.3.256",
+            "0x",
+            "0xZZ",
+            "099.1.1.1",
+        ] {
+            assert_eq!(parse_ambiguous_ipv4_literal(non_ip), None);
+        }
+        assert_eq!(
+            parse_ambiguous_ipv4_literal("10.1.258"),
+            Some(Ipv4Addr::new(10, 1, 1, 2))
+        );
     }
 }

@@ -413,12 +413,19 @@ impl CvdHandoffPipeline {
             lint_args.push("--strict".into());
         }
         let (lint_stdout, audit_lint) = self.run_studio_step("lint", &lint_args).await?;
-        let lint_result: BountyStudioLintResult =
+        let mut lint_result: BountyStudioLintResult =
             serde_json::from_str(&lint_stdout).map_err(|e| {
                 EvidenceError::PackagingFailed(format!(
-                    "failed parsing bounty-studio lint JSON: {e}"
+                    "failed parsing bounty-studio lint JSON: {}",
+                    scrub_for_disclosure(&e.to_string())
                 ))
             })?;
+        for err_msg in &mut lint_result.schema.errors {
+            *err_msg = scrub_for_disclosure(err_msg);
+        }
+        for finding in &mut lint_result.findings {
+            finding.msg = scrub_for_disclosure(&finding.msg);
+        }
         if !lint_result.schema.valid || !lint_result.passed {
             return Err(EvidenceError::PackagingFailed(format!(
                 "bounty-studio lint failed (schema_valid={}, err_count={})",
@@ -426,9 +433,11 @@ impl CvdHandoffPipeline {
             )));
         }
         if self.config.require_strict_lint && !lint_result.strict_passed {
+            let scrubbed_findings =
+                scrub_for_disclosure(&format!("{:?}", lint_result.findings));
             return Err(EvidenceError::PackagingFailed(format!(
-                "bounty-studio strict lint failed (warn_count={}, findings={:?})",
-                lint_result.warn_count, lint_result.findings
+                "bounty-studio strict lint failed (warn_count={}, findings={scrubbed_findings})",
+                lint_result.warn_count
             )));
         }
         step_audit.push(audit_lint);
@@ -467,16 +476,21 @@ impl CvdHandoffPipeline {
                 ],
             )
             .await?;
-        let manifest_verification: BountyStudioManifestVerifyResult =
+        let mut manifest_verification: BountyStudioManifestVerifyResult =
             serde_json::from_str(&verify_stdout).map_err(|e| {
                 EvidenceError::PackagingFailed(format!(
-                    "failed parsing bounty-studio manifest --verify JSON: {e}"
+                    "failed parsing bounty-studio manifest --verify JSON: {}",
+                    scrub_for_disclosure(&e.to_string())
                 ))
             })?;
+        for mismatch in &mut manifest_verification.mismatches {
+            *mismatch = scrub_for_disclosure(mismatch);
+        }
         if !manifest_verification.valid || !manifest_verification.mismatches.is_empty() {
+            let scrubbed_mismatches =
+                scrub_for_disclosure(&format!("{:?}", manifest_verification.mismatches));
             return Err(EvidenceError::IntegrityFailed(format!(
-                "bounty-studio manifest verification failed: {:?}",
-                manifest_verification.mismatches
+                "bounty-studio manifest verification failed: {scrubbed_mismatches}"
             )));
         }
         step_audit.push(audit_verify);
@@ -1020,7 +1034,7 @@ mod tests {
         //    CvdStepAudit.stderr_summary on success.
         let noisy_script = tmp.path().join("noisy-secret.mjs");
         let secret_tok = ["ghp", "1234567890abcdefghijklmnopqrstuv1234"].join("_");
-        let api_key = "sk-live-secret-api-key-999988887777";
+        let api_key = ["sk", "live", "secret", "api", "key", "999988887777"].join("-");
         std::fs::write(
             &noisy_script,
             format!(
@@ -1047,7 +1061,7 @@ mod tests {
         );
         assert_eq!(stdout.len() as u64, MAX_CVD_STEP_OUTPUT_BYTES);
         assert!(!audit.stderr_summary.contains(&secret_tok));
-        assert!(!audit.stderr_summary.contains(api_key));
+        assert!(!audit.stderr_summary.contains(&api_key));
 
         // 2. Non-zero exit scrubs secrets from BOTH stderr_summary and error stdout snippet.
         let fail_secret_script = tmp.path().join("fail-secret.mjs");
@@ -1076,7 +1090,7 @@ mod tests {
             "error leaked bearer/token secret: {err_msg}"
         );
         assert!(
-            !err_msg.contains(api_key),
+            !err_msg.contains(&api_key),
             "error leaked api key secret: {err_msg}"
         );
 
@@ -1125,6 +1139,333 @@ mod tests {
             assert!(
                 !alive,
                 "grandchild PID {gc_pid} survived timeout (process group kill failed)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn package_rejects_malformed_json_and_failed_verdicts_from_lint_and_manifest_verify() {
+        let sk = generate_signing_key();
+        let vk = sk.verifying_key();
+        let bundle = seal_evidence_bundle(
+            &sample_finding(FindingStatus::Corroborated),
+            &[RawEvidenceArtifact {
+                name: "proof.txt".into(),
+                media_type: "text/plain".into(),
+                content: "verified replay evidence".into(),
+            }],
+            &sk,
+        )
+        .expect("seal");
+
+        // Helper building a local stub bounty-studio.mjs with controllable lint/manifest/render output.
+        let write_stub = |dir: &Path,
+                          name: &str,
+                          lint_stdout: &str,
+                          verify_stdout: &str,
+                          render_body: &str| {
+            let script_path = dir.join(name);
+            let script = format!(
+                "import fs from 'node:fs';\n\
+                 const args = process.argv.slice(2);\n\
+                 const cmd = args[0];\n\
+                 const outIdx = args.indexOf('-o');\n\
+                 const outPath = outIdx >= 0 ? args[outIdx + 1] : null;\n\
+                 if (cmd === 'import-sarif' || cmd === 'redact') {{\n\
+                   if (outPath) fs.writeFileSync(outPath, JSON.stringify({{ ok: true }}));\n\
+                 }} else if (cmd === 'lint') {{\n\
+                   process.stdout.write({lint_stdout:?});\n\
+                 }} else if (cmd === 'manifest') {{\n\
+                   if (args.includes('--verify')) {{\n\
+                     process.stdout.write({verify_stdout:?});\n\
+                   }} else if (outPath) {{\n\
+                     fs.writeFileSync(outPath, JSON.stringify({{ manifest: true }}));\n\
+                   }}\n\
+                 }} else if (cmd === 'render') {{\n\
+                   if (outPath) fs.writeFileSync(outPath, {render_body:?});\n\
+                 }}\n"
+            );
+            std::fs::write(&script_path, script).expect("write stub script");
+            script_path
+        };
+
+        let valid_lint = serde_json::json!({
+            "schema": { "valid": true, "errors": [] },
+            "program": "hackerone",
+            "programName": "HackerOne",
+            "passed": true,
+            "strictPassed": true,
+            "errCount": 0,
+            "warnCount": 0,
+            "readiness": 100,
+            "findings": []
+        })
+        .to_string();
+
+        let valid_verify = serde_json::json!({
+            "valid": true,
+            "mismatches": [],
+            "computedBundleDigest": "a".repeat(64)
+        })
+        .to_string();
+
+        let tmp = TempDir::new().expect("tempdir");
+
+        // 1. Malformed JSON stdout from `lint` -> PackagingFailed.
+        let stub_bad_lint = write_stub(tmp.path(), "bad-lint.mjs", "{not-json", &valid_verify, "# ok");
+        let pipe_bad_lint = CvdHandoffPipeline::with_config(CvdPipelineConfig {
+            bounty_studio_cli: stub_bad_lint,
+            step_timeout: Duration::from_secs(5),
+            ..CvdPipelineConfig::default()
+        });
+        let err = pipe_bad_lint
+            .package_for_human_review(
+                &bundle,
+                Some(&vk),
+                &SarifExportOptions::default(),
+                &tmp.path().join("out_bad_lint"),
+            )
+            .await
+            .expect_err("malformed lint JSON must fail closed");
+        assert!(
+            matches!(err, EvidenceError::PackagingFailed(ref m) if m.contains("failed parsing bounty-studio lint JSON")),
+            "unexpected error: {err:?}"
+        );
+
+        // 2. Lint schema/pass failure -> PackagingFailed.
+        let failed_lint = serde_json::json!({
+            "schema": { "valid": false, "errors": ["missing field"] },
+            "program": "hackerone",
+            "programName": "HackerOne",
+            "passed": false,
+            "strictPassed": false,
+            "errCount": 1,
+            "warnCount": 0,
+            "readiness": 40,
+            "findings": [{ "lvl": "err", "code": "E001", "msg": "missing impact" }]
+        })
+        .to_string();
+        let stub_fail_lint =
+            write_stub(tmp.path(), "fail-lint.mjs", &failed_lint, &valid_verify, "# ok");
+        let pipe_fail_lint = CvdHandoffPipeline::with_config(CvdPipelineConfig {
+            bounty_studio_cli: stub_fail_lint,
+            step_timeout: Duration::from_secs(5),
+            ..CvdPipelineConfig::default()
+        });
+        let err = pipe_fail_lint
+            .package_for_human_review(
+                &bundle,
+                Some(&vk),
+                &SarifExportOptions::default(),
+                &tmp.path().join("out_fail_lint"),
+            )
+            .await
+            .expect_err("lint passed=false must fail closed");
+        assert!(
+            matches!(err, EvidenceError::PackagingFailed(ref m) if m.contains("bounty-studio lint failed")),
+            "unexpected error: {err:?}"
+        );
+
+        // 3. Strict lint warning failure -> PackagingFailed.
+        let warn_lint = serde_json::json!({
+            "schema": { "valid": true, "errors": [] },
+            "program": "hackerone",
+            "programName": "HackerOne",
+            "passed": true,
+            "strictPassed": false,
+            "errCount": 0,
+            "warnCount": 1,
+            "readiness": 90,
+            "findings": [{ "lvl": "warn", "code": "W001", "msg": "short title" }]
+        })
+        .to_string();
+        let stub_warn_lint =
+            write_stub(tmp.path(), "warn-lint.mjs", &warn_lint, &valid_verify, "# ok");
+        let pipe_warn_lint = CvdHandoffPipeline::with_config(CvdPipelineConfig {
+            bounty_studio_cli: stub_warn_lint,
+            step_timeout: Duration::from_secs(5),
+            require_strict_lint: true,
+            ..CvdPipelineConfig::default()
+        });
+        let err = pipe_warn_lint
+            .package_for_human_review(
+                &bundle,
+                Some(&vk),
+                &SarifExportOptions::default(),
+                &tmp.path().join("out_warn_lint"),
+            )
+            .await
+            .expect_err("strict lint warning must fail closed");
+        assert!(
+            matches!(err, EvidenceError::PackagingFailed(ref m) if m.contains("bounty-studio strict lint failed")),
+            "unexpected error: {err:?}"
+        );
+
+        // 4. Malformed JSON stdout from `manifest --verify` -> PackagingFailed.
+        let stub_bad_verify = write_stub(
+            tmp.path(),
+            "bad-verify.mjs",
+            &valid_lint,
+            "not-valid-manifest-json",
+            "# ok",
+        );
+        let pipe_bad_verify = CvdHandoffPipeline::with_config(CvdPipelineConfig {
+            bounty_studio_cli: stub_bad_verify,
+            step_timeout: Duration::from_secs(5),
+            ..CvdPipelineConfig::default()
+        });
+        let err = pipe_bad_verify
+            .package_for_human_review(
+                &bundle,
+                Some(&vk),
+                &SarifExportOptions::default(),
+                &tmp.path().join("out_bad_verify"),
+            )
+            .await
+            .expect_err("malformed manifest --verify JSON must fail closed");
+        assert!(
+            matches!(err, EvidenceError::PackagingFailed(ref m) if m.contains("failed parsing bounty-studio manifest --verify JSON")),
+            "unexpected error: {err:?}"
+        );
+
+        // 5. Manifest verify mismatch -> IntegrityFailed.
+        let bad_verify = serde_json::json!({
+            "valid": false,
+            "mismatches": ["evidence_bundle.json sha256 mismatch"],
+            "computedBundleDigest": "b".repeat(64)
+        })
+        .to_string();
+        let stub_mismatch =
+            write_stub(tmp.path(), "mismatch.mjs", &valid_lint, &bad_verify, "# ok");
+        let pipe_mismatch = CvdHandoffPipeline::with_config(CvdPipelineConfig {
+            bounty_studio_cli: stub_mismatch,
+            step_timeout: Duration::from_secs(5),
+            ..CvdPipelineConfig::default()
+        });
+        let err = pipe_mismatch
+            .package_for_human_review(
+                &bundle,
+                Some(&vk),
+                &SarifExportOptions::default(),
+                &tmp.path().join("out_mismatch"),
+            )
+            .await
+            .expect_err("manifest mismatch must fail with IntegrityFailed");
+        assert!(
+            matches!(err, EvidenceError::IntegrityFailed(ref m) if m.contains("manifest verification failed")),
+            "unexpected error: {err:?}"
+        );
+
+        // 6. Empty rendered Markdown dossier -> PackagingFailed.
+        let stub_empty_md = write_stub(tmp.path(), "empty-md.mjs", &valid_lint, &valid_verify, "");
+        let pipe_empty_md = CvdHandoffPipeline::with_config(CvdPipelineConfig {
+            bounty_studio_cli: stub_empty_md,
+            step_timeout: Duration::from_secs(5),
+            ..CvdPipelineConfig::default()
+        });
+        let err = pipe_empty_md
+            .package_for_human_review(
+                &bundle,
+                Some(&vk),
+                &SarifExportOptions::default(),
+                &tmp.path().join("out_empty_md"),
+            )
+            .await
+            .expect_err("empty rendered markdown must fail closed");
+        assert!(
+            matches!(err, EvidenceError::PackagingFailed(ref m) if m.contains("disclosure dossier is empty")),
+            "unexpected error: {err:?}"
+        );
+
+        // 7. Exit-0 strict lint findings & manifest mismatch errors MUST scrub embedded secrets.
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let bearer_secret = ["live", "lint", "bearer", "999988887777"].join("_");
+        let query_secret = ["live", "manifest", "query", "666655554444"].join("_");
+        let hdr_secret = ["live", "provider", "key", "333322221111"].join("_");
+
+        let leaky_warn_lint = serde_json::json!({
+            "schema": { "valid": true, "errors": [] },
+            "program": "hackerone",
+            "programName": "HackerOne",
+            "passed": true,
+            "strictPassed": false,
+            "errCount": 0,
+            "warnCount": 1,
+            "readiness": 85,
+            "findings": [{
+                "lvl": "warn",
+                "code": "W_SECRET",
+                "msg": format!("Authorization: Bearer {bearer_secret} X-OpenAI-API-Key: {hdr_secret} {aws_tok}")
+            }]
+        })
+        .to_string();
+        let stub_leaky_lint = write_stub(
+            tmp.path(),
+            "leaky-lint.mjs",
+            &leaky_warn_lint,
+            &valid_verify,
+            "# ok",
+        );
+        let pipe_leaky_lint = CvdHandoffPipeline::with_config(CvdPipelineConfig {
+            bounty_studio_cli: stub_leaky_lint,
+            step_timeout: Duration::from_secs(5),
+            require_strict_lint: true,
+            ..CvdPipelineConfig::default()
+        });
+        let lint_err = pipe_leaky_lint
+            .package_for_human_review(
+                &bundle,
+                Some(&vk),
+                &SarifExportOptions::default(),
+                &tmp.path().join("out_leaky_lint"),
+            )
+            .await
+            .expect_err("leaky strict lint must fail closed")
+            .to_string();
+        assert!(lint_err.contains("bounty-studio strict lint failed"));
+        for leaked in [&bearer_secret, &hdr_secret, &aws_tok] {
+            assert!(
+                !lint_err.contains(leaked),
+                "secret `{leaked}` leaked in exit-0 lint failure: {lint_err}"
+            );
+        }
+
+        let leaky_verify = serde_json::json!({
+            "valid": false,
+            "mismatches": [
+                format!("hash mismatch on https://api.acme.test/?access_token={query_secret} {aws_tok}"),
+                format!("X-Anthropic-API-Key: {hdr_secret}")
+            ],
+            "computedBundleDigest": "c".repeat(64)
+        })
+        .to_string();
+        let stub_leaky_verify = write_stub(
+            tmp.path(),
+            "leaky-verify.mjs",
+            &valid_lint,
+            &leaky_verify,
+            "# ok",
+        );
+        let pipe_leaky_verify = CvdHandoffPipeline::with_config(CvdPipelineConfig {
+            bounty_studio_cli: stub_leaky_verify,
+            step_timeout: Duration::from_secs(5),
+            ..CvdPipelineConfig::default()
+        });
+        let verify_err = pipe_leaky_verify
+            .package_for_human_review(
+                &bundle,
+                Some(&vk),
+                &SarifExportOptions::default(),
+                &tmp.path().join("out_leaky_verify"),
+            )
+            .await
+            .expect_err("leaky manifest verify must fail closed")
+            .to_string();
+        assert!(verify_err.contains("manifest verification failed"));
+        for leaked in [&query_secret, &hdr_secret, &aws_tok] {
+            assert!(
+                !verify_err.contains(leaked),
+                "secret `{leaked}` leaked in exit-0 manifest mismatch error: {verify_err}"
             );
         }
     }

@@ -1,0 +1,284 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 680" width="1280" height="680" role="img" aria-label="LODESTONE 7-Invariant BehavioralGatekeeper, CaMeL/FIDES Taint Lattice, RFC 9110 SSRF Proxy, Blind 3x+1 Oracle, and PendingHumanReview Halt">
+  <defs>
+    <clipPath id="gkc_clip">
+      <rect x="0.5" y="0.5" width="1279" height="679" rx="14"/>
+    </clipPath>
+    <pattern id="gkc_dot" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.65" fill="#F1F5F9" fill-opacity="0.075"/>
+    </pattern>
+    <linearGradient id="gkc_rule" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="48%" stop-color="#38BDF8"/>
+      <stop offset="85%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <marker id="gkc_arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="gkc_arrGold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#F59E0B"/>
+    </marker>
+    <marker id="gkc_arrEm" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#10B981"/>
+    </marker>
+    <marker id="gkc_arrCrim" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#F43F5E"/>
+    </marker>
+    <marker id="gkc_arrVio" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#A78BFA"/>
+    </marker>
+    
+    <linearGradient id="gkc_octRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="gkc_facetTL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E3A5F"/>
+      <stop offset="100%" stop-color="#0E1B2E"/>
+    </linearGradient>
+    <linearGradient id="gkc_facetTR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#152C4E"/>
+    </linearGradient>
+    <linearGradient id="gkc_facetBL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D1929"/>
+      <stop offset="100%" stop-color="#080F1A"/>
+    </linearGradient>
+    <linearGradient id="gkc_facetBR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#153E5C"/>
+      <stop offset="100%" stop-color="#0C1F33"/>
+    </linearGradient>
+    <linearGradient id="gkc_northNeedle" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="45%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="gkc_southNeedle" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="gkc_fluxL" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.75"/>
+      <stop offset="50%" stop-color="#3B82F6" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.75"/>
+    </linearGradient>
+    
+  </defs>
+
+  <g clip-path="url(#gkc_clip)">
+    <rect x="0" y="0" width="1280" height="680" fill="#080D14"/>
+    <rect x="0" y="60" width="1280" height="620" fill="url(#gkc_dot)"/>
+    <rect x="0" y="0" width="1280" height="3" fill="url(#gkc_rule)"/>
+
+    <!-- HEADER BAR (y=3..60) -->
+    <rect x="0" y="3" width="1280" height="57" fill="#0F1724"/>
+    <line x1="0" y1="60" x2="1280" y2="60" stroke="#1F3047" stroke-width="1"/>
+  <g transform="translate(38.00, 31.50) scale(0.14500)">
+    
+    <!-- Faceted Magnetite Octahedron Crystal (4 crisp geometric facets) -->
+    <polygon points="0,-116 0,0 -100,0" fill="url(#gkc_facetTL)"/>
+    <polygon points="0,-116 100,0 0,0" fill="url(#gkc_facetTR)"/>
+    <polygon points="-100,0 0,0 0,116" fill="url(#gkc_facetBL)"/>
+    <polygon points="100,0 0,116 0,0" fill="url(#gkc_facetBR)"/>
+
+    <!-- Inner Crystal Refraction Facets -->
+    <polygon points="0,-78 66,0 0,78 -66,0" fill="none" stroke="#38BDF8" stroke-opacity="0.34" stroke-width="1.8"/>
+    <line x1="-100" y1="0" x2="100" y2="0" stroke="#7DD3FC" stroke-opacity="0.45" stroke-width="1.6"/>
+    <line x1="0" y1="-116" x2="0" y2="116" stroke="#F1F5F9" stroke-opacity="0.22" stroke-width="1.4"/>
+
+    <!-- Octahedron Outer Structural Bezel -->
+    <polygon points="0,-116 100,0 0,116 -100,0"
+             fill="none" stroke="url(#gkc_octRim)" stroke-width="4.4" stroke-linejoin="round"/>
+
+    <!-- Secondary Horizontal Compass Wing Blades (East / West) -->
+    <polygon points="-76,0 -20,-12 -20,12" fill="#F1F5F9" fill-opacity="0.78"/>
+    <polygon points="76,0 20,-12 20,12" fill="#F1F5F9" fill-opacity="0.92"/>
+
+    <!-- True-North Precision Compass Needle (Gold North Spire + Cyan South Spire) -->
+    <polygon points="0,-106 20,0 0,-12" fill="url(#gkc_northNeedle)"/>
+    <polygon points="0,-106 -20,0 0,-12" fill="#FDE68A" fill-opacity="0.95"/>
+    <polygon points="0,106 20,0 0,12" fill="#1D4ED8"/>
+    <polygon points="0,106 -20,0 0,12" fill="url(#gkc_southNeedle)"/>
+
+    <!-- Central Machined Pivot Housing & Oracle Emerald Core -->
+    <circle cx="0" cy="0" r="21" fill="#080D14" stroke="#F1F5F9" stroke-width="3.6"/>
+    <circle cx="0" cy="0" r="11.5" fill="#10B981"/>
+    <circle cx="0" cy="0" r="4.6" fill="#ECFDF5"/>
+  </g>
+    <text x="66" y="29" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="13.0" font-weight="700" letter-spacing="1.4" fill="#F1F5F9">SECURITY ARCHITECTURE: GATEKEEPER, FIDES/CaMeL, PROXY &amp; CVD HALT</text>
+    <text x="66" y="47" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11.5" font-weight="400" fill="#7D93AE">Non-overridable fail-closed guardrails from untrusted network ingress to cryptographic PendingHumanReview halt</text>
+
+    <rect x="958" y="17" width="298" height="28" rx="6" fill="#162234" stroke="#F43F5E" stroke-opacity="0.55" stroke-width="1"/>
+    <circle cx="974" cy="31" r="3.6" fill="#F43F5E"/>
+    <text x="986" y="35" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F43F5E">allow_llm_override=false · 0% AUTO</text>
+
+    <!-- COL 1: 7-INVARIANT BEHAVIORAL GATEKEEPER (x=24..432, y=74..622) -->
+    <rect x="24" y="74" width="408" height="548" rx="10" fill="#0F1724" stroke="#F43F5E" stroke-opacity="0.60" stroke-width="1.3"/>
+    <rect x="24" y="74" width="408" height="36" rx="10" fill="#F43F5E" fill-opacity="0.11"/>
+    <line x1="24" y1="110" x2="432" y2="110" stroke="#F43F5E" stroke-opacity="0.35" stroke-width="1"/>
+    <circle cx="42" cy="92" r="4" fill="#F43F5E"/>
+    <text x="54" y="96" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.8" font-weight="700" letter-spacing="1.0" fill="#F43F5E">1. BEHAVIORAL GATEKEEPER</text>
+    <text x="418" y="96" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#B4C4D8">7 INVARIANTS · BLAKE3</text>
+
+    <rect x="40" y="122" width="376" height="60" rx="6" fill="#080D14" stroke="#F43F5E" stroke-opacity="0.45" stroke-width="1"/>
+    <rect x="48" y="134" width="32" height="22" rx="4" fill="#F43F5E" fill-opacity="0.18" stroke="#F43F5E" stroke-opacity="0.7" stroke-width="1"/>
+    <text x="64" y="149" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F43F5E">I1</text>
+    <text x="90" y="148" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11.8" font-weight="700" fill="#F1F5F9">Zero-Auto-Submission Tripwire</text>
+    <text x="90" y="168" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" fill="#B4C4D8">Unconditional DENY on any external write/submit</text>
+    <rect x="40" y="190" width="376" height="60" rx="6" fill="#080D14" stroke="#A78BFA" stroke-opacity="0.45" stroke-width="1"/>
+    <rect x="48" y="202" width="32" height="22" rx="4" fill="#A78BFA" fill-opacity="0.18" stroke="#A78BFA" stroke-opacity="0.7" stroke-width="1"/>
+    <text x="64" y="217" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#A78BFA">I2</text>
+    <text x="90" y="216" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11.8" font-weight="700" fill="#F1F5F9">CaMeL / FIDES CapabilitySinkPolicy</text>
+    <text x="90" y="236" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" fill="#B4C4D8">Monotone taint lattice blocks untrusted sinks</text>
+    <rect x="40" y="258" width="376" height="60" rx="6" fill="#080D14" stroke="#F59E0B" stroke-opacity="0.45" stroke-width="1"/>
+    <rect x="48" y="270" width="32" height="22" rx="4" fill="#F59E0B" fill-opacity="0.18" stroke="#F59E0B" stroke-opacity="0.7" stroke-width="1"/>
+    <text x="64" y="285" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F59E0B">I3</text>
+    <text x="90" y="284" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11.8" font-weight="700" fill="#F1F5F9">Scope AST + Distance + Shard + Policy</text>
+    <text x="90" y="304" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" fill="#B4C4D8">WildcardTrie/BitRadixTrie, scope_distance &lt;= 1</text>
+    <rect x="40" y="326" width="376" height="60" rx="6" fill="#080D14" stroke="#F43F5E" stroke-opacity="0.45" stroke-width="1"/>
+    <rect x="48" y="338" width="32" height="22" rx="4" fill="#F43F5E" fill-opacity="0.18" stroke="#F43F5E" stroke-opacity="0.7" stroke-width="1"/>
+    <text x="64" y="353" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#F43F5E">I4</text>
+    <text x="90" y="352" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11.8" font-weight="700" fill="#F1F5F9">TarpitGuard Reverse-Injection Trap</text>
+    <text x="90" y="372" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" fill="#B4C4D8">Blocks prompt injection, covert Unicode, tarpits</text>
+    <rect x="40" y="394" width="376" height="60" rx="6" fill="#080D14" stroke="#FB923C" stroke-opacity="0.45" stroke-width="1"/>
+    <rect x="48" y="406" width="32" height="22" rx="4" fill="#FB923C" fill-opacity="0.18" stroke="#FB923C" stroke-opacity="0.7" stroke-width="1"/>
+    <text x="64" y="421" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#FB923C">I5</text>
+    <text x="90" y="420" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11.8" font-weight="700" fill="#F1F5F9">Loop (A-&gt;A-&gt;A) &amp; Oscillation (A-&gt;B)</text>
+    <text x="90" y="440" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" fill="#B4C4D8">Bounded per-key ring buffer stops derailment</text>
+    <rect x="40" y="462" width="376" height="60" rx="6" fill="#080D14" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="1"/>
+    <rect x="48" y="474" width="32" height="22" rx="4" fill="#38BDF8" fill-opacity="0.18" stroke="#38BDF8" stroke-opacity="0.7" stroke-width="1"/>
+    <text x="64" y="489" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#38BDF8">I6</text>
+    <text x="90" y="488" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11.8" font-weight="700" fill="#F1F5F9">Step / Window / Spend Cap Governor</text>
+    <text x="90" y="508" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" fill="#B4C4D8">Fail-closed NaN/Inf/negative budget guards</text>
+    <rect x="40" y="530" width="376" height="60" rx="6" fill="#080D14" stroke="#10B981" stroke-opacity="0.45" stroke-width="1"/>
+    <rect x="48" y="542" width="32" height="22" rx="4" fill="#10B981" fill-opacity="0.18" stroke="#10B981" stroke-opacity="0.7" stroke-width="1"/>
+    <text x="64" y="557" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#10B981">I7</text>
+    <text x="90" y="556" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11.8" font-weight="700" fill="#F1F5F9">Goal-Alignment &amp; Hypothesis Binding</text>
+    <text x="90" y="576" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" fill="#B4C4D8">Active program, target &amp; non-terminal check</text>
+
+    <!-- Receipt Strip inside Col 1 -->
+    <rect x="40" y="596" width="376" height="18" rx="4" fill="#162234"/>
+    <text x="228" y="608.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="8.9" font-weight="700" fill="#F59E0B">EVERY VERDICT -&gt; HASH-CHAINED BLAKE3 GatekeeperReceipt</text>
+
+    <!-- Arrows Col 1 -> Col 2 -->
+    <line x1="432" y1="204" x2="454" y2="204" stroke="#A78BFA" stroke-width="1.8" marker-end="url(#gkc_arrVio)"/>
+    <line x1="432" y1="484" x2="454" y2="484" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#gkc_arrCyan)"/>
+
+    <!-- COL 2 TOP: CaMeL / FIDES TAINT LATTICE (x=458..846, y=74..336) -->
+    <rect x="458" y="74" width="388" height="262" rx="10" fill="#0F1724" stroke="#A78BFA" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="458" y="74" width="388" height="36" rx="10" fill="#A78BFA" fill-opacity="0.11"/>
+    <line x1="458" y1="110" x2="846" y2="110" stroke="#A78BFA" stroke-opacity="0.35" stroke-width="1"/>
+    <circle cx="476" cy="92" r="4" fill="#A78BFA"/>
+    <text x="488" y="96" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.8" font-weight="700" letter-spacing="1.0" fill="#A78BFA">2A. CaMeL / FIDES TAINT LATTICE</text>
+
+        <rect x="474" y="122" width="356" height="56" rx="8" fill="#080D14" stroke="#F43F5E" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="474" y="122" width="4" height="56" rx="2" fill="#F43F5E"/>
+    <text x="489" y="144" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="700" fill="#F1F5F9">Untrusted&lt;T&gt; Hostile Bytes</text>
+    <text x="818" y="143" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#F43F5E">LOW INTEGRITY</text>
+    <text x="489" y="162" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">Raw HTTP / DNS / Feeds / CT -&gt; Zero Direct Tool/LLM Flow</text>
+
+    <line x1="652" y1="178" x2="652" y2="194" stroke="#A78BFA" stroke-width="1.5" marker-end="url(#gkc_arrVio)"/>
+
+        <rect x="474" y="196" width="356" height="56" rx="8" fill="#080D14" stroke="#F59E0B" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="474" y="196" width="4" height="56" rx="2" fill="#F59E0B"/>
+    <text x="489" y="218" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="700" fill="#F1F5F9">Declassifier + Redactor + Fence</text>
+    <text x="818" y="217" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#F59E0B">DECLASSIFIED</text>
+    <text x="489" y="236" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">CWE-150 scrub · CSPRNG fence · Declassified&lt;Summary&gt;</text>
+
+    <line x1="652" y1="252" x2="652" y2="268" stroke="#10B981" stroke-width="1.5" marker-end="url(#gkc_arrEm)"/>
+
+        <rect x="474" y="270" width="356" height="54" rx="8" fill="#080D14" stroke="#10B981" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="474" y="270" width="4" height="54" rx="2" fill="#10B981"/>
+    <text x="489" y="292" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="700" fill="#F1F5F9">FidesLabel::join &amp; SinkPolicy</text>
+    <text x="818" y="291" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#10B981">COMPILE-TIME</text>
+    <text x="489" y="310" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">Conf x Integ join -&gt; Deterministic Sink Allow / Deny</text>
+
+    <!-- COL 2 BOTTOM: RFC 9110 SSRF / CONNECT PROXY (x=458..846, y=352..622) -->
+    <rect x="458" y="352" width="388" height="270" rx="10" fill="#0F1724" stroke="#38BDF8" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="458" y="352" width="388" height="36" rx="10" fill="#38BDF8" fill-opacity="0.11"/>
+    <line x1="458" y1="388" x2="846" y2="388" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="1"/>
+    <circle cx="476" cy="370" r="4" fill="#38BDF8"/>
+    <text x="488" y="374" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.8" font-weight="700" letter-spacing="1.0" fill="#38BDF8">2B. RFC 9110 SCOPE EGRESS PROXY</text>
+
+        <rect x="474" y="400" width="356" height="62" rx="8" fill="#080D14" stroke="#38BDF8" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="474" y="400" width="4" height="62" rx="2" fill="#38BDF8"/>
+    <text x="489" y="422" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="700" fill="#F1F5F9">100%-RRset DNS Pin &amp; CNAME Guard</text>
+    <text x="818" y="421" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#38BDF8">NO REBIND</text>
+    <text x="489" y="440" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">127.0.0.1:0 · Constant-Time Zeroizing Auth (subtle)</text>
+    <text x="489" y="456" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#7D93AE">CONNECT path-exclusion deny · Smuggling + 408 timeout</text>
+
+        <rect x="474" y="472" width="356" height="64" rx="8" fill="#080D14" stroke="#F43F5E" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="474" y="472" width="4" height="64" rx="2" fill="#F43F5E"/>
+    <text x="489" y="494" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="700" fill="#F1F5F9">Unconditional SSRF &amp; IMDS Blocks</text>
+    <text x="818" y="493" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#F43F5E">FAIL-CLOSED</text>
+    <text x="489" y="512" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#F43F5E">RFC1918 · CGNAT · 169.254.169.254 · 100.100.100.200</text>
+    <text x="489" y="528" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">fd00:ec2::254 · NAT64 · 6to4 · Teredo · Octal/Hex IPv4</text>
+
+        <rect x="474" y="546" width="356" height="62" rx="8" fill="#080D14" stroke="#F59E0B" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="474" y="546" width="4" height="62" rx="2" fill="#F59E0B"/>
+    <text x="489" y="568" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="700" fill="#F1F5F9">Dual GCRA Limiter &amp; Backoff</text>
+    <text x="818" y="567" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#F59E0B">POLITE EGRESS</text>
+    <text x="489" y="586" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">Per-program + host GCRA · 429/503 Retry-After</text>
+    <text x="489" y="602" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#7D93AE">Page e-CUSUM stress advisory -&gt; Auto-Throttle</text>
+
+    <!-- Arrows Col 2 -> Col 3 -->
+    <line x1="846" y1="204" x2="868" y2="204" stroke="#10B981" stroke-width="1.8" marker-end="url(#gkc_arrEm)"/>
+    <line x1="846" y1="484" x2="868" y2="484" stroke="#10B981" stroke-width="1.8" marker-end="url(#gkc_arrEm)"/>
+
+    <!-- COL 3: BLIND 3x+1 ORACLE, MERKLE v2 & MANDATORY HUMAN HALT (x=872..1256, y=74..622) -->
+    <rect x="872" y="74" width="384" height="548" rx="10" fill="#0F1724" stroke="#10B981" stroke-opacity="0.62" stroke-width="1.3"/>
+    <rect x="872" y="74" width="384" height="36" rx="10" fill="#10B981" fill-opacity="0.11"/>
+    <line x1="872" y1="110" x2="1256" y2="110" stroke="#10B981" stroke-opacity="0.35" stroke-width="1"/>
+    <circle cx="890" cy="92" r="4" fill="#10B981"/>
+    <text x="902" y="96" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.8" font-weight="700" letter-spacing="1.0" fill="#10B981">3. ORACLE VERIFY &amp; HUMAN HALT</text>
+
+        <rect x="888" y="124" width="352" height="92" rx="8" fill="#080D14" stroke="#38BDF8" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="888" y="124" width="4" height="92" rx="2" fill="#38BDF8"/>
+    <text x="903" y="146" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="700" fill="#F1F5F9">Blind 3x+1 Deterministic Oracle</text>
+    <text x="1228" y="145" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#38BDF8">NO AI RUBBERSTAMP</text>
+    <text x="903" y="164" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#38BDF8">3..=10 strict-majority pos + 1x neg control</text>
+    <text x="903" y="180" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">Anti-forgery OracleProofReceipt + BlindCritic</text>
+    <text x="903" y="196" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#7D93AE">OOM-safe FindingStormBreaker · Host guard</text>
+
+    <line x1="1064" y1="216" x2="1064" y2="236" stroke="#10B981" stroke-width="1.6" marker-end="url(#gkc_arrEm)"/>
+
+        <rect x="888" y="240" width="352" height="90" rx="8" fill="#080D14" stroke="#A78BFA" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="888" y="240" width="4" height="90" rx="2" fill="#A78BFA"/>
+    <text x="903" y="262" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="700" fill="#F1F5F9">Collision Pivots &amp; Shapley Cluster</text>
+    <text x="1228" y="261" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#A78BFA">NON-COLLIDING</text>
+    <text x="903" y="280" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#A78BFA">5-axis Prior-Art check + 4 non-colliding pivots</text>
+    <text x="903" y="296" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">Noisy-OR BAG + Dinic Min-Cut (84.5 us) choke points</text>
+    <text x="903" y="312" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#7D93AE">F5 5-signal CVD bundle (0 self-duplicates)</text>
+
+    <line x1="1064" y1="330" x2="1064" y2="350" stroke="#10B981" stroke-width="1.6" marker-end="url(#gkc_arrEm)"/>
+
+        <rect x="888" y="354" width="352" height="90" rx="8" fill="#080D14" stroke="#10B981" stroke-opacity="0.58" stroke-width="1.2"/>
+    <rect x="888" y="354" width="4" height="90" rx="2" fill="#10B981"/>
+    <text x="903" y="376" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="700" fill="#F1F5F9">RFC 6962 Merkle v2 + Ed25519</text>
+    <text x="1228" y="375" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.4" font-weight="700" fill="#10B981">CRYPTO SEALED</text>
+    <text x="903" y="394" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#10B981">evidence-bundle/v1 · verify_strict + pubkey pin</text>
+    <text x="903" y="410" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#B4C4D8">Direct RFC 8785 JCS + SARIF 2.1.0 + Redactor</text>
+    <text x="903" y="426" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="500" fill="#7D93AE">Offline bounty-report-studio (env_clear(), 6-step)</text>
+
+    <line x1="1064" y1="444" x2="1064" y2="466" stroke="#F43F5E" stroke-width="2.0" marker-end="url(#gkc_arrCrim)"/>
+
+    <!-- Terminal Halt Box -->
+    <rect x="888" y="470" width="352" height="136" rx="9" fill="#1C0E16" stroke="#F43F5E" stroke-width="1.8"/>
+    <rect x="888" y="470" width="352" height="28" rx="9" fill="#F43F5E" fill-opacity="0.22"/>
+    <text x="1064" y="488" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.8" font-weight="700" letter-spacing="1.2" fill="#F43F5E">MANDATORY TERMINAL HALT</text>
+    <text x="1064" y="518" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="13.5" font-weight="700" fill="#F1F5F9">FindingStatus::PendingHumanReview</text>
+    <text x="1064" y="541" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" fill="#10B981">ZERO_AUTO_SUBMISSION_ENFORCED = true</text>
+    <text x="1064" y="563" text-anchor="middle" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11.0" fill="#B4C4D8">Zero write credentials · Zero platform submit endpoints</text>
+    <text x="1064" y="584" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" fill="#F59E0B">Human Researcher Reviews &amp; Submits Manually</text>
+
+    <!-- BOTTOM INVARIANT / LEGEND BAR -->
+    <rect x="24" y="638" width="1232" height="30" rx="6" fill="#0F1724" stroke="#1F3047" stroke-width="1"/>
+    <rect x="36" y="649" width="8" height="8" rx="2" fill="#F43F5E"/>
+    <text x="52" y="657" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" font-weight="700" letter-spacing="1.2" fill="#F43F5E">SCOPE &amp; SAFETY LAW</text>
+    <line x1="204" y1="645" x2="204" y2="661" stroke="#334E73" stroke-width="1"/>
+    <text x="218" y="657" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="500" fill="#B4C4D8">Zero Raw reqwest::Client · Zero /bin/sh -c · Zero AI Override · 100%-RRset DNS Pin · Mandatory Human Disclosure Custody</text>
+  </g>
+  <rect x="0.5" y="0.5" width="1279" height="679" rx="14" fill="none" stroke="#334E73" stroke-width="1.2"/>
+</svg>

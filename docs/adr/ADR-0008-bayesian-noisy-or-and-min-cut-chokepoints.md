@@ -20,5 +20,5 @@ Extend `lodestone-evidence::chains` and `lodestone-core::types` with three pure-
 
 ## Consequences
 
-- **Positive:** Elevates LODESTONE from single-path chain listing to mathematically grounded multi-path risk quantification and minimum-effort defensive choke-point remediation, while interoperating cleanly with OWASP Amass OAM and optional sibling security tools (`ironforge`, `shearwall`, `boresight`).
+- **Positive:** Elevates LODESTONE from single-path chain listing to mathematically grounded multi-path compound-risk quantification and minimum-effort choke-point remediation guidance for CVD reports, while interoperating cleanly with OWASP Amass OAM and optional sibling security tools (`ironforge`, `shearwall`, `boresight`).
 - **Trade-offs:** Noisy-OR assumes conditional independence among parent causes—a standard, well-understood approximation in scalable Bayesian attack graphs that runs in sub-millisecond CPU time without exponential CPT blowup.

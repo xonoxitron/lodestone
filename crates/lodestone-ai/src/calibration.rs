@@ -16,12 +16,15 @@
 //!   weight to `0.25` whenever `BSS < -0.05` or `ECE > 0.15` over `>= 64` labeled samples.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 
 use lodestone_core::{CalibrationMetrics, VennAbersInterval};
 use serde::{Deserialize, Serialize};
 
 /// Default sliding calibration window size per System-1 binary head.
 pub const DEFAULT_VENN_ABERS_WINDOW: usize = 256;
+/// Hard upper bound on sliding window capacities to bound pod RAM.
+pub const MAX_CALIBRATION_WINDOW: usize = 4_096;
 /// Default sliding window for Brier/ECE telemetry.
 pub const DEFAULT_SCORECARD_WINDOW: usize = 500;
 /// Entropy threshold for System-1 -> System-2 escalation (`#8 §4.1`).
@@ -32,6 +35,8 @@ pub const DEFAULT_VENN_ABERS_WIDTH_THRESHOLD: f64 = 0.25;
 pub const DEFAULT_CRC_ALPHA: f64 = 0.05;
 /// Default sliding window capacity for Split CRC & Conformal PID.
 pub const DEFAULT_CRC_WINDOW: usize = 256;
+/// Fail-closed Split CRC suppress-all threshold sentinel (`> 1.0`, so `score in [0, 1]` never alerts).
+const SPLIT_CRC_SUPPRESS_ALL_LAMBDA: f64 = 1.0 + 1e-6;
 
 #[derive(Debug, Clone, Copy)]
 struct PavBlock {
@@ -111,11 +116,234 @@ pub fn pava_isotonic(scores: &[f64], labels: &[f64]) -> Vec<f64> {
     fitted
 }
 
-/// Sliding-window Inductive Venn-Abers Predictor (`W = 256`) for distribution-free binary calibration.
+#[derive(Debug, Clone, Copy)]
+struct HullPt {
+    x: f64,
+    y: f64,
+}
+
+#[derive(Debug, Clone)]
+struct VennAbersCache {
+    /// Strictly ascending distinct calibration scores `x_0 < x_1 < ... < x_{m-1}`.
+    distinct_scores: Vec<f64>,
+    /// Precomputed `(p_0, p_1)` for the `m + 1` open intervals between distinct scores.
+    interval_bounds: Vec<(f64, f64)>,
+    /// Precomputed `(p_0, p_1)` for exact ties `query == distinct_scores[r]`.
+    tie_bounds: Vec<(f64, f64)>,
+}
+
+impl VennAbersCache {
+    fn build(samples: &VecDeque<(f64, bool)>) -> Self {
+        let n = samples.len();
+        let mut sorted: Vec<(f64, f64)> = samples
+            .iter()
+            .map(|&(s, y)| (sanitize_score_f64(s), if y { 1.0 } else { 0.0 }))
+            .collect();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Collapse exact score ties into weighted blocks matching `pava_isotonic`.
+        let mut distinct_scores = Vec::with_capacity(n);
+        let mut pts = Vec::with_capacity(n + 1);
+        pts.push(HullPt { x: 0.0, y: 0.0 });
+        let mut cum_w = 0.0_f64;
+        let mut cum_y = 0.0_f64;
+        let mut i = 0_usize;
+        while i < sorted.len() {
+            let x0 = sorted[i].0;
+            let mut w = 1.0_f64;
+            let mut y = sorted[i].1;
+            let mut j = i + 1;
+            while j < sorted.len() && sorted[j].0 == x0 {
+                w += 1.0;
+                y += sorted[j].1;
+                j += 1;
+            }
+            distinct_scores.push(x0);
+            cum_w += w;
+            cum_y += y;
+            pts.push(HullPt { x: cum_w, y: cum_y });
+            i = j;
+        }
+
+        let m = distinct_scores.len();
+        // Forward lower convex hull `H_L(k)` for `k = 0..=m` with an exact O(m) undo log.
+        let mut l_hull: Vec<HullPt> = Vec::with_capacity(m + 1);
+        let mut undo_pts: Vec<HullPt> = Vec::with_capacity(m);
+        let mut undo_counts: Vec<usize> = Vec::with_capacity(m + 1);
+        for &p in &pts {
+            let mut popped = 0_usize;
+            while l_hull.len() >= 2 {
+                let a = l_hull[l_hull.len() - 2];
+                let b = l_hull[l_hull.len() - 1];
+                if (b.y - a.y) * (p.x - b.x) >= (p.y - b.y) * (b.x - a.x) {
+                    if let Some(removed) = l_hull.pop() {
+                        undo_pts.push(removed);
+                        popped += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            l_hull.push(p);
+            undo_counts.push(popped);
+        }
+
+        // Backward walk `k = m..=0`: unwind `H_L`, build `H_R`, and compute exact lower common
+        // tangent slopes for every gap `(H_L(k), H_R(k))` and exact tie `(H_L(r), H_R(r + 1))`.
+        let mut r_hull_desc: Vec<HullPt> = Vec::with_capacity(m + 1);
+        let mut interval_bounds = vec![(0.0_f64, 1.0_f64); m + 1];
+        let mut tie_bounds = vec![(0.0_f64, 1.0_f64); m];
+
+        for k in (0..=m).rev() {
+            if k < m {
+                // `l_hull` is currently `H_L(k + 1)`; unwind 1 step to get `H_L(k)`, while
+                // `r_hull_desc` is still `H_R(k + 1)` — exact inputs for `tie_bounds[k]`.
+                let _ = l_hull.pop();
+                let restore = undo_counts[k + 1];
+                for _ in 0..restore {
+                    if let Some(pt) = undo_pts.pop() {
+                        l_hull.push(pt);
+                    }
+                }
+                let p0_tie = lower_common_tangent_slope(&l_hull, &r_hull_desc, 1.0, 0.0);
+                let p1_tie = lower_common_tangent_slope(&l_hull, &r_hull_desc, 1.0, 1.0);
+                tie_bounds[k] = (p0_tie, p1_tie);
+            }
+
+            // Push `pts[k]` into `r_hull_desc` (decreasing `x` order) to form `H_R(k)`.
+            let p = pts[k];
+            while r_hull_desc.len() >= 2 {
+                let d = r_hull_desc[r_hull_desc.len() - 2];
+                let c = r_hull_desc[r_hull_desc.len() - 1];
+                if (c.y - p.y) * (d.x - c.x) >= (d.y - c.y) * (c.x - p.x) {
+                    let _ = r_hull_desc.pop();
+                } else {
+                    break;
+                }
+            }
+            r_hull_desc.push(p);
+
+            let p0_gap = lower_common_tangent_slope(&l_hull, &r_hull_desc, 1.0, 0.0);
+            let p1_gap = lower_common_tangent_slope(&l_hull, &r_hull_desc, 1.0, 1.0);
+            interval_bounds[k] = (p0_gap, p1_gap);
+        }
+
+        Self {
+            distinct_scores,
+            interval_bounds,
+            tie_bounds,
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, score: f64) -> (f64, f64) {
+        match self.distinct_scores.binary_search_by(|x| x.total_cmp(&score)) {
+            Ok(idx) => self.tie_bounds[idx],
+            Err(ins) => self.interval_bounds[ins],
+        }
+    }
+}
+
+/// Finds the right tangent vector `(dx, dy)` minimizing `(b.y + shift_y - a.y) / (b.x + shift_x - a.x)`
+/// over `r_hull_desc` (stored in strictly decreasing `x`) in `O(log |R|)` exact cross-products.
+#[inline]
+fn min_slope_vec_to_right(
+    a: HullPt,
+    r_hull_desc: &[HullPt],
+    shift_x: f64,
+    shift_y: f64,
+) -> (f64, f64) {
+    let n_r = r_hull_desc.len();
+    let mut lo = 0_usize;
+    let mut hi = n_r.saturating_sub(1);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let p1 = r_hull_desc[n_r - 1 - mid];
+        let p2 = r_hull_desc[n_r - 1 - (mid + 1)];
+        let x1 = p1.x + shift_x - a.x;
+        let y1 = p1.y + shift_y - a.y;
+        let x2 = p2.x + shift_x - a.x;
+        let y2 = p2.y + shift_y - a.y;
+        if y2 * x1 <= y1 * x2 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let best = r_hull_desc[n_r - 1 - lo];
+    (best.x + shift_x - a.x, best.y + shift_y - a.y)
+}
+
+/// Computes the exact slope of the lower common tangent between separated lower convex hulls
+/// `l_hull` (ascending `x`) and `r_hull_desc + (shift_x, shift_y)` (descending `x`).
+#[inline]
+fn lower_common_tangent_slope(
+    l_hull: &[HullPt],
+    r_hull_desc: &[HullPt],
+    shift_x: f64,
+    shift_y: f64,
+) -> f64 {
+    if l_hull.is_empty() || r_hull_desc.is_empty() {
+        return 0.0;
+    }
+    let n_l = l_hull.len();
+    let mut lo = 0_usize;
+    let mut hi = n_l - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let a = l_hull[mid];
+        let (s_dx, s_dy) = min_slope_vec_to_right(a, r_hull_desc, shift_x, shift_y);
+        if mid + 1 < n_l {
+            let next = l_hull[mid + 1];
+            if (next.y - a.y) * s_dx < s_dy * (next.x - a.x) {
+                lo = mid + 1;
+                continue;
+            }
+        }
+        if mid > 0 {
+            let prev = l_hull[mid - 1];
+            if (a.y - prev.y) * s_dx > s_dy * (a.x - prev.x) {
+                hi = mid - 1;
+                continue;
+            }
+        }
+        return (s_dy / s_dx.max(1e-12)).clamp(0.0, 1.0);
+    }
+    let (s_dx, s_dy) = min_slope_vec_to_right(l_hull[lo], r_hull_desc, shift_x, shift_y);
+    (s_dy / s_dx.max(1e-12)).clamp(0.0, 1.0)
+}
+
+#[derive(Deserialize)]
+struct VennAbersCalibratorRaw {
+    capacity: usize,
+    samples: VecDeque<(f64, bool)>,
+}
+
+/// Sliding-window Inductive Venn-Abers Predictor (`W = 256`, capped at `4,096`) with lazy
+/// `O(log W)` zero-allocation Vovk-Petej PAVA envelope lookup.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "VennAbersCalibratorRaw")]
 pub struct VennAbersCalibrator {
     capacity: usize,
     samples: VecDeque<(f64, bool)>,
+    #[serde(skip)]
+    cache: Arc<OnceLock<VennAbersCache>>,
+}
+
+impl From<VennAbersCalibratorRaw> for VennAbersCalibrator {
+    fn from(raw: VennAbersCalibratorRaw) -> Self {
+        let cap = raw.capacity.clamp(8, MAX_CALIBRATION_WINDOW);
+        let mut samples = VecDeque::with_capacity(cap.min(raw.samples.len()));
+        let skip = raw.samples.len().saturating_sub(cap);
+        for (s, y) in raw.samples.into_iter().skip(skip) {
+            samples.push_back((sanitize_score_f64(s), y));
+        }
+        Self {
+            capacity: cap,
+            samples,
+            cache: Arc::new(OnceLock::new()),
+        }
+    }
 }
 
 impl Default for VennAbersCalibrator {
@@ -125,13 +353,14 @@ impl Default for VennAbersCalibrator {
 }
 
 impl VennAbersCalibrator {
-    /// Creates an empty calibrator with sliding window size `capacity`.
+    /// Creates an empty calibrator with sliding window size `capacity` clamped to `[8, 4096]`.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
-        let cap = capacity.max(8);
+        let cap = capacity.clamp(8, MAX_CALIBRATION_WINDOW);
         Self {
             capacity: cap,
             samples: VecDeque::with_capacity(cap),
+            cache: Arc::new(OnceLock::new()),
         }
     }
 
@@ -154,10 +383,13 @@ impl VennAbersCalibrator {
             self.samples.pop_front();
         }
         self.samples.push_back((s, outcome));
+        // Invalidate lazy Vovk-Petej envelope cache in O(1); rebuilt once on next `predict()`.
+        self.cache = Arc::new(OnceLock::new());
     }
 
     /// Computes distribution-free Venn-Abers bounds `(p_0, p_1)`, minimax `p_cal`, and
-    /// epistemic uncertainty width `u_va = |p_1 - p_0|` for `raw_score`.
+    /// epistemic uncertainty width `u_va = |p_1 - p_0|` for `raw_score` in `O(log W)` time
+    /// with zero allocations once the lazy PAVA envelope is warm.
     #[must_use]
     pub fn predict(&self, raw_score: f64) -> VennAbersInterval {
         let s = sanitize_score_f64(raw_score);
@@ -169,31 +401,21 @@ impl VennAbersCalibrator {
             return VennAbersInterval::from_bounds(p0, p1);
         }
 
-        let n = self.samples.len();
-        let mut scores = Vec::with_capacity(n + 1);
-        let mut labels0 = Vec::with_capacity(n + 1);
-        let mut labels1 = Vec::with_capacity(n + 1);
-        for &(sc, y) in &self.samples {
-            scores.push(sc);
-            let yf = if y { 1.0 } else { 0.0 };
-            labels0.push(yf);
-            labels1.push(yf);
-        }
-        scores.push(s);
-        labels0.push(0.0);
-        labels1.push(1.0);
-
-        let fit0 = pava_isotonic(&scores, &labels0);
-        let fit1 = pava_isotonic(&scores, &labels1);
-        VennAbersInterval::from_bounds(fit0[n], fit1[n])
+        let cache = self
+            .cache
+            .get_or_init(|| VennAbersCache::build(&self.samples));
+        let (p0, p1) = cache.lookup(s);
+        VennAbersInterval::from_bounds(p0, p1)
     }
 
-    /// Returns `true` when either Shannon entropy (`>= 0.35`) or Venn-Abers interval width
-    /// (`>= 0.25`) indicates the System-1 decision should escalate to Tier 2 (`#20` I7).
+    /// Returns `true` when Shannon entropy (`>= 0.35`), Venn-Abers interval width (`>= 0.25`),
+    /// or any non-finite (`NaN`/`Inf`) uncertainty input requires fail-safe Tier-2 escalation (`#20` I7).
     #[must_use]
     pub fn should_escalate(interval: &VennAbersInterval, entropy_norm: f64) -> bool {
-        let h = sanitize_f64(entropy_norm);
-        h >= DEFAULT_ENTROPY_ESCALATION_THRESHOLD
+        if !entropy_norm.is_finite() || !interval.uncertainty_width.is_finite() {
+            return true;
+        }
+        entropy_norm >= DEFAULT_ENTROPY_ESCALATION_THRESHOLD
             || interval.uncertainty_width >= DEFAULT_VENN_ABERS_WIDTH_THRESHOLD
     }
 }
@@ -202,8 +424,21 @@ impl VennAbersCalibrator {
 // Conformal Risk Control (Split CRC + Online Conformal PID, #93 Upgrade #1)
 // ============================================================================
 
+#[derive(Deserialize)]
+struct ConformalRiskConfigRaw {
+    target_alpha: f64,
+    window_capacity: usize,
+    pid_eta: f64,
+    pid_ki: f64,
+    pid_ci: f64,
+    pid_decay: f64,
+    lambda_min: f64,
+    lambda_max: f64,
+}
+
 /// Configuration for [`ConformalRiskController`] (`arXiv:2208.02814` + `arXiv:2307.16895`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "ConformalRiskConfigRaw")]
 pub struct ConformalRiskConfig {
     /// Target expected false-alert risk ceiling `alpha in [0.005, 0.50]` (default `0.05`).
     pub target_alpha: f64,
@@ -221,6 +456,22 @@ pub struct ConformalRiskConfig {
     pub lambda_min: f64,
     /// Upper clamp `lambda_max` on alert threshold (default `0.99`).
     pub lambda_max: f64,
+}
+
+impl From<ConformalRiskConfigRaw> for ConformalRiskConfig {
+    fn from(raw: ConformalRiskConfigRaw) -> Self {
+        Self {
+            target_alpha: raw.target_alpha,
+            window_capacity: raw.window_capacity,
+            pid_eta: raw.pid_eta,
+            pid_ki: raw.pid_ki,
+            pid_ci: raw.pid_ci,
+            pid_decay: raw.pid_decay,
+            lambda_min: raw.lambda_min,
+            lambda_max: raw.lambda_max,
+        }
+        .sanitized()
+    }
 }
 
 impl Default for ConformalRiskConfig {
@@ -289,18 +540,31 @@ impl ConformalRiskConfig {
     }
 }
 
+#[derive(Deserialize)]
+struct ConformalRiskControllerRaw {
+    cfg: ConformalRiskConfig,
+    window: VecDeque<(f64, bool)>,
+    pid_lambda: f64,
+    split_lambda: f64,
+    integrator: f64,
+    recent_losses: VecDeque<f64>,
+    total_observed: u64,
+}
+
 /// Pure-safe-Rust **Split Conformal Risk Control** (`arXiv:2208.02814`) +
 /// **Online Conformal PID Controller** (`arXiv:2307.16895`) for finite-sample false-alert
 /// risk control over calibrated anomaly/finding scores in `[0, 1]`.
 ///
 /// - **Split CRC** finds the smallest threshold `lambda_hat in [lambda_min, lambda_max]` such that
 ///   `(n / (n + 1)) * R_hat_n(lambda) + 1 / (n + 1) <= alpha`, where `L_i(lambda) = 1[s_i >= lambda && y_i == 0]`
-///   is the bounded (`B = 1`) monotone false-alert loss, guaranteeing `E[L_{n+1}(lambda_hat)] <= alpha`.
+///   is the bounded (`B = 1`) monotone false-alert loss, guaranteeing `E[L_{n+1}(lambda_hat)] <= alpha`
+///   (and emitting a suppress-all sentinel `> 1.0` whenever `boundary >= lambda_max`).
 /// - **Online Conformal PID** updates
 ///   `I_{t+1} = rho * I_t + (l_t - alpha)` and
 ///   `lambda_{t+1} = clamp(lambda_t + eta * (l_t - alpha) + k_I * tanh(I_{t+1} / C_I), lambda_min, lambda_max)`
 ///   to maintain long-run false-alert rate near `alpha` under non-stationary WAF/target drift.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "ConformalRiskControllerRaw")]
 pub struct ConformalRiskController {
     cfg: ConformalRiskConfig,
     window: VecDeque<(f64, bool)>,
@@ -313,6 +577,50 @@ pub struct ConformalRiskController {
     /// Rolling window of realized online false-alert losses `l_t in {0.0, 1.0}`.
     recent_losses: VecDeque<f64>,
     total_observed: u64,
+}
+
+impl From<ConformalRiskControllerRaw> for ConformalRiskController {
+    fn from(raw: ConformalRiskControllerRaw) -> Self {
+        let cfg = raw.cfg.sanitized();
+        let cap = cfg.window_capacity;
+        let win_skip = raw.window.len().saturating_sub(cap);
+        let mut window = VecDeque::with_capacity(cap.min(raw.window.len()));
+        for (s, y) in raw.window.into_iter().skip(win_skip) {
+            window.push_back((sanitize_f64(s).clamp(0.0, 1.0), y));
+        }
+        let loss_skip = raw.recent_losses.len().saturating_sub(cap);
+        let mut recent_losses = VecDeque::with_capacity(cap.min(raw.recent_losses.len()));
+        for l in raw.recent_losses.into_iter().skip(loss_skip) {
+            recent_losses.push_back(sanitize_f64(l).clamp(0.0, 1.0));
+        }
+        let pid_lambda = if raw.pid_lambda.is_finite() {
+            raw.pid_lambda.clamp(cfg.lambda_min, cfg.lambda_max)
+        } else {
+            (1.0 - cfg.target_alpha).clamp(cfg.lambda_min, cfg.lambda_max)
+        };
+        let integrator = if raw.integrator.is_finite() {
+            raw.integrator.clamp(-100.0, 100.0)
+        } else {
+            0.0
+        };
+        let mut ctrl = Self {
+            cfg,
+            window,
+            pid_lambda,
+            split_lambda: if raw.split_lambda.is_finite() && raw.split_lambda > 1.0 {
+                SPLIT_CRC_SUPPRESS_ALL_LAMBDA
+            } else if raw.split_lambda.is_finite() {
+                raw.split_lambda.clamp(cfg.lambda_min, cfg.lambda_max)
+            } else {
+                cfg.lambda_max
+            },
+            integrator,
+            recent_losses,
+            total_observed: raw.total_observed,
+        };
+        ctrl.split_lambda = ctrl.recompute_split_crc();
+        ctrl
+    }
 }
 
 impl Default for ConformalRiskController {
@@ -370,11 +678,15 @@ impl ConformalRiskController {
 
     /// Active conservative decision threshold (`max(split_lambda, pid_lambda)` once Split CRC
     /// has sufficient sample support `(n + 1) * alpha >= 1`, otherwise `pid_lambda` clamped in
-    /// `[lambda_min, lambda_max]`).
+    /// `[lambda_min, lambda_max]`). Returns the suppress-all sentinel (`> 1.0`) when Split CRC
+    /// requires suppressing all alerts to preserve `E[L_{n+1}] <= alpha`.
     #[must_use]
     pub fn active_threshold(&self) -> f64 {
         let n = self.window.len();
         let split_feasible = ((n + 1) as f64) * self.cfg.target_alpha >= 1.0;
+        if split_feasible && self.split_lambda > 1.0 {
+            return self.split_lambda;
+        }
         let raw = if split_feasible {
             self.split_lambda.max(self.pid_lambda)
         } else {
@@ -408,7 +720,11 @@ impl ConformalRiskController {
         if self.window.is_empty() {
             return 0.0;
         }
-        let lam = sanitize_f64(lambda).clamp(0.0, 1.0);
+        let lam = if lambda.is_finite() {
+            lambda.max(0.0)
+        } else {
+            SPLIT_CRC_SUPPRESS_ALL_LAMBDA
+        };
         let fp = self.window.iter().filter(|&&(s, y)| !y && s >= lam).count();
         (fp as f64) / (self.window.len() as f64)
     }
@@ -433,8 +749,9 @@ impl ConformalRiskController {
         //    lambda_{t+1} = clamp(lambda_t + eta*(l_t - alpha) + k_I*tanh(I_{t+1}/C_I), lo, hi)
         let err = loss_t - self.cfg.target_alpha;
         self.integrator = (self.cfg.pid_decay * self.integrator + err).clamp(-100.0, 100.0);
+        let safe_ci = self.cfg.pid_ci.max(1e-6);
         let pid_delta =
-            self.cfg.pid_eta * err + self.cfg.pid_ki * (self.integrator / self.cfg.pid_ci).tanh();
+            self.cfg.pid_eta * err + self.cfg.pid_ki * (self.integrator / safe_ci).tanh();
         self.pid_lambda =
             (self.pid_lambda + pid_delta).clamp(self.cfg.lambda_min, self.cfg.lambda_max);
 
@@ -454,8 +771,10 @@ impl ConformalRiskController {
         loss_t
     }
 
-    /// Computes exact Split CRC (`arXiv:2208.02814`):
-    /// `lambda_hat = inf { lambda in [lambda_min, lambda_max] : (fp(lambda) + 1) / (n + 1) <= alpha }`.
+    /// Computes exact Split CRC (`arXiv:2208.02814`) in `O(W)` via quickselect:
+    /// `lambda_hat = inf { lambda in [lambda_min, lambda_max] : (fp(lambda) + 1) / (n + 1) <= alpha }`,
+    /// returning [`SPLIT_CRC_SUPPRESS_ALL_LAMBDA`] (`> 1.0`) when `boundary >= lambda_max` so
+    /// high-scoring negative bursts cannot bypass the finite-sample FDR guarantee.
     fn recompute_split_crc(&self) -> f64 {
         let n = self.window.len();
         if n == 0 {
@@ -477,17 +796,30 @@ impl ConformalRiskController {
         if neg_scores.len() <= max_fp_allowed {
             return self.cfg.lambda_min;
         }
-        // Sort descending so neg_scores[max_fp_allowed] is the largest negative score that
-        // MUST be excluded (lambda > neg_scores[max_fp_allowed]) to keep fp(lambda) <= max_fp_allowed.
-        neg_scores.sort_by(|a, b| b.total_cmp(a));
-        let boundary = neg_scores[max_fp_allowed];
+        // `select_nth_unstable_by` finds the (max_fp_allowed)-th largest negative score in O(W).
+        let (_, boundary_ref, _) =
+            neg_scores.select_nth_unstable_by(max_fp_allowed, |a, b| b.total_cmp(a));
+        let boundary = *boundary_ref;
         let eps = 1e-9_f64;
+        if boundary >= self.cfg.lambda_max || boundary + eps > self.cfg.lambda_max {
+            return SPLIT_CRC_SUPPRESS_ALL_LAMBDA;
+        }
         (boundary + eps).clamp(self.cfg.lambda_min, self.cfg.lambda_max)
     }
 }
 
+#[derive(Deserialize)]
+struct AutoDemotionGuardRaw {
+    min_samples: u64,
+    min_bss: f64,
+    max_ece: f64,
+    demoted_weight: f64,
+    demoted: bool,
+}
+
 /// Fail-safe self-demotion guard preventing poorly calibrated AI from hurting Tier-0 EV.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "AutoDemotionGuardRaw")]
 pub struct AutoDemotionGuard {
     /// Minimum labeled outcomes before demotion can trigger (default `64`).
     pub min_samples: u64,
@@ -499,6 +831,19 @@ pub struct AutoDemotionGuard {
     pub demoted_weight: f64,
     /// Active demotion state.
     pub demoted: bool,
+}
+
+impl From<AutoDemotionGuardRaw> for AutoDemotionGuard {
+    fn from(raw: AutoDemotionGuardRaw) -> Self {
+        Self {
+            min_samples: raw.min_samples,
+            min_bss: raw.min_bss,
+            max_ece: raw.max_ece,
+            demoted_weight: raw.demoted_weight,
+            demoted: raw.demoted,
+        }
+        .sanitized()
+    }
 }
 
 impl Default for AutoDemotionGuard {
@@ -520,11 +865,46 @@ impl AutoDemotionGuard {
         }
     }
 
+    /// Returns a sanitized copy with strictly bounded finite thresholds (`demoted_weight in [0, 1]`).
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            min_samples: self.min_samples.clamp(1, 1_000_000),
+            min_bss: if self.min_bss.is_finite() {
+                self.min_bss.clamp(-1.0, 0.99)
+            } else {
+                -0.05
+            },
+            max_ece: if self.max_ece.is_finite() {
+                self.max_ece.clamp(0.01, 1.0)
+            } else {
+                0.15
+            },
+            demoted_weight: if self.demoted_weight.is_finite() {
+                self.demoted_weight.clamp(0.0, 1.0)
+            } else {
+                0.25
+            },
+            demoted: self.demoted,
+        }
+    }
+
     /// Evaluates current calibration telemetry and updates demotion state with recovery hysteresis.
     ///
     /// Fails closed (triggers demotion) on non-finite `bss` or `ece` once `sample_count >= min_samples`.
     pub fn evaluate(&mut self, sample_count: u64, bss: f64, ece: f64) -> bool {
-        if sample_count < self.min_samples {
+        let min_samples = self.min_samples.max(1);
+        let min_bss = if self.min_bss.is_finite() {
+            self.min_bss.clamp(-1.0, 0.99)
+        } else {
+            -0.05
+        };
+        let max_ece = if self.max_ece.is_finite() {
+            self.max_ece.clamp(0.01, 1.0)
+        } else {
+            0.15
+        };
+        if sample_count < min_samples {
             self.demoted = false;
             return false;
         }
@@ -532,7 +912,7 @@ impl AutoDemotionGuard {
             self.demoted = true;
             return true;
         }
-        if bss < self.min_bss || ece > self.max_ece {
+        if bss < min_bss || ece > max_ece {
             self.demoted = true;
         } else if self.demoted && bss >= 0.0 && ece <= 0.10 {
             // Hysteresis prevents flapping right on the boundary.
@@ -541,11 +921,16 @@ impl AutoDemotionGuard {
         self.demoted
     }
 
-    /// Returns `0.25` while demoted, otherwise `1.0`.
+    /// Returns sanitized `demoted_weight` (`0.25` default, strictly in `[0.0, 1.0]`) while demoted,
+    /// otherwise `1.0`.
     #[must_use]
     pub const fn effective_ai_weight(&self) -> f64 {
         if self.demoted {
-            self.demoted_weight
+            if self.demoted_weight.is_finite() {
+                self.demoted_weight.clamp(0.0, 1.0)
+            } else {
+                0.25
+            }
         } else {
             1.0
         }
@@ -559,9 +944,24 @@ struct CalibrationSample {
     tier_used: u8,
 }
 
-/// Continuous online calibration, Conformal Risk Control, shadow uplift, and TTFVB scorecard (`#20` I7).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CalibrationScorecard {
+#[derive(Debug, Clone, Copy)]
+struct SortedEceEntry {
+    pred_prob: f64,
+    seq: u64,
+    outcome: bool,
+}
+
+impl SortedEceEntry {
+    #[inline]
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        self.pred_prob
+            .total_cmp(&other.pred_prob)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+#[derive(Deserialize)]
+struct CalibrationScorecardRaw {
     window_capacity: usize,
     samples: VecDeque<CalibrationSample>,
     total_samples: u64,
@@ -578,6 +978,84 @@ pub struct CalibrationScorecard {
     conformal: ConformalRiskController,
 }
 
+/// Continuous online calibration, Conformal Risk Control, shadow uplift, and TTFVB scorecard (`#20` I7).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "CalibrationScorecardRaw")]
+pub struct CalibrationScorecard {
+    window_capacity: usize,
+    samples: VecDeque<CalibrationSample>,
+    total_samples: u64,
+    ttfvb_secs: VecDeque<f64>,
+    fp_total: u64,
+    fp_rejected: u64,
+    exploit_reward_sum: f64,
+    exploit_count: u64,
+    explore_reward_sum: f64,
+    explore_count: u64,
+    pod_hours_saved: f64,
+    guard: AutoDemotionGuard,
+    #[serde(default)]
+    conformal: ConformalRiskController,
+    /// Per-window insertion sequence matching `samples` 1:1 (rebuilt on deserialize).
+    #[serde(skip)]
+    sample_seqs: VecDeque<u64>,
+    /// Incrementally maintained sorted view `(pred_prob, seq, outcome)` eliminating `O(W log W)`
+    /// per-sample sorting inside `record_prediction`.
+    #[serde(skip)]
+    sorted_samples: Vec<SortedEceEntry>,
+    #[serde(skip)]
+    next_seq: u64,
+}
+
+impl From<CalibrationScorecardRaw> for CalibrationScorecard {
+    fn from(raw: CalibrationScorecardRaw) -> Self {
+        let cap = raw.window_capacity.clamp(64, MAX_CALIBRATION_WINDOW);
+        let sample_skip = raw.samples.len().saturating_sub(cap);
+        let keep_len = cap.min(raw.samples.len());
+        let mut samples = VecDeque::with_capacity(keep_len);
+        let mut sample_seqs = VecDeque::with_capacity(keep_len);
+        let mut sorted_samples = Vec::with_capacity(keep_len);
+        let mut seq = 0_u64;
+        for mut s in raw.samples.into_iter().skip(sample_skip) {
+            s.pred_prob = sanitize_f64(s.pred_prob).clamp(0.0, 1.0);
+            samples.push_back(s);
+            sample_seqs.push_back(seq);
+            sorted_samples.push(SortedEceEntry {
+                pred_prob: s.pred_prob,
+                seq,
+                outcome: s.outcome,
+            });
+            seq = seq.saturating_add(1);
+        }
+        sorted_samples.sort_by(SortedEceEntry::cmp_key);
+        let ttfvb_skip = raw.ttfvb_secs.len().saturating_sub(128);
+        let mut ttfvb_secs = VecDeque::with_capacity(128.min(raw.ttfvb_secs.len()));
+        for t in raw.ttfvb_secs.into_iter().skip(ttfvb_skip) {
+            if t.is_finite() && t >= 0.0 {
+                ttfvb_secs.push_back(t);
+            }
+        }
+        Self {
+            window_capacity: cap,
+            samples,
+            total_samples: raw.total_samples,
+            ttfvb_secs,
+            fp_total: raw.fp_total,
+            fp_rejected: raw.fp_rejected,
+            exploit_reward_sum: sanitize_f64(raw.exploit_reward_sum).max(0.0),
+            exploit_count: raw.exploit_count,
+            explore_reward_sum: sanitize_f64(raw.explore_reward_sum).max(0.0),
+            explore_count: raw.explore_count,
+            pod_hours_saved: sanitize_f64(raw.pod_hours_saved).max(0.0),
+            guard: raw.guard.sanitized(),
+            conformal: raw.conformal,
+            sample_seqs,
+            sorted_samples,
+            next_seq: seq,
+        }
+    }
+}
+
 impl Default for CalibrationScorecard {
     fn default() -> Self {
         Self::new(DEFAULT_SCORECARD_WINDOW)
@@ -585,11 +1063,11 @@ impl Default for CalibrationScorecard {
 }
 
 impl CalibrationScorecard {
-    /// Creates a fresh [`CalibrationScorecard`] with sliding window `window_capacity` (`>= 64` so
-    /// [`AutoDemotionGuard`] is always reachable).
+    /// Creates a fresh [`CalibrationScorecard`] with sliding window `window_capacity` clamped to
+    /// `[64, 4096]` so [`AutoDemotionGuard`] is always reachable while bounding memory.
     #[must_use]
     pub fn new(window_capacity: usize) -> Self {
-        let cap = window_capacity.max(64);
+        let cap = window_capacity.clamp(64, MAX_CALIBRATION_WINDOW);
         Self {
             window_capacity: cap,
             samples: VecDeque::with_capacity(cap),
@@ -604,6 +1082,9 @@ impl CalibrationScorecard {
             pod_hours_saved: 0.0,
             guard: AutoDemotionGuard::new(),
             conformal: ConformalRiskController::default(),
+            sample_seqs: VecDeque::with_capacity(cap),
+            sorted_samples: Vec::with_capacity(cap),
+            next_seq: 0,
         }
     }
 
@@ -619,17 +1100,48 @@ impl CalibrationScorecard {
     }
 
     /// Records a calibrated prediction `(pred_prob, outcome, tier_used)`, updates
-    /// [`ConformalRiskController`], and re-evaluates [`AutoDemotionGuard`].
+    /// [`ConformalRiskController`], maintains the sorted ECE order incrementally without
+    /// per-sample `O(W log W)` sorts, and re-evaluates [`AutoDemotionGuard`].
     pub fn record_prediction(&mut self, pred_prob: f64, outcome: bool, tier_used: u8) {
         let p = sanitize_f64(pred_prob).clamp(0.0, 1.0);
         if self.samples.len() >= self.window_capacity {
-            self.samples.pop_front();
+            if let (Some(old_sample), Some(old_seq)) =
+                (self.samples.pop_front(), self.sample_seqs.pop_front())
+            {
+                let old_key = SortedEceEntry {
+                    pred_prob: old_sample.pred_prob,
+                    seq: old_seq,
+                    outcome: old_sample.outcome,
+                };
+                if let Ok(pos) = self
+                    .sorted_samples
+                    .binary_search_by(|e| e.cmp_key(&old_key))
+                {
+                    self.sorted_samples.remove(pos);
+                }
+            }
         }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
         self.samples.push_back(CalibrationSample {
             pred_prob: p,
             outcome,
             tier_used,
         });
+        self.sample_seqs.push_back(seq);
+        let new_entry = SortedEceEntry {
+            pred_prob: p,
+            seq,
+            outcome,
+        };
+        let ins_pos = match self
+            .sorted_samples
+            .binary_search_by(|e| e.cmp_key(&new_entry))
+        {
+            Ok(i) | Err(i) => i,
+        };
+        self.sorted_samples.insert(ins_pos, new_entry);
+
         self.total_samples = self.total_samples.saturating_add(1);
         let _ = self.conformal.observe(p, outcome);
         let (_, bss, ece) = self.compute_brier_and_ece();
@@ -717,27 +1229,50 @@ impl CalibrationScorecard {
             0.0
         };
 
-        // 10-bin equal-mass adaptive ECE.
-        let mut sorted: Vec<(f64, f64)> = self
-            .samples
-            .iter()
-            .map(|s| (s.pred_prob, if s.outcome { 1.0 } else { 0.0 }))
-            .collect();
-        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-
+        // 10-bin equal-mass adaptive ECE in O(W) with zero heap allocation using the
+        // incrementally maintained `sorted_samples` order (identical to stable sort by pred_prob).
         let num_bins = 10_usize.min(n);
         let mut ece = 0.0_f64;
-        for bin in 0..num_bins {
-            let start = (bin * n) / num_bins;
-            let end = ((bin + 1) * n) / num_bins;
-            if start >= end {
-                continue;
+        if self.sorted_samples.len() == n {
+            for bin in 0..num_bins {
+                let start = (bin * n) / num_bins;
+                let end = ((bin + 1) * n) / num_bins;
+                if start >= end {
+                    continue;
+                }
+                let slice = &self.sorted_samples[start..end];
+                let m = slice.len() as f64;
+                let mut sum_p = 0.0_f64;
+                let mut sum_y = 0.0_f64;
+                for entry in slice {
+                    sum_p += entry.pred_prob;
+                    if entry.outcome {
+                        sum_y += 1.0;
+                    }
+                }
+                let avg_conf = sum_p / m;
+                let avg_acc = sum_y / m;
+                ece += (m / nf) * (avg_conf - avg_acc).abs();
             }
-            let slice = &sorted[start..end];
-            let m = slice.len() as f64;
-            let avg_conf = slice.iter().map(|&(p, _)| p).sum::<f64>() / m;
-            let avg_acc = slice.iter().map(|&(_, y)| y).sum::<f64>() / m;
-            ece += (m / nf) * (avg_conf - avg_acc).abs();
+        } else {
+            let mut sorted: Vec<(f64, f64)> = self
+                .samples
+                .iter()
+                .map(|s| (s.pred_prob, if s.outcome { 1.0 } else { 0.0 }))
+                .collect();
+            sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for bin in 0..num_bins {
+                let start = (bin * n) / num_bins;
+                let end = ((bin + 1) * n) / num_bins;
+                if start >= end {
+                    continue;
+                }
+                let slice = &sorted[start..end];
+                let m = slice.len() as f64;
+                let avg_conf = slice.iter().map(|&(p, _)| p).sum::<f64>() / m;
+                let avg_acc = slice.iter().map(|&(_, y)| y).sum::<f64>() / m;
+                ece += (m / nf) * (avg_conf - avg_acc).abs();
+            }
         }
 
         (brier, bss, ece.clamp(0.0, 1.0))
@@ -817,7 +1352,11 @@ fn sanitize_f64(x: f64) -> f64 {
 #[inline]
 fn sanitize_score_f64(x: f64) -> f64 {
     if x.is_finite() {
-        x
+        if x == 0.0 {
+            0.0
+        } else {
+            x
+        }
     } else if x.is_nan() {
         0.0
     } else if x.is_sign_positive() {
@@ -1006,5 +1545,175 @@ mod tests {
         assert!((m2.fp_rejection_rate - 0.5).abs() < 1e-9);
         assert!((m2.shadow_uplift_ratio - 2.0).abs() < 1e-9);
         assert!((m2.pod_hours_saved - 0.5).abs() < 1e-9);
+    }
+
+    fn brute_force_venn_abers(samples: &[(f64, bool)], query: f64) -> VennAbersInterval {
+        let s = sanitize_score_f64(query);
+        let n = samples.len();
+        let mut scores = Vec::with_capacity(n + 1);
+        let mut labels0 = Vec::with_capacity(n + 1);
+        let mut labels1 = Vec::with_capacity(n + 1);
+        for &(sc, y) in samples {
+            scores.push(sanitize_score_f64(sc));
+            let yf = if y { 1.0 } else { 0.0 };
+            labels0.push(yf);
+            labels1.push(yf);
+        }
+        scores.push(s);
+        labels0.push(0.0);
+        labels1.push(1.0);
+        let fit0 = pava_isotonic(&scores, &labels0);
+        let fit1 = pava_isotonic(&scores, &labels1);
+        VennAbersInterval::from_bounds(fit0[n], fit1[n])
+    }
+
+    proptest! {
+        #[test]
+        fn fast_venn_abers_matches_brute_force_pava_with_ties_and_edges(
+            // Use discrete quarter-steps so exact ties occur frequently alongside distinct values!
+            raw_pairs in prop::collection::vec((-12_i32..=12_i32, any::<bool>()), 4..60),
+            raw_queries in prop::collection::vec(-14_i32..=14_i32, 1..12)
+        ) {
+            let pairs: Vec<(f64, bool)> = raw_pairs
+                .iter()
+                .map(|&(k, y)| (f64::from(k) * 0.25, y))
+                .collect();
+            let mut va = VennAbersCalibrator::new(256);
+            for &(s, y) in &pairs {
+                va.observe(s, y);
+            }
+            for &qk in &raw_queries {
+                let q = f64::from(qk) * 0.25;
+                let fast = va.predict(q);
+                let exact = brute_force_venn_abers(&pairs, q);
+                prop_assert!(
+                    (fast.p0 - exact.p0).abs() < 1e-11,
+                    "p0 mismatch at q={q}: fast={} exact={}",
+                    fast.p0,
+                    exact.p0
+                );
+                prop_assert!(
+                    (fast.p1 - exact.p1).abs() < 1e-11,
+                    "p1 mismatch at q={q}: fast={} exact={}",
+                    fast.p1,
+                    exact.p1
+                );
+                prop_assert!((fast.p_cal - exact.p_cal).abs() < 1e-11);
+            }
+        }
+    }
+
+    #[test]
+    fn venn_abers_nan_escalates_capacity_clamps_and_crc_deser_and_suppress_all_sentinel() {
+        // #273 #33: VennAbersCalibrator::should_escalate fails closed on NaN/Inf.
+        let tight = VennAbersInterval::from_bounds(0.45, 0.55);
+        assert!(VennAbersCalibrator::should_escalate(&tight, f64::NAN));
+        assert!(VennAbersCalibrator::should_escalate(&tight, f64::INFINITY));
+        assert!(VennAbersCalibrator::should_escalate(
+            &tight,
+            f64::NEG_INFINITY
+        ));
+        let mut bad_iv = tight;
+        bad_iv.uncertainty_width = f64::NAN;
+        assert!(VennAbersCalibrator::should_escalate(&bad_iv, 0.0));
+
+        // #275 #15: upper capacity caps enforced on construction & deserialization.
+        let va_capped = VennAbersCalibrator::new(usize::MAX);
+        assert_eq!(va_capped.capacity, MAX_CALIBRATION_WINDOW);
+        let sc_capped = CalibrationScorecard::new(usize::MAX);
+        assert_eq!(sc_capped.window_capacity, MAX_CALIBRATION_WINDOW);
+
+        // #273 #33: Split CRC emits suppress-all sentinel (> 1.0) when negatives score >= lambda_max.
+        let mut crc = ConformalRiskController::new(ConformalRiskConfig {
+            target_alpha: 0.05,
+            window_capacity: 64,
+            lambda_max: 0.99,
+            ..ConformalRiskConfig::default()
+        });
+        for _ in 0..40 {
+            let _ = crc.observe(0.995, false);
+        }
+        assert!(crc.split_crc_threshold() > 1.0);
+        assert!(crc.active_threshold() > 1.0);
+        assert!(!crc.should_alert(0.995));
+        assert!(!crc.should_alert(1.0));
+        assert_eq!(crc.window_risk_at(crc.split_crc_threshold()), 0.0);
+
+        // #273 #33: Deserializing corrupted ConformalRiskConfig / Controller (lambda_min > lambda_max,
+        // pid_ci == 0.0) sanitizes cleanly and never panics in `.clamp()` or produces NaN!
+        let bad_cfg_json = r#"{
+            "target_alpha": 99.0,
+            "window_capacity": 9999999,
+            "pid_eta": -5.0,
+            "pid_ki": 2.0,
+            "pid_ci": 0.0,
+            "pid_decay": 0.0,
+            "lambda_min": 0.95,
+            "lambda_max": 0.10
+        }"#;
+        let sanitized_cfg: ConformalRiskConfig =
+            serde_json::from_str(bad_cfg_json).expect("sanitized cfg deser");
+        assert!(sanitized_cfg.lambda_min < sanitized_cfg.lambda_max);
+        assert!(sanitized_cfg.pid_ci >= 0.05);
+        assert!(sanitized_cfg.window_capacity <= MAX_CALIBRATION_WINDOW);
+
+        let bad_ctrl_json = serde_json::json!({
+            "cfg": {
+                "target_alpha": 0.05,
+                "window_capacity": 32,
+                "pid_eta": 0.05,
+                "pid_ki": 0.02,
+                "pid_ci": 0.0,
+                "pid_decay": 0.95,
+                "lambda_min": 0.90,
+                "lambda_max": 0.20
+            },
+            "window": [[0.995, false], [0.995, false]],
+            "pid_lambda": 5.0,
+            "split_lambda": 0.5,
+            "integrator": 1e9,
+            "recent_losses": [1.0, 0.0],
+            "total_observed": 2
+        });
+        let mut restored: ConformalRiskController =
+            serde_json::from_value(bad_ctrl_json).expect("sanitized ctrl deser");
+        let l = restored.observe(0.95, false);
+        assert!(l.is_finite());
+        assert!(restored.online_pid_threshold().is_finite());
+        assert!(restored.active_threshold().is_finite());
+
+        // VennAbers serde roundtrip rebuilds cache lazily and matches pre-serialization predictions.
+        let mut va = VennAbersCalibrator::new(32);
+        for i in 0..16 {
+            va.observe((i as f64) * 0.2 - 1.5, i >= 8);
+        }
+        let before = va.predict(0.0);
+        let ser = serde_json::to_string(&va).expect("va ser");
+        let de: VennAbersCalibrator = serde_json::from_str(&ser).expect("va deser");
+        let after = de.predict(0.0);
+        assert!((before.p0 - after.p0).abs() < 1e-12);
+        assert!((before.p1 - after.p1).abs() < 1e-12);
+
+        // Scorecard serde roundtrip sanitizes capacity, AutoDemotionGuard, and sorted ECE parity.
+        let bad_guard_json = r#"{"min_samples":0,"min_bss":-99.0,"max_ece":99.0,"demoted_weight":-5.0,"demoted":true}"#;
+        let sanitized_guard: AutoDemotionGuard =
+            serde_json::from_str(bad_guard_json).expect("deser bad guard");
+        assert!(sanitized_guard.min_samples >= 1);
+        assert!((0.0..=1.0).contains(&sanitized_guard.demoted_weight));
+        assert!((0.0..=1.0).contains(&sanitized_guard.effective_ai_weight()));
+
+        let mut sc_perf = CalibrationScorecard::new(64);
+        for i in 0..160_u32 {
+            let p = ((i * 37) % 101) as f64 / 100.0;
+            sc_perf.record_prediction(p, i % 3 == 0, 1);
+        }
+        let (b1, bss1, ece1) = sc_perf.compute_brier_and_ece();
+        let sc_ser = serde_json::to_string(&sc_perf).expect("sc ser");
+        let sc_de: CalibrationScorecard = serde_json::from_str(&sc_ser).expect("sc deser");
+        assert_eq!(sc_de.window_capacity, 64);
+        let (b2, bss2, ece2) = sc_de.compute_brier_and_ece();
+        assert!((b1 - b2).abs() < 1e-12);
+        assert!((bss1 - bss2).abs() < 1e-12);
+        assert!((ece1 - ece2).abs() < 1e-12);
     }
 }

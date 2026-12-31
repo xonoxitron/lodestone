@@ -696,30 +696,69 @@ fn tokenize_graphql_sdl(cleaned: &str) -> Vec<GqlTok> {
     tokens
 }
 
-fn skip_balanced_group(tokens: &[GqlTok], start: usize, open: &GqlTok, close: &GqlTok) -> usize {
-    let mut depth = 0_usize;
-    let mut i = start;
-    while i < tokens.len() {
-        if &tokens[i] == open {
-            depth += 1;
-        } else if &tokens[i] == close {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return i + 1;
+fn build_bracket_jump_table(tokens: &[GqlTok]) -> Vec<usize> {
+    let n = tokens.len();
+    let mut jump = vec![n; n];
+    let mut brace_stack = Vec::new();
+    let mut paren_stack = Vec::new();
+    let mut bracket_stack = Vec::new();
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok {
+            GqlTok::LBrace => brace_stack.push(idx),
+            GqlTok::RBrace => {
+                if let Some(open) = brace_stack.pop() {
+                    jump[open] = idx + 1;
+                }
             }
+            GqlTok::LParen => paren_stack.push(idx),
+            GqlTok::RParen => {
+                if let Some(open) = paren_stack.pop() {
+                    jump[open] = idx + 1;
+                }
+            }
+            GqlTok::LBracket => bracket_stack.push(idx),
+            GqlTok::RBracket => {
+                if let Some(open) = bracket_stack.pop() {
+                    jump[open] = idx + 1;
+                }
+            }
+            _ => {}
         }
-        i += 1;
     }
-    tokens.len()
+
+    jump
 }
 
-fn find_block_brace_open(tokens: &[GqlTok], mut i: usize) -> Option<usize> {
-    while i < tokens.len() {
-        match &tokens[i] {
+fn balanced_group_inner_range(
+    tokens: &[GqlTok],
+    jump: &[usize],
+    open: usize,
+    limit: usize,
+    close_tok: &GqlTok,
+) -> (usize, usize, usize) {
+    let bound = limit.min(tokens.len());
+    let raw_close = jump.get(open).copied().unwrap_or(bound);
+    let close = raw_close.min(bound);
+    let inner_start = open.saturating_add(1).min(bound);
+    let inner_end = if raw_close <= bound
+        && close > inner_start
+        && tokens.get(close - 1) == Some(close_tok)
+    {
+        close - 1
+    } else {
+        close.max(inner_start)
+    };
+    (inner_start, inner_end, close.max(inner_start))
+}
+
+fn find_block_brace_open(tokens: &[GqlTok], jump: &[usize], mut i: usize) -> Option<usize> {
+    let n = tokens.len();
+    while i < n {
+        match tokens.get(i)? {
             GqlTok::LBrace => return Some(i),
-            GqlTok::LParen => i = skip_balanced_group(tokens, i, &GqlTok::LParen, &GqlTok::RParen),
-            GqlTok::LBracket => {
-                i = skip_balanced_group(tokens, i, &GqlTok::LBracket, &GqlTok::RBracket)
+            GqlTok::LParen | GqlTok::LBracket => {
+                i = jump.get(i).copied().unwrap_or(n).min(n).max(i + 1);
             }
             GqlTok::Ident(s)
                 if matches!(
@@ -746,6 +785,7 @@ fn find_block_brace_open(tokens: &[GqlTok], mut i: usize) -> Option<usize> {
 fn parse_graphql_sdl(sdl: &str) -> ParsedGraphQlSchema {
     let cleaned = strip_graphql_comments_and_descriptions(sdl);
     let tokens = tokenize_graphql_sdl(&cleaned);
+    let jump = build_bracket_jump_table(&tokens);
 
     let mut query_type = "Query".to_owned();
     let mut mutation_type = "Mutation".to_owned();
@@ -753,14 +793,23 @@ fn parse_graphql_sdl(sdl: &str) -> ParsedGraphQlSchema {
     // Pass 1: discover custom root type names from `schema { query: ... mutation: ... }` blocks.
     let mut i = 0_usize;
     while i < tokens.len() {
-        if matches!(&tokens[i], GqlTok::Ident(s) if s == "schema") {
-            if let Some(open) = find_block_brace_open(&tokens, i + 1) {
-                let close = skip_balanced_group(&tokens, open, &GqlTok::LBrace, &GqlTok::RBrace);
-                let block = &tokens[open + 1..close.saturating_sub(1).min(tokens.len())];
+        if matches!(tokens.get(i), Some(GqlTok::Ident(s)) if s == "schema") {
+            if let Some(open) = find_block_brace_open(&tokens, &jump, i + 1) {
+                let (inner_start, inner_end, close) = balanced_group_inner_range(
+                    &tokens,
+                    &jump,
+                    open,
+                    tokens.len(),
+                    &GqlTok::RBrace,
+                );
+                let block = tokens.get(inner_start..inner_end).unwrap_or(&[]);
                 let mut j = 0_usize;
                 while j + 2 < block.len() {
-                    if let (GqlTok::Ident(k), GqlTok::Colon, GqlTok::Ident(v)) =
-                        (&block[j], &block[j + 1], &block[j + 2])
+                    if let (
+                        Some(GqlTok::Ident(k)),
+                        Some(GqlTok::Colon),
+                        Some(GqlTok::Ident(v)),
+                    ) = (block.get(j), block.get(j + 1), block.get(j + 2))
                     {
                         if k == "query" {
                             query_type.clone_from(v);
@@ -772,7 +821,7 @@ fn parse_graphql_sdl(sdl: &str) -> ParsedGraphQlSchema {
                         j += 1;
                     }
                 }
-                i = close;
+                i = close.max(open + 1);
                 continue;
             }
         }
@@ -780,16 +829,16 @@ fn parse_graphql_sdl(sdl: &str) -> ParsedGraphQlSchema {
     }
 
     // Pass 2: parse all `type <Name> ... { ... }` and `extend type <Name> ... { ... }` blocks
-    // with balanced brace/paren skipping so nested default objects `{ active: true }` and
-    // directives `@deprecated(reason: "...")` never truncate subsequent fields.
+    // with O(1) precomputed matching-brace/paren jumps so nested default objects `{ active: true }`
+    // and directives `@deprecated(reason: "...")` never truncate subsequent fields or degrade to O(N^2).
     let mut parsed = ParsedGraphQlSchema::default();
     i = 0;
     while i < tokens.len() {
-        let type_idx = if matches!(&tokens[i], GqlTok::Ident(s) if s == "extend")
+        let type_idx = if matches!(tokens.get(i), Some(GqlTok::Ident(s)) if s == "extend")
             && matches!(tokens.get(i + 1), Some(GqlTok::Ident(s)) if s == "type")
         {
             Some(i + 1)
-        } else if matches!(&tokens[i], GqlTok::Ident(s) if s == "type") {
+        } else if matches!(tokens.get(i), Some(GqlTok::Ident(s)) if s == "type") {
             Some(i)
         } else {
             None
@@ -797,22 +846,32 @@ fn parse_graphql_sdl(sdl: &str) -> ParsedGraphQlSchema {
 
         if let Some(t_idx) = type_idx {
             if let Some(GqlTok::Ident(type_name)) = tokens.get(t_idx + 1) {
-                if let Some(open) = find_block_brace_open(&tokens, t_idx + 2) {
-                    let close =
-                        skip_balanced_group(&tokens, open, &GqlTok::LBrace, &GqlTok::RBrace);
-                    let body_end = close.saturating_sub(1).min(tokens.len());
+                if let Some(open) = find_block_brace_open(&tokens, &jump, t_idx + 2) {
+                    let (inner_start, inner_end, close) = balanced_group_inner_range(
+                        &tokens,
+                        &jump,
+                        open,
+                        tokens.len(),
+                        &GqlTok::RBrace,
+                    );
                     if type_name == &query_type {
                         parse_graphql_fields_tokens(
-                            &tokens[open + 1..body_end],
+                            &tokens,
+                            &jump,
+                            inner_start,
+                            inner_end,
                             &mut parsed.queries,
                         );
                     } else if type_name == &mutation_type {
                         parse_graphql_fields_tokens(
-                            &tokens[open + 1..body_end],
+                            &tokens,
+                            &jump,
+                            inner_start,
+                            inner_end,
                             &mut parsed.mutations,
                         );
                     }
-                    i = close;
+                    i = close.max(open + 1);
                     continue;
                 }
             }
@@ -823,96 +882,121 @@ fn parse_graphql_sdl(sdl: &str) -> ParsedGraphQlSchema {
     parsed
 }
 
-fn parse_graphql_fields_tokens(body: &[GqlTok], out: &mut BTreeMap<String, BTreeSet<String>>) {
-    let mut i = 0_usize;
-    while i < body.len() {
-        let GqlTok::Ident(field_name) = &body[i] else {
+fn parse_graphql_fields_tokens(
+    tokens: &[GqlTok],
+    jump: &[usize],
+    start: usize,
+    end: usize,
+    out: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    let limit = end.min(tokens.len());
+    let mut i = start.min(limit);
+    while i < limit {
+        let Some(GqlTok::Ident(field_name)) = tokens.get(i) else {
             i += 1;
             continue;
         };
         let mut cursor = i + 1;
-        let mut arg_slice: Option<&[GqlTok]> = None;
-        if matches!(body.get(cursor), Some(GqlTok::LParen)) {
-            let close_paren = skip_balanced_group(body, cursor, &GqlTok::LParen, &GqlTok::RParen);
-            let inner_end = close_paren.saturating_sub(1).min(body.len());
-            arg_slice = Some(&body[cursor + 1..inner_end]);
-            cursor = close_paren;
+        let mut arg_range: Option<(usize, usize)> = None;
+        if cursor < limit && matches!(tokens.get(cursor), Some(GqlTok::LParen)) {
+            let (a_start, a_end, close_paren) =
+                balanced_group_inner_range(tokens, jump, cursor, limit, &GqlTok::RParen);
+            arg_range = Some((a_start, a_end));
+            cursor = close_paren.max(cursor + 1);
         }
-        if !matches!(body.get(cursor), Some(GqlTok::Colon)) {
+        if cursor >= limit || !matches!(tokens.get(cursor), Some(GqlTok::Colon)) {
             i += 1;
             continue;
         }
 
         let entry = out.entry(field_name.clone()).or_default();
-        if let Some(args) = arg_slice {
-            parse_graphql_args_tokens(args, entry);
+        if let Some((a_start, a_end)) = arg_range {
+            parse_graphql_args_tokens(tokens, jump, a_start, a_end, entry);
         }
 
         // Advance past `: ReturnType` (including `[Type!]!`) and any trailing `@directive(...)`.
-        cursor += 1;
-        cursor = skip_graphql_type_ref(body, cursor);
-        while matches!(body.get(cursor), Some(GqlTok::At)) {
+        cursor = (cursor + 1).min(limit);
+        cursor = skip_graphql_type_ref(tokens, jump, cursor, limit);
+        while cursor < limit && matches!(tokens.get(cursor), Some(GqlTok::At)) {
             cursor += 1;
-            if matches!(body.get(cursor), Some(GqlTok::Ident(_))) {
+            if cursor < limit && matches!(tokens.get(cursor), Some(GqlTok::Ident(_))) {
                 cursor += 1;
             }
-            if matches!(body.get(cursor), Some(GqlTok::LParen)) {
-                cursor = skip_balanced_group(body, cursor, &GqlTok::LParen, &GqlTok::RParen);
+            if cursor < limit && matches!(tokens.get(cursor), Some(GqlTok::LParen)) {
+                cursor = jump.get(cursor).copied().unwrap_or(limit).min(limit).max(cursor + 1);
             }
         }
-        i = cursor;
+        i = cursor.max(i + 1);
     }
 }
 
-fn parse_graphql_args_tokens(args: &[GqlTok], out: &mut BTreeSet<String>) {
-    let mut i = 0_usize;
-    while i < args.len() {
-        if let (Some(GqlTok::Ident(arg_name)), Some(GqlTok::Colon)) = (args.get(i), args.get(i + 1))
-        {
-            out.insert(arg_name.clone());
-            let mut cursor = skip_graphql_type_ref(args, i + 2);
-            // Skip optional `= defaultValue` (including nested `{ ... }` or `[ ... ]` literals).
-            if matches!(args.get(cursor), Some(GqlTok::Equals)) {
-                cursor += 1;
-                cursor = skip_graphql_value(args, cursor);
-            }
-            // Skip optional `@directive(...)` on the argument.
-            while matches!(args.get(cursor), Some(GqlTok::At)) {
-                cursor += 1;
-                if matches!(args.get(cursor), Some(GqlTok::Ident(_))) {
+fn parse_graphql_args_tokens(
+    tokens: &[GqlTok],
+    jump: &[usize],
+    start: usize,
+    end: usize,
+    out: &mut BTreeSet<String>,
+) {
+    let limit = end.min(tokens.len());
+    let mut i = start.min(limit);
+    while i < limit {
+        if i + 1 < limit {
+            if let (Some(GqlTok::Ident(arg_name)), Some(GqlTok::Colon)) =
+                (tokens.get(i), tokens.get(i + 1))
+            {
+                out.insert(arg_name.clone());
+                let mut cursor = skip_graphql_type_ref(tokens, jump, (i + 2).min(limit), limit);
+                // Skip optional `= defaultValue` (including nested `{ ... }` or `[ ... ]` literals).
+                if cursor < limit && matches!(tokens.get(cursor), Some(GqlTok::Equals)) {
+                    cursor = skip_graphql_value(tokens, jump, (cursor + 1).min(limit), limit);
+                }
+                // Skip optional `@directive(...)` on the argument.
+                while cursor < limit && matches!(tokens.get(cursor), Some(GqlTok::At)) {
                     cursor += 1;
+                    if cursor < limit && matches!(tokens.get(cursor), Some(GqlTok::Ident(_))) {
+                        cursor += 1;
+                    }
+                    if cursor < limit && matches!(tokens.get(cursor), Some(GqlTok::LParen)) {
+                        cursor = jump
+                            .get(cursor)
+                            .copied()
+                            .unwrap_or(limit)
+                            .min(limit)
+                            .max(cursor + 1);
+                    }
                 }
-                if matches!(args.get(cursor), Some(GqlTok::LParen)) {
-                    cursor = skip_balanced_group(args, cursor, &GqlTok::LParen, &GqlTok::RParen);
-                }
+                i = cursor.max(i + 1);
+                continue;
             }
-            i = cursor;
-        } else {
-            i += 1;
         }
-    }
-}
-
-fn skip_graphql_type_ref(tokens: &[GqlTok], mut i: usize) -> usize {
-    if matches!(tokens.get(i), Some(GqlTok::LBracket)) {
-        i = skip_balanced_group(tokens, i, &GqlTok::LBracket, &GqlTok::RBracket);
-    } else if matches!(tokens.get(i), Some(GqlTok::Ident(_))) {
         i += 1;
     }
-    while matches!(tokens.get(i), Some(GqlTok::Other)) {
+}
+
+fn skip_graphql_type_ref(tokens: &[GqlTok], jump: &[usize], mut i: usize, end: usize) -> usize {
+    let limit = end.min(tokens.len());
+    if i < limit && matches!(tokens.get(i), Some(GqlTok::LBracket)) {
+        i = jump.get(i).copied().unwrap_or(limit).min(limit).max(i + 1);
+    } else if i < limit && matches!(tokens.get(i), Some(GqlTok::Ident(_))) {
+        i += 1;
+    }
+    while i < limit && matches!(tokens.get(i), Some(GqlTok::Other)) {
         i += 1;
     }
     i
 }
 
-fn skip_graphql_value(tokens: &[GqlTok], i: usize) -> usize {
+fn skip_graphql_value(tokens: &[GqlTok], jump: &[usize], i: usize, end: usize) -> usize {
+    let limit = end.min(tokens.len());
+    if i >= limit {
+        return limit;
+    }
     match tokens.get(i) {
-        Some(GqlTok::LBrace) => skip_balanced_group(tokens, i, &GqlTok::LBrace, &GqlTok::RBrace),
-        Some(GqlTok::LBracket) => {
-            skip_balanced_group(tokens, i, &GqlTok::LBracket, &GqlTok::RBracket)
+        Some(GqlTok::LBrace | GqlTok::LBracket) => {
+            jump.get(i).copied().unwrap_or(limit).min(limit).max(i + 1)
         }
         Some(_) => i + 1,
-        None => i,
+        None => limit,
     }
 }
 
@@ -1595,5 +1679,114 @@ mod tests {
             .summary
             .added_mutations_or_actions
             .contains(&"0123456789abcdef0123456789abcdef".to_owned()));
+    }
+
+    #[test]
+    fn graphql_sdl_truncated_eof_unclosed_delimiters_never_panic_and_preserve_tokens() {
+        let engine = ArtifactDiffEngine::new();
+        for truncated in [
+            "schema {",
+            "schema { query: CustomQ",
+            "type Query {",
+            "type Mutation {",
+            "type Query { f(",
+            "type Query { f(a: Int",
+            "type Query { f(a: [String",
+            "type Query { f(a: Int = {",
+            "type Query { f(a: Int) @dir(",
+            "extend type Query {",
+            "schema { query: Q } type Q { ok: Int",
+        ] {
+            let diff = engine.diff_graphql_sdl(
+                "h1:acme",
+                "https://api.acme.test/graphql",
+                "",
+                truncated,
+                42,
+            );
+            assert!(diff.delta_events.len() <= 16);
+        }
+
+        // Unclosed non-empty schema block must not silently drop the final root-type identifier.
+        let parsed = parse_graphql_sdl("schema { query: CustomRoot\ntype CustomRoot { ping: Int }");
+        assert!(parsed.queries.contains_key("ping"));
+    }
+
+    #[test]
+    fn graphql_sdl_adversarial_nested_parens_stays_linear_time() {
+        let depth = 8_000;
+        let mut adversarial = String::with_capacity(depth * 3 + 32);
+        adversarial.push_str("type Query { ");
+        for _ in 0..depth {
+            adversarial.push_str("a(");
+        }
+        for _ in 0..depth {
+            adversarial.push(')');
+        }
+        adversarial.push_str(" }");
+
+        let started = std::time::Instant::now();
+        let parsed = parse_graphql_sdl(&adversarial);
+        let elapsed = started.elapsed();
+        assert!(parsed.queries.is_empty());
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "GraphQL SDL parser regressed to super-linear time: {elapsed:?}"
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_graphql_sdl_and_manifest_and_openapi_never_panic_on_arbitrary_input(
+            a in ".{0,256}",
+            b in ".{0,256}",
+        ) {
+            let engine = ArtifactDiffEngine::new();
+            let _ = engine.diff_graphql_sdl("h1:prop", "https://api.prop.test/graphql", &a, &b, 1);
+            let _ = engine.diff_frontend_manifest("h1:prop", "https://app.prop.test", "nextjs", &a, &b, 1);
+            let _ = engine.diff_openapi("h1:prop", "https://api.prop.test", &a, &b, 1);
+        }
+
+        #[test]
+        fn prop_graphql_sdl_adversarial_tokens_never_panic(
+            tokens in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    "schema", "type", "extend", "Query", "Mutation", "f", "x", "Int",
+                    "{", "}", "(", ")", "[", "]", ":", "=", "@", "\"\"\"", "\"", "#", "!", " "
+                ]),
+                0..120
+            )
+        ) {
+            let sdl = tokens.join(" ");
+            let engine = ArtifactDiffEngine::new();
+            let _ = engine.diff_graphql_sdl("h1:prop", "https://api.prop.test/graphql", "", &sdl, 2);
+        }
+    }
+
+    #[test]
+    fn artifact_diff_covers_graphql_arg_directives_defaults_array_server_actions_and_utf8_trunc() {
+        let engine = ArtifactDiffEngine::new();
+        let prev_sdl = "type Query { search(q: String): [String!]! }";
+        let curr_sdl = r#"
+            type Query {
+                search(
+                    q: String = "default" @deprecated(reason: "use query"),
+                    filters: [String!]! = ["a", "b"] @constraint(max: 10),
+                    opts: FilterInput = { nested: [1, 2] } @tag(name: "v2")
+                ): [String!]!
+            }
+        "#;
+        let diff = engine.diff_graphql_sdl("h1:acme", "https://api.acme.test/graphql", prev_sdl, curr_sdl, 10);
+        assert!(diff.delta_events.iter().any(|d| d.canonical_key.contains("filters") || d.canonical_key.contains("opts")));
+
+        // Next.js manifest with `serverActions` as JSON Array + multi-byte UTF-8 truncation helper.
+        let m_prev = r#"{"sortedPages":["/"],"serverActions":["act1"]}"#;
+        let m_curr = r#"{"sortedPages":["/","/admin"],"serverActions":["act1","act2"]}"#;
+        let m_diff = engine.diff_frontend_manifest("h1:acme", "https://app.acme.test", "nextjs", m_prev, m_curr, 11);
+        assert!(!m_diff.delta_events.is_empty());
+
+        let utf8 = "日本語テキスト".repeat(10);
+        let trunc = cap_str_bytes(&utf8, 10);
+        assert!(trunc.len() <= 10 && utf8.starts_with(trunc));
     }
 }

@@ -376,8 +376,14 @@ impl EcosystemRegistry {
             });
         }
 
-        // 4. Missing clang / uncompiled bulkhead eBPF CO-RE objects.
-        if !self.bulkhead.has_compiled_bpf_objects() {
+        // 4. Missing clang / uncompiled bulkhead eBPF CO-RE objects — only emit when bulkhead
+        // is actually present/configured in the suite root (avoids standalone doctor noise).
+        let bulkhead_present = root.join("bulkhead").is_dir()
+            || !matches!(
+                tools.get("bulkhead"),
+                None | Some(AdapterStatus::Unavailable { .. })
+            );
+        if bulkhead_present && !self.bulkhead.has_compiled_bpf_objects() {
             let clang_present = find_in_path("clang").is_some();
             diags.push(SiblingDiagnostic {
                 component: "bulkhead".to_string(),
@@ -428,5 +434,66 @@ mod tests {
         let explicit =
             EcosystemConfig::from_env_value(Some(std::ffi::OsString::from("/opt/suite")));
         assert_eq!(explicit.suite_root, PathBuf::from("/opt/suite"));
+    }
+
+    #[tokio::test]
+    async fn doctor_on_absent_suite_root_reports_proofrig_unavailable_and_gates_bulkhead_diag() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let missing_root = dir.path().join("nonexistent-suite");
+        let reg = EcosystemRegistry::new(EcosystemConfig::with_root(&missing_root));
+        let report = reg.doctor().await;
+
+        assert!(
+            matches!(
+                report.tools.get("proofrig"),
+                Some(AdapterStatus::Unavailable { .. })
+            ),
+            "absent proofrig must be Unavailable, got {:?}",
+            report.tools.get("proofrig")
+        );
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "BULKHEAD_CLANG_MISSING" || d.code == "BULKHEAD_BPF_UNCOMPILED"),
+            "bulkhead diagnostics must not fire when bulkhead is absent: {:?}",
+            report.diagnostics
+        );
+
+        // Once bulkhead/ is present without compiled bpf/*.bpf.o, the diagnostic SHOULD fire.
+        let present_root = dir.path().join("present-suite");
+        std::fs::create_dir_all(present_root.join("bulkhead")).expect("mkdir bulkhead");
+        let reg_present = EcosystemRegistry::new(EcosystemConfig::with_root(&present_root));
+        let report_present = reg_present.doctor().await;
+        assert!(
+            report_present
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "BULKHEAD_CLANG_MISSING" || d.code == "BULKHEAD_BPF_UNCOMPILED"),
+            "expected bulkhead diagnostic when bulkhead dir exists without .bpf.o"
+        );
+
+        // Exercise EcosystemRegistry::from_env, suite_root, to_inventory_report, and inspect_broken_shebang.
+        let env_reg = EcosystemRegistry::from_env();
+        assert!(!env_reg.suite_root().as_os_str().is_empty());
+        assert_eq!(reg_present.suite_root(), present_root.as_path());
+        let inv = report_present.to_inventory_report();
+        assert_eq!(inv.tools.len(), report_present.tools.len());
+        assert!(inv.chains.is_empty());
+
+        // inspect_broken_shebang: directory -> None, non-shebang file -> None, valid shebang -> None, broken -> Some.
+        assert_eq!(inspect_broken_shebang(dir.path()), None);
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, "hello world\n").expect("write plain");
+        assert_eq!(inspect_broken_shebang(&plain), None);
+        let valid_sh = dir.path().join("valid.sh");
+        std::fs::write(&valid_sh, "#!/bin/sh\necho ok\n").expect("write valid");
+        assert_eq!(inspect_broken_shebang(&valid_sh), None);
+        let broken_sh = dir.path().join("broken.sh");
+        std::fs::write(&broken_sh, "#!/nonexistent/lodestone/venv/python3\n").expect("write broken");
+        assert_eq!(
+            inspect_broken_shebang(&broken_sh).as_deref(),
+            Some("/nonexistent/lodestone/venv/python3")
+        );
     }
 }

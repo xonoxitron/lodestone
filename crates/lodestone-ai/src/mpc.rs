@@ -28,6 +28,7 @@ const PRED_IN_DIM: usize = LATENT_DIM + ACTION_DIM;
 const PRED_HIDDEN_DIM: usize = 128;
 const HEAD_IN_DIM: usize = LATENT_DIM * 2 + 1;
 const HEAD_HIDDEN_DIM: usize = 64;
+const STACK_MAX_K: usize = 12;
 
 /// Canonical relative pod-second cost multipliers for each of the 12 closed [`ProbeAction`]s.
 const DEFAULT_ACTION_COSTS: [f32; 12] = [
@@ -141,8 +142,7 @@ impl BootstrappedPredictorEnsemble {
 
     /// Runs all 3 predictor heads in batched GEMM over a slice of candidate actions for `z_t`.
     ///
-    /// Writes `means` (`[k * LATENT_DIM]`) and `igs` (`[k]`) with zero inner heap allocations
-    /// for standard `k <= 12` action sets.
+    /// Uses stack-allocated scratch buffers for standard `k <= 12` action sets (zero heap allocations).
     pub(crate) fn predict_batch_with_uncertainty(
         &self,
         z_t: &[f32; LATENT_DIM],
@@ -154,7 +154,62 @@ impl BootstrappedPredictorEnsemble {
         if k == 0 {
             return;
         }
+        if k <= STACK_MAX_K {
+            let mut inputs = [0.0_f32; STACK_MAX_K * PRED_IN_DIM];
+            let mut buf_a = [0.0_f32; STACK_MAX_K * PRED_HIDDEN_DIM];
+            let mut buf_b = [0.0_f32; STACK_MAX_K * PRED_HIDDEN_DIM];
+            let mut p0 = [0.0_f32; STACK_MAX_K * LATENT_DIM];
+            let mut p1 = [0.0_f32; STACK_MAX_K * LATENT_DIM];
+            let mut p2 = [0.0_f32; STACK_MAX_K * LATENT_DIM];
+            self.predict_batch_with_buffers(
+                z_t,
+                actions,
+                &mut inputs[..k * PRED_IN_DIM],
+                &mut buf_a[..k * PRED_HIDDEN_DIM],
+                &mut buf_b[..k * PRED_HIDDEN_DIM],
+                &mut p0[..k * LATENT_DIM],
+                &mut p1[..k * LATENT_DIM],
+                &mut p2[..k * LATENT_DIM],
+                means_out,
+                igs_out,
+            );
+            return;
+        }
         let mut inputs = vec![0.0_f32; k * PRED_IN_DIM];
+        let mut buf_a = vec![0.0_f32; k * PRED_HIDDEN_DIM];
+        let mut buf_b = vec![0.0_f32; k * PRED_HIDDEN_DIM];
+        let mut p0 = vec![0.0_f32; k * LATENT_DIM];
+        let mut p1 = vec![0.0_f32; k * LATENT_DIM];
+        let mut p2 = vec![0.0_f32; k * LATENT_DIM];
+        self.predict_batch_with_buffers(
+            z_t,
+            actions,
+            &mut inputs,
+            &mut buf_a,
+            &mut buf_b,
+            &mut p0,
+            &mut p1,
+            &mut p2,
+            means_out,
+            igs_out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn predict_batch_with_buffers(
+        &self,
+        z_t: &[f32; LATENT_DIM],
+        actions: &[ProbeAction],
+        inputs: &mut [f32],
+        buf_a: &mut [f32],
+        buf_b: &mut [f32],
+        p0: &mut [f32],
+        p1: &mut [f32],
+        p2: &mut [f32],
+        means_out: &mut [[f32; LATENT_DIM]],
+        igs_out: &mut [f32],
+    ) {
+        let k = actions.len();
         for (idx, &act) in actions.iter().enumerate() {
             let a_vec = FeatureEncoder::encode_probe_action(act);
             let off = idx * PRED_IN_DIM;
@@ -162,15 +217,9 @@ impl BootstrappedPredictorEnsemble {
             inputs[off + LATENT_DIM..off + PRED_IN_DIM].copy_from_slice(&a_vec.0);
         }
 
-        let mut buf_a = vec![0.0_f32; k * PRED_HIDDEN_DIM];
-        let mut buf_b = vec![0.0_f32; k * PRED_HIDDEN_DIM];
-        let mut p0 = vec![0.0_f32; k * LATENT_DIM];
-        let mut p1 = vec![0.0_f32; k * LATENT_DIM];
-        let mut p2 = vec![0.0_f32; k * LATENT_DIM];
-
-        self.heads[0].forward_batch_no_cache(&inputs, &mut p0, &mut buf_a, &mut buf_b, k);
-        self.heads[1].forward_batch_no_cache(&inputs, &mut p1, &mut buf_a, &mut buf_b, k);
-        self.heads[2].forward_batch_no_cache(&inputs, &mut p2, &mut buf_a, &mut buf_b, k);
+        self.heads[0].forward_batch_no_cache(inputs, p0, buf_a, buf_b, k);
+        self.heads[1].forward_batch_no_cache(inputs, p1, buf_a, buf_b, k);
+        self.heads[2].forward_batch_no_cache(inputs, p2, buf_a, buf_b, k);
 
         let inv_e = (ENSEMBLE_SIZE as f32).recip();
         for i in 0..k {
@@ -269,7 +318,9 @@ impl BootstrappedPredictorEnsemble {
             } else {
                 inv_n
             };
-            if head.validate_adamw_step(scale, self.lr, self.weight_decay, next_step) {
+            if head_mse.is_finite()
+                && head.validate_adamw_step(scale, self.lr, self.weight_decay, next_step)
+            {
                 head.commit_adamw_step(scale, self.lr, self.weight_decay, next_step);
                 total_mse += head_mse * inv_n;
                 active_heads += 1;
@@ -360,26 +411,73 @@ impl JepaMpcPlanner {
             .cold_start_weight()
             .max((self.ensemble.steps() as f32 / 200.0).clamp(0.0, 1.0));
 
-        let mut z_bars = vec![[0.0_f32; LATENT_DIM]; k];
-        let mut igs = vec![0.0_f32; k];
-        self.ensemble
-            .predict_batch_with_uncertainty(z_t, candidates, &mut z_bars, &mut igs);
-
-        // Evaluate Native Laya heads in a single batched GEMM call.
-        let mut head_inputs = vec![0.0_f32; k * HEAD_IN_DIM];
-        for i in 0..k {
-            let off = i * HEAD_IN_DIM;
-            head_inputs[off..off + LATENT_DIM].copy_from_slice(z_t);
-            for d in 0..LATENT_DIM {
-                head_inputs[off + LATENT_DIM + d] = z_bars[i][d] - z_t[d];
-            }
-            head_inputs[off + LATENT_DIM * 2] = sanitize_f32(igs[i].sqrt()).clamp(0.0, 20.0);
-        }
-        let mut shared_buf = vec![0.0_f32; k * HEAD_HIDDEN_DIM];
         let mut head_outs = Vec::with_capacity(k);
-        world_model.evaluate_heads_batch(&head_inputs, &mut shared_buf, k, &mut head_outs);
-
         let mut quotes = Vec::with_capacity(k);
+
+        if k <= STACK_MAX_K {
+            let mut z_bars = [[0.0_f32; LATENT_DIM]; STACK_MAX_K];
+            let mut igs = [0.0_f32; STACK_MAX_K];
+            self.ensemble.predict_batch_with_uncertainty(
+                z_t,
+                candidates,
+                &mut z_bars[..k],
+                &mut igs[..k],
+            );
+
+            let mut head_inputs = [0.0_f32; STACK_MAX_K * HEAD_IN_DIM];
+            for i in 0..k {
+                let off = i * HEAD_IN_DIM;
+                head_inputs[off..off + LATENT_DIM].copy_from_slice(z_t);
+                for d in 0..LATENT_DIM {
+                    head_inputs[off + LATENT_DIM + d] = z_bars[i][d] - z_t[d];
+                }
+                head_inputs[off + LATENT_DIM * 2] = sanitize_f32(igs[i].sqrt()).clamp(0.0, 20.0);
+            }
+            let mut shared_buf = [0.0_f32; STACK_MAX_K * HEAD_HIDDEN_DIM];
+            world_model.evaluate_heads_batch(
+                &head_inputs[..k * HEAD_IN_DIM],
+                &mut shared_buf[..k * HEAD_HIDDEN_DIM],
+                k,
+                &mut head_outs,
+            );
+            self.finalize_quotes(candidates, &igs[..k], &head_outs, tier0_priors, w_jepa, &mut quotes);
+        } else {
+            let mut z_bars = vec![[0.0_f32; LATENT_DIM]; k];
+            let mut igs = vec![0.0_f32; k];
+            self.ensemble
+                .predict_batch_with_uncertainty(z_t, candidates, &mut z_bars, &mut igs);
+
+            let mut head_inputs = vec![0.0_f32; k * HEAD_IN_DIM];
+            for i in 0..k {
+                let off = i * HEAD_IN_DIM;
+                head_inputs[off..off + LATENT_DIM].copy_from_slice(z_t);
+                for d in 0..LATENT_DIM {
+                    head_inputs[off + LATENT_DIM + d] = z_bars[i][d] - z_t[d];
+                }
+                head_inputs[off + LATENT_DIM * 2] = sanitize_f32(igs[i].sqrt()).clamp(0.0, 20.0);
+            }
+            let mut shared_buf = vec![0.0_f32; k * HEAD_HIDDEN_DIM];
+            world_model.evaluate_heads_batch(&head_inputs, &mut shared_buf, k, &mut head_outs);
+            self.finalize_quotes(candidates, &igs, &head_outs, tier0_priors, w_jepa, &mut quotes);
+        }
+
+        quotes.sort_by(|a, b| {
+            b.combined_score
+                .total_cmp(&a.combined_score)
+                .then_with(|| a.action.cmp(&b.action))
+        });
+        quotes
+    }
+
+    fn finalize_quotes(
+        &self,
+        candidates: &[ProbeAction],
+        igs: &[f32],
+        head_outs: &[LayaHeadOutputs],
+        tier0_priors: Option<&[f32]>,
+        w_jepa: f32,
+        quotes: &mut Vec<CounterfactualQuote>,
+    ) {
         for (idx, &action) in candidates.iter().enumerate() {
             let cost = self.action_cost(action);
             let ig_epist = igs[idx];
@@ -401,13 +499,6 @@ impl JepaMpcPlanner {
                 combined_score,
             });
         }
-
-        quotes.sort_by(|a, b| {
-            b.combined_score
-                .total_cmp(&a.combined_score)
-                .then_with(|| a.action.cmp(&b.action))
-        });
-        quotes
     }
 
     /// Ranks all candidate [`ProbeAction`]s by counterfactual expected information gain +
@@ -445,26 +536,38 @@ impl JepaMpcPlanner {
             return step1;
         }
         let top_k = step1.len().min(3);
-        let beam_actions: Vec<ProbeAction> = step1.iter().take(top_k).map(|q| q.action).collect();
+        let mut beam_arr = [ProbeAction::PassiveInspect; 3];
+        for i in 0..top_k {
+            beam_arr[i] = step1[i].action;
+        }
+        let beam_actions = &beam_arr[..top_k];
         let w_jepa = world_model
             .cold_start_weight()
             .max((self.ensemble.steps() as f32 / 200.0).clamp(0.0, 1.0));
 
-        let mut z_1s = vec![[0.0_f32; LATENT_DIM]; top_k];
-        let mut ig_1s = vec![0.0_f32; top_k];
-        self.ensemble
-            .predict_batch_with_uncertainty(&z_t, &beam_actions, &mut z_1s, &mut ig_1s);
+        let mut z_1s = [[0.0_f32; LATENT_DIM]; 3];
+        let mut ig_1s = [0.0_f32; 3];
+        self.ensemble.predict_batch_with_uncertainty(
+            &z_t,
+            beam_actions,
+            &mut z_1s[..top_k],
+            &mut ig_1s[..top_k],
+        );
 
-        let mut z_2s = vec![[0.0_f32; LATENT_DIM]; top_k];
-        let mut ig_2s = vec![0.0_f32; top_k];
-        let mut head_inputs = vec![0.0_f32; top_k * HEAD_IN_DIM];
-        let mut shared_buf = vec![0.0_f32; top_k * HEAD_HIDDEN_DIM];
+        let mut z_2s = [[0.0_f32; LATENT_DIM]; 3];
+        let mut ig_2s = [0.0_f32; 3];
+        let mut head_inputs = [0.0_f32; 3 * HEAD_IN_DIM];
+        let mut shared_buf = [0.0_f32; 3 * HEAD_HIDDEN_DIM];
         let mut head_outs = Vec::with_capacity(top_k);
 
         for (bi, quote) in step1.iter_mut().take(top_k).enumerate() {
             let z_1 = &z_1s[bi];
-            self.ensemble
-                .predict_batch_with_uncertainty(z_1, &beam_actions, &mut z_2s, &mut ig_2s);
+            self.ensemble.predict_batch_with_uncertainty(
+                z_1,
+                beam_actions,
+                &mut z_2s[..top_k],
+                &mut ig_2s[..top_k],
+            );
 
             for i in 0..top_k {
                 let off = i * HEAD_IN_DIM;
@@ -474,7 +577,12 @@ impl JepaMpcPlanner {
                 }
                 head_inputs[off + LATENT_DIM * 2] = sanitize_f32(ig_2s[i].sqrt()).clamp(0.0, 20.0);
             }
-            world_model.evaluate_heads_batch(&head_inputs, &mut shared_buf, top_k, &mut head_outs);
+            world_model.evaluate_heads_batch(
+                &head_inputs[..top_k * HEAD_IN_DIM],
+                &mut shared_buf[..top_k * HEAD_HIDDEN_DIM],
+                top_k,
+                &mut head_outs,
+            );
 
             let mut best_step2 = 0.0_f32;
             for (i, &a2_kind) in beam_actions.iter().enumerate() {
@@ -662,5 +770,31 @@ mod tests {
         assert_eq!(d2.len(), 12);
         assert!(d2.iter().all(|q| q.combined_score.is_finite()));
         assert!(d2[0].combined_score >= d2[1].combined_score);
+    }
+
+    #[test]
+    fn mpc_handles_over_stack_k_and_rejects_non_finite_head_mse() {
+        let wm = LeJepaWorldModel::new(LeJepaConfig::default());
+        let mut planner = JepaMpcPlanner::new(99, 1.0);
+        let x = FeatureVector160::default();
+        // K = 15 > STACK_MAX_K (12) exercises heap fallback path and matches K <= 12 scores.
+        let mut wide_cands = ALL_PROBE_ACTIONS.to_vec();
+        wide_cands.push(ProbeAction::PassiveInspect);
+        wide_cands.push(ProbeAction::HttpFingerprint);
+        wide_cands.push(ProbeAction::CorsOriginCheck);
+        let ranked = planner.plan(&wm, &x, &wide_cands, None);
+        assert_eq!(ranked.len(), 15);
+        assert!(ranked.iter().all(|q| q.combined_score.is_finite()));
+
+        // #273 #42: Non-finite target z_next must NOT commit or return non-finite MSE.
+        let steps_before = planner.ensemble().steps();
+        let z_ok = [0.5_f32; LATENT_DIM];
+        let z_huge = [1e30_f32; LATENT_DIM];
+        let a = FeatureEncoder::encode_probe_action(ProbeAction::HttpFingerprint);
+        let mse = planner
+            .ensemble_mut()
+            .train_batch(&[z_ok, z_ok], &[a.clone(), a], &[z_huge, z_huge]);
+        assert!(mse.is_finite());
+        assert_eq!(planner.ensemble().steps(), steps_before);
     }
 }

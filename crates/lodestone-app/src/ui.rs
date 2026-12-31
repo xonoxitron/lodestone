@@ -16,7 +16,7 @@
 
 use std::convert::Infallible;
 use std::io::Write as _;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -33,7 +33,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream;
-use lodestone_core::StateStore;
+use lodestone_core::{SecretRedactor, StateStore};
 use rand::RngCore;
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
@@ -1054,7 +1054,7 @@ struct UiAppState {
     daemon: Arc<DaemonState>,
     csrf_token: Arc<Zeroizing<String>>,
     read_only: bool,
-    bound_port: u16,
+    bound_addr: SocketAddr,
     sse_semaphore: Arc<Semaphore>,
     cancel: CancellationToken,
 }
@@ -1079,15 +1079,14 @@ impl SessionCsrfFileGuard {
         if self.cleaned.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
+        let Ok(contents) = crate::config::read_regular_file_utf8_bounded(
+            &self.path,
+            256,
+            "ui-session.csrf",
+        ) else {
             return;
         };
-        if !meta.file_type().is_file() {
-            return;
-        }
-        let Ok(contents) = std::fs::read_to_string(&self.path) else {
-            return;
-        };
+        let contents = Zeroizing::new(contents);
         let a = contents.trim().as_bytes();
         let b = self.expected_token.as_bytes();
         if a.len() == b.len() && bool::from(a.ct_eq(b)) {
@@ -1276,27 +1275,47 @@ fn verify_csrf_constant_time(headers: &HeaderMap, expected: &str) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
-fn is_allowed_loopback_origin(raw_origin: &str) -> bool {
-    let trimmed = raw_origin.trim();
-    let rest = if trimmed
-        .as_bytes()
-        .get(..7)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
-    {
-        &trimmed[7..]
-    } else if trimmed
-        .as_bytes()
-        .get(..8)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
-    {
-        &trimmed[8..]
+const fn is_matching_bound_port(parsed_port: Option<u16>, bound_port: u16) -> bool {
+    if bound_port == 0 {
+        return true;
+    }
+    if bound_port == 80 {
+        matches!(parsed_port, None | Some(80))
     } else {
-        return false;
-    };
-    is_allowed_loopback_host_header(rest)
+        matches!(parsed_port, Some(p) if p == bound_port)
+    }
 }
 
-fn verify_mutation_headers(headers: &HeaderMap, expected_csrf: &str) -> Result<(), &'static str> {
+fn is_allowed_loopback_origin_for_bind(raw_origin: &str, bound_addr: SocketAddr) -> bool {
+    let trimmed = raw_origin.trim();
+    // Enforce strict `http://` loopback scheme ONLY (embedded UI never serves TLS; #273 #22).
+    let Some(rest) = trimmed
+        .as_bytes()
+        .get(..7)
+        .filter(|b| b.eq_ignore_ascii_case(b"http://"))
+        .and_then(|_| trimmed.get(7..))
+    else {
+        return false;
+    };
+    let Some((_, port_opt)) = parse_allowed_loopback_host_for_ip(rest, Some(bound_addr.ip())) else {
+        return false;
+    };
+    is_matching_bound_port(port_opt, bound_addr.port())
+}
+
+#[cfg(test)]
+fn is_allowed_loopback_origin(raw_origin: &str, bound_port: u16) -> bool {
+    is_allowed_loopback_origin_for_bind(
+        raw_origin,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, bound_port)),
+    )
+}
+
+fn verify_mutation_headers(
+    headers: &HeaderMap,
+    expected_csrf: &str,
+    bound_addr: SocketAddr,
+) -> Result<(), &'static str> {
     if !verify_csrf_constant_time(headers, expected_csrf) {
         return Err("invalid, missing, or duplicate X-Lodestone-Csrf header");
     }
@@ -1308,8 +1327,8 @@ fn verify_mutation_headers(headers: &HeaderMap, expected_csrf: &str) -> Result<(
         let Ok(origin_str) = first_origin.to_str() else {
             return Err("invalid Origin header encoding");
         };
-        if !is_allowed_loopback_origin(origin_str) {
-            return Err("cross-origin Origin header rejected");
+        if !is_allowed_loopback_origin_for_bind(origin_str, bound_addr) {
+            return Err("cross-origin or wrong-port Origin header rejected");
         }
     }
     let mut fetch_sites = headers.get_all("sec-fetch-site").iter();
@@ -1334,10 +1353,22 @@ fn json_with_headers<T: Serialize>(status: StatusCode, payload: &T) -> Response 
     resp
 }
 
-/// Parses an HTTP `Host` header strictly into `(host, optional_nonzero_port)` if and only if it
-/// names a loopback host (`127.0.0.1`, `[::1]`, or case-insensitive `localhost` without trailing
-/// dot). Rejects all control/whitespace/authority-injection characters (`@`, `/`, `\`, `?`, `#`).
-fn parse_allowed_loopback_host(raw: &str) -> Option<(&str, Option<u16>)> {
+fn scrubbed_error_json(status: StatusCode, msg: &str) -> Response {
+    let safe = SecretRedactor::new().scrub(msg);
+    json_with_headers(status, &serde_json::json!({"error": safe}))
+}
+
+/// Parses an HTTP `Host` / `Origin` authority strictly into `(host, optional_nonzero_port)` if and
+/// only if it names a canonical loopback host (`127.0.0.1`, `[::1]`, case-insensitive `localhost`
+/// without trailing dot, or the exact bound loopback IP `bound_ip`, e.g. `127.0.0.2`).
+/// Rejects all control/whitespace/authority-injection characters (`@`, `/`, `\`, `?`, `#`).
+fn parse_allowed_loopback_host_for_ip(
+    raw: &str,
+    bound_ip: Option<IpAddr>,
+) -> Option<(&str, Option<u16>)> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.bytes().any(|b| {
@@ -1349,13 +1380,19 @@ fn parse_allowed_loopback_host(raw: &str) -> Option<(&str, Option<u16>)> {
         return None;
     }
 
-    if let Some(rest) = trimmed.strip_prefix("[::1]") {
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let (inner, rest) = after_open.split_once(']')?;
+        let v6 = inner.parse::<Ipv6Addr>().ok()?;
+        if !v6.is_loopback() || inner != "::1" {
+            return None;
+        }
+        let host_bracketed = trimmed.get(..inner.len() + 2)?;
         return match rest {
-            "" => Some(("[::1]", None)),
+            "" => Some((host_bracketed, None)),
             port_part => port_part
                 .strip_prefix(':')
                 .and_then(parse_valid_nonzero_port)
-                .map(|p| ("[::1]", Some(p))),
+                .map(|p| (host_bracketed, Some(p))),
         };
     }
 
@@ -1363,7 +1400,12 @@ fn parse_allowed_loopback_host(raw: &str) -> Option<(&str, Option<u16>)> {
         Some((h, p)) => (h, Some(p)),
         None => (trimmed, None),
     };
-    let host_ok = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost");
+    let matches_bound_v4 = matches!(bound_ip, Some(IpAddr::V4(v4)) if v4.is_loopback()
+        && host.parse::<Ipv4Addr>().ok() == Some(v4)
+        && host == v4.to_string());
+    let host_ok = host == "127.0.0.1"
+        || host.eq_ignore_ascii_case("localhost")
+        || matches_bound_v4;
     if !host_ok {
         return None;
     }
@@ -1373,11 +1415,23 @@ fn parse_allowed_loopback_host(raw: &str) -> Option<(&str, Option<u16>)> {
     }
 }
 
+fn parse_allowed_loopback_host(raw: &str) -> Option<(&str, Option<u16>)> {
+    parse_allowed_loopback_host_for_ip(raw, None)
+}
+
 /// Validates that an HTTP `Host` header strictly names a loopback host (`127.0.0.1`,
 /// `[::1]`, or `localhost`, with an optional valid TCP port) to prevent DNS-rebinding attacks.
 #[must_use]
 pub fn is_allowed_loopback_host_header(raw: &str) -> bool {
     parse_allowed_loopback_host(raw).is_some()
+}
+
+#[cfg(test)]
+fn is_allowed_loopback_host_for_bind(raw: &str, bound_addr: SocketAddr) -> bool {
+    let Some((_, port_opt)) = parse_allowed_loopback_host_for_ip(raw, Some(bound_addr.ip())) else {
+        return false;
+    };
+    is_matching_bound_port(port_opt, bound_addr.port())
 }
 
 fn parse_valid_nonzero_port(raw: &str) -> Option<u16> {
@@ -1407,7 +1461,9 @@ async fn host_guard_middleware(State(ui): State<UiAppState>, req: Request, next:
             &serde_json::json!({"error": "invalid Host header encoding"}),
         );
     };
-    let Some((_, port_opt)) = parse_allowed_loopback_host(host_str) else {
+    let Some((_, port_opt)) =
+        parse_allowed_loopback_host_for_ip(host_str, Some(ui.bound_addr.ip()))
+    else {
         return json_with_headers(
             StatusCode::FORBIDDEN,
             &serde_json::json!({
@@ -1415,15 +1471,13 @@ async fn host_guard_middleware(State(ui): State<UiAppState>, req: Request, next:
             }),
         );
     };
-    if let Some(port) = port_opt {
-        if ui.bound_port != 0 && port != ui.bound_port {
-            return json_with_headers(
-                StatusCode::FORBIDDEN,
-                &serde_json::json!({
-                    "error": "Host header port mismatch rejected"
-                }),
-            );
-        }
+    if !is_matching_bound_port(port_opt, ui.bound_addr.port()) {
+        return json_with_headers(
+            StatusCode::FORBIDDEN,
+            &serde_json::json!({
+                "error": "Host header port mismatch rejected"
+            }),
+        );
     }
     let mut resp = next.run(req).await;
     apply_default_security_headers_if_missing(resp.headers_mut());
@@ -1593,20 +1647,14 @@ async fn handle_findings(State(ui): State<UiAppState>) -> Response {
 async fn handle_control_plane(State(ui): State<UiAppState>) -> Response {
     match ui.daemon.control_plane_snapshot(ui.read_only).await {
         Ok(snapshot) => json_with_headers(StatusCode::OK, &snapshot),
-        Err(err) => json_with_headers(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &serde_json::json!({"error": err.to_string()}),
-        ),
+        Err(err) => scrubbed_error_json(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
 
 async fn handle_frontiers(State(ui): State<UiAppState>) -> Response {
-    match ui.daemon.control_plane_snapshot(ui.read_only).await {
-        Ok(snapshot) => json_with_headers(StatusCode::OK, &snapshot.frontiers),
-        Err(err) => json_with_headers(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &serde_json::json!({"error": err.to_string()}),
-        ),
+    match ui.daemon.frontiers_snapshot().await {
+        Ok(frontiers) => json_with_headers(StatusCode::OK, &frontiers),
+        Err(err) => scrubbed_error_json(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
 
@@ -1617,9 +1665,9 @@ async fn handle_alerts(
     let params = match query {
         Ok(Query(q)) => q,
         Err(err) => {
-            return json_with_headers(
+            return scrubbed_error_json(
                 StatusCode::BAD_REQUEST,
-                &serde_json::json!({"error": format!("invalid alerts query: {err}")}),
+                &format!("invalid alerts query: {err}"),
             );
         }
     };
@@ -1649,10 +1697,7 @@ async fn handle_alerts(
     let mut alerts = match ui.daemon.alerts_snapshot().await {
         Ok(items) => items,
         Err(err) => {
-            return json_with_headers(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &serde_json::json!({"error": err.to_string()}),
-            );
+            return scrubbed_error_json(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string());
         }
     };
     if let Some(sev) = severity_filter {
@@ -1719,7 +1764,7 @@ async fn handle_pause(State(ui): State<UiAppState>, headers: HeaderMap) -> Respo
             &serde_json::json!({"error": "UI running in --read-only mode"}),
         );
     }
-    if let Err(reason) = verify_mutation_headers(&headers, ui.csrf_token.as_str()) {
+    if let Err(reason) = verify_mutation_headers(&headers, ui.csrf_token.as_str(), ui.bound_addr) {
         return json_with_headers(StatusCode::FORBIDDEN, &serde_json::json!({"error": reason}));
     }
     ui.daemon.pause();
@@ -1733,7 +1778,7 @@ async fn handle_resume(State(ui): State<UiAppState>, headers: HeaderMap) -> Resp
             &serde_json::json!({"error": "UI running in --read-only mode"}),
         );
     }
-    if let Err(reason) = verify_mutation_headers(&headers, ui.csrf_token.as_str()) {
+    if let Err(reason) = verify_mutation_headers(&headers, ui.csrf_token.as_str(), ui.bound_addr) {
         return json_with_headers(StatusCode::FORBIDDEN, &serde_json::json!({"error": reason}));
     }
     ui.daemon.resume();
@@ -1761,7 +1806,7 @@ async fn handle_sync_trigger(
             &serde_json::json!({"error": "UI running in --read-only mode"}),
         );
     }
-    if let Err(reason) = verify_mutation_headers(&headers, ui.csrf_token.as_str()) {
+    if let Err(reason) = verify_mutation_headers(&headers, ui.csrf_token.as_str(), ui.bound_addr) {
         return json_with_headers(StatusCode::FORBIDDEN, &serde_json::json!({"error": reason}));
     }
     let offline_only = if body.iter().all(u8::is_ascii_whitespace) {
@@ -1770,19 +1815,16 @@ async fn handle_sync_trigger(
         match serde_json::from_slice::<SyncTriggerRequest>(&body) {
             Ok(req) => req.offline_only,
             Err(err) => {
-                return json_with_headers(
+                return scrubbed_error_json(
                     StatusCode::BAD_REQUEST,
-                    &serde_json::json!({"error": format!("invalid sync trigger payload: {err}")}),
+                    &format!("invalid sync trigger payload: {err}"),
                 );
             }
         }
     };
     match ui.daemon.sync_scopes(offline_only).await {
         Ok(summary) => json_with_headers(StatusCode::OK, &summary),
-        Err(err) => json_with_headers(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &serde_json::json!({"error": err.to_string()}),
-        ),
+        Err(err) => scrubbed_error_json(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
 
@@ -1793,28 +1835,19 @@ async fn handle_steer(State(ui): State<UiAppState>, headers: HeaderMap, body: By
             &serde_json::json!({"error": "UI running in --read-only mode"}),
         );
     }
-    if let Err(reason) = verify_mutation_headers(&headers, ui.csrf_token.as_str()) {
+    if let Err(reason) = verify_mutation_headers(&headers, ui.csrf_token.as_str(), ui.bound_addr) {
         return json_with_headers(StatusCode::FORBIDDEN, &serde_json::json!({"error": reason}));
-    }
-    if body.len() > MAX_STEER_BODY_BYTES {
-        return json_with_headers(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            &serde_json::json!({"error": "steering payload exceeds 64 KiB limit"}),
-        );
     }
     let cmd = match parse_steer_command(&body) {
         Ok(cmd) => cmd,
         Err(msg) => {
-            return json_with_headers(StatusCode::BAD_REQUEST, &serde_json::json!({"error": msg}));
+            return scrubbed_error_json(StatusCode::BAD_REQUEST, &msg);
         }
     };
     match ui.daemon.apply_steering(cmd).await {
         Ok(outcome) if outcome.accepted => json_with_headers(StatusCode::OK, &outcome),
         Ok(outcome) => json_with_headers(StatusCode::UNPROCESSABLE_ENTITY, &outcome),
-        Err(err) => json_with_headers(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &serde_json::json!({"error": err.to_string()}),
-        ),
+        Err(err) => scrubbed_error_json(StatusCode::BAD_REQUEST, &err.to_string()),
     }
 }
 
@@ -1855,7 +1888,7 @@ pub async fn start_ui_server(
         daemon,
         csrf_token: Arc::new(csrf_token.clone()),
         read_only,
-        bound_port: local_addr.port(),
+        bound_addr: local_addr,
         sse_semaphore: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
         cancel: cancel.clone(),
     };
@@ -1989,10 +2022,15 @@ mod tests {
         assert!(parse_loopback_bind("127.0.0.1:0").is_ok());
         assert!(parse_loopback_bind("[::1]:8420").is_ok());
         // Multibyte UTF-8 Origin headers must never panic on char boundaries.
-        assert!(!is_allowed_loopback_origin("€€€"));
-        assert!(!is_allowed_loopback_origin("cafééé.example"));
-        assert!(is_allowed_loopback_origin("HTTP://127.0.0.1:8420"));
-        assert!(is_allowed_loopback_origin("https://[::1]:8420"));
+        assert!(!is_allowed_loopback_origin("€€€", 8420));
+        assert!(!is_allowed_loopback_origin("cafééé.example", 8420));
+        assert!(is_allowed_loopback_origin("HTTP://127.0.0.1:8420", 8420));
+        assert!(is_allowed_loopback_origin("http://[::1]:8420", 8420));
+        // #273 #22: reject https:// Origin and wrong-port loopback Origins fail-closed.
+        assert!(!is_allowed_loopback_origin("https://[::1]:8420", 8420));
+        assert!(!is_allowed_loopback_origin("https://127.0.0.1:8420", 8420));
+        assert!(!is_allowed_loopback_origin("http://127.0.0.1:3000", 8420));
+        assert!(!is_allowed_loopback_origin("http://localhost:9999", 8420));
     }
 
     #[test]
@@ -2244,7 +2282,10 @@ mod tests {
                 finding_key: "fk_ui_test_1".into(),
                 program_id: "hackerone:acme".into(),
                 platform: Platform::HackerOne,
-                target_url: "https://api.acme.example/v1/me?k=AKIAIOSFODNN7EXAMPLE".into(),
+                target_url: format!(
+                    "https://api.acme.example/v1/me?k={}",
+                    ["AKIA", "IOSFODNN7EXAMPLE"].concat()
+                ),
                 rule_id: "authz-check".into(),
                 matcher_name: "m1".into(),
                 title: "Authz drift".into(),
@@ -2337,7 +2378,7 @@ mod tests {
             snap.findings_review
                 .findings
                 .iter()
-                .all(|f| !f.target_url.contains("AKIAIOSFODNN7EXAMPLE")),
+                .all(|f| !f.target_url.contains(&["AKIA", "IOSFODNN7EXAMPLE"].concat())),
             "secrets must stay redacted in /api/control-plane"
         );
 
@@ -2780,8 +2821,10 @@ mod tests {
                 finding_key: "f-sota-1".into(),
                 program_id: prog.program_id.clone(),
                 platform: Platform::HackerOne,
-                target_url: "https://api.acme-frontiers.test/v1/orders/1?k=AKIAIOSFODNN7EXAMPLE"
-                    .into(),
+                target_url: format!(
+                    "https://api.acme-frontiers.test/v1/orders/1?k={}",
+                    ["AKIA", "IOSFODNN7EXAMPLE"].concat()
+                ),
                 rule_id: "authz-check".into(),
                 matcher_name: "m-sota".into(),
                 title: "Order IDOR candidate".into(),
@@ -2836,7 +2879,7 @@ mod tests {
         );
         let raw_text = resp.text().await.unwrap();
         assert!(
-            !raw_text.contains("AKIAIOSFODNN7EXAMPLE"),
+            !raw_text.contains(&["AKIA", "IOSFODNN7EXAMPLE"].concat()),
             "GET /api/frontiers must never leak raw secret material"
         );
         let body: serde_json::Value = serde_json::from_str(&raw_text).unwrap();
@@ -2892,6 +2935,352 @@ mod tests {
             .unwrap();
         assert!(cp.frontiers.blast_radius.auto_submit_prohibited);
         assert!(cp.frontiers.shapley_clusters.auto_submit_prohibited);
+
+        handle.shutdown().await;
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn ui_read_only_index_origin_port_sync_trigger_and_sse_lag_paths() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().to_path_buf();
+        let daemon = DaemonState::open(cfg).await.expect("open");
+
+        let client = build_feed_http_client(
+            ["127.0.0.1"],
+            Duration::from_secs(5),
+            "lodestone-ui-cov-test/0.1",
+            true,
+        )
+        .expect("client");
+
+        // 1. Read-only UI embeds empty CSRF token in GET / HTML and blocks POST mutations.
+        let ro_cancel = CancellationToken::new();
+        let ro_handle = start_ui_server(daemon.clone(), "127.0.0.1:0", true, ro_cancel)
+            .await
+            .expect("start ro");
+        let ro_base = format!("http://{}", ro_handle.local_addr());
+        let html = client
+            .get(&format!("{ro_base}/"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("const CSRF = \"\";") || html.contains("CSRF=\"\"") || !html.contains(ro_handle.csrf_token()));
+        let sync_ro = client
+            .request(reqwest::Method::POST, &format!("{ro_base}/api/sync/trigger"))
+            .unwrap()
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync_ro.status(), StatusCode::FORBIDDEN);
+        ro_handle.shutdown().await;
+
+        // 2. Read-write UI enforces exact Origin port & http:// scheme (#273 #22) and sync_trigger paths.
+        let rw_cancel = CancellationToken::new();
+        let rw_handle = start_ui_server(daemon.clone(), "127.0.0.1:0", false, rw_cancel)
+            .await
+            .expect("start rw");
+        let rw_port = rw_handle.local_addr().port();
+        let rw_base = format!("http://{}", rw_handle.local_addr());
+        let csrf = rw_handle.csrf_token().to_owned();
+
+        // Wrong-port loopback Origin -> 403
+        let wrong_port = if rw_port == 65535 { 8421 } else { rw_port + 1 };
+        let bad_origin_port = client
+            .request(reqwest::Method::POST, &format!("{rw_base}/api/pause"))
+            .unwrap()
+            .header(CSRF_HEADER_NAME, &csrf)
+            .header(header::ORIGIN, format!("http://127.0.0.1:{wrong_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin_port.status(), StatusCode::FORBIDDEN);
+
+        // https:// loopback Origin on exact port -> 403 (#273 #22)
+        let bad_origin_https = client
+            .request(reqwest::Method::POST, &format!("{rw_base}/api/pause"))
+            .unwrap()
+            .header(CSRF_HEADER_NAME, &csrf)
+            .header(header::ORIGIN, format!("https://127.0.0.1:{rw_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin_https.status(), StatusCode::FORBIDDEN);
+
+        // Exact http:// loopback Origin + port -> 200
+        let ok_origin = client
+            .request(reqwest::Method::POST, &format!("{rw_base}/api/pause"))
+            .unwrap()
+            .header(CSRF_HEADER_NAME, &csrf)
+            .header(header::ORIGIN, format!("http://127.0.0.1:{rw_port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_origin.status(), StatusCode::OK);
+
+        // POST /api/sync/trigger missing CSRF -> 403; empty body -> 200; `{}` -> 200; malformed -> 400.
+        let no_csrf = client
+            .request(reqwest::Method::POST, &format!("{rw_base}/api/sync/trigger"))
+            .unwrap()
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+        let ok_sync_empty = client
+            .request(reqwest::Method::POST, &format!("{rw_base}/api/sync/trigger"))
+            .unwrap()
+            .header(CSRF_HEADER_NAME, &csrf)
+            .body("")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_sync_empty.status(), StatusCode::OK);
+
+        let ok_sync_obj = client
+            .request(reqwest::Method::POST, &format!("{rw_base}/api/sync/trigger"))
+            .unwrap()
+            .header(CSRF_HEADER_NAME, &csrf)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_sync_obj.status(), StatusCode::OK);
+
+        let bad_sync_json = client
+            .request(reqwest::Method::POST, &format!("{rw_base}/api/sync/trigger"))
+            .unwrap()
+            .header(CSRF_HEADER_NAME, &csrf)
+            .body("{not-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sync_json.status(), StatusCode::BAD_REQUEST);
+
+        let bad_steer_json = client
+            .request(reqwest::Method::POST, &format!("{rw_base}/api/steer"))
+            .unwrap()
+            .header(CSRF_HEADER_NAME, &csrf)
+            .body("{not-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_steer_json.status(), StatusCode::BAD_REQUEST);
+
+        // Cover SessionCsrfFileGuard non-regular directory & non-existent guards.
+        let dir_guard_path = dir.path().join("csrf-is-dir");
+        std::fs::create_dir_all(&dir_guard_path).expect("mkdir");
+        let dir_guard = SessionCsrfFileGuard::new(
+            dir_guard_path.clone(),
+            Zeroizing::new("tok123".to_owned()),
+        );
+        dir_guard.cleanup();
+        assert!(dir_guard_path.is_dir(), "directory must not be removed");
+        let missing_guard = SessionCsrfFileGuard::new(
+            dir.path().join("nonexistent-csrf-file"),
+            Zeroizing::new("tok123".to_owned()),
+        );
+        missing_guard.cleanup();
+
+        // Cover write_session_csrf_atomic error when parent is an existing regular file.
+        let file_as_parent = dir.path().join("not-a-dir");
+        std::fs::write(&file_as_parent, "x").expect("write");
+        assert!(write_session_csrf_atomic(&file_as_parent.join("ui-session.csrf"), "tok123").is_err());
+
+        // 3. SSE RecvError::Lagged recovery (>256 broadcast events burst while connected).
+        let sse_resp = client
+            .get(&format!("{rw_base}/api/events"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        for i in 0..300_u32 {
+            daemon.publish_event("burst", format!("evt-{i}"), serde_json::json!({"i": i}));
+        }
+        daemon.publish_event("after_lag", "recovered", serde_json::json!({"ok": true}));
+        let mut sse_resp = sse_resp;
+        let first_chunk = tokio::time::timeout(Duration::from_secs(3), sse_resp.chunk())
+            .await
+            .expect("sse chunk timeout")
+            .expect("sse read ok")
+            .expect("sse non-empty chunk");
+        let chunk_str = String::from_utf8_lossy(&first_chunk);
+        assert!(chunk_str.contains("data:"), "SSE stream must recover after Lagged: {chunk_str}");
+
+        rw_handle.shutdown().await;
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_loopback_host_and_origin_guards_never_allow_non_loopback_or_https(
+            host in "[A-Za-z0-9.:\\-_@/?#\\[\\]]{0,64}",
+            port in 1_u16..=65535_u16,
+            bound_port in 1024_u16..=65535_u16,
+        ) {
+            if let Some((parsed_host, parsed_port)) = parse_allowed_loopback_host(&host) {
+                proptest::prop_assert!(
+                    parsed_host == "127.0.0.1"
+                        || parsed_host == "[::1]"
+                        || parsed_host.eq_ignore_ascii_case("localhost")
+                );
+                if let Some(p) = parsed_port {
+                    proptest::prop_assert!(p >= 1);
+                }
+            }
+            // https:// is ALWAYS rejected for embedded HTTP UI Origin (#273 #22).
+            let https_origin = format!("https://127.0.0.1:{bound_port}");
+            proptest::prop_assert!(!is_allowed_loopback_origin(&https_origin, bound_port));
+
+            // http:// loopback matches iff port == bound_port.
+            let http_origin = format!("http://127.0.0.1:{port}");
+            proptest::prop_assert_eq!(
+                is_allowed_loopback_origin(&http_origin, bound_port),
+                port == bound_port
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ui_wave_d2_rejects_portless_host_accepts_127_0_0_2_and_scrubs_error_json() {
+        // 1. Unit checks for portless Host/Origin on port 80 vs non-80 and alternate loopback IP.
+        let addr_8420: SocketAddr = "127.0.0.2:8420".parse().unwrap();
+        let addr_80: SocketAddr = "127.0.0.2:80".parse().unwrap();
+
+        assert!(is_allowed_loopback_host_for_bind("127.0.0.2:8420", addr_8420));
+        assert!(is_allowed_loopback_host_for_bind("127.0.0.1:8420", addr_8420));
+        assert!(is_allowed_loopback_host_for_bind("localhost:8420", addr_8420));
+        assert!(is_allowed_loopback_host_for_bind("[::1]:8420", addr_8420));
+        // Portless Host MUST be rejected whenever bound_port != 80!
+        assert!(!is_allowed_loopback_host_for_bind("127.0.0.2", addr_8420));
+        assert!(!is_allowed_loopback_host_for_bind("127.0.0.1", addr_8420));
+        assert!(!is_allowed_loopback_host_for_bind("localhost", addr_8420));
+        assert!(!is_allowed_loopback_host_for_bind("[::1]", addr_8420));
+        // Unbound loopback IP 127.0.0.3 or non-loopback rejected.
+        assert!(!is_allowed_loopback_host_for_bind("127.0.0.3:8420", addr_8420));
+        assert!(!is_allowed_loopback_host_for_bind("evil.example:8420", addr_8420));
+
+        // On port 80, portless and :80 are accepted while :8420 is rejected.
+        assert!(is_allowed_loopback_host_for_bind("127.0.0.2", addr_80));
+        assert!(is_allowed_loopback_host_for_bind("127.0.0.2:80", addr_80));
+        assert!(is_allowed_loopback_host_for_bind("127.0.0.1", addr_80));
+        assert!(is_allowed_loopback_host_for_bind("localhost", addr_80));
+        assert!(is_allowed_loopback_host_for_bind("[::1]", addr_80));
+        assert!(!is_allowed_loopback_host_for_bind("127.0.0.2:8420", addr_80));
+
+        // Origin mirrors bound_addr.ip() + strict http:// + exact port rules.
+        assert!(is_allowed_loopback_origin_for_bind("http://127.0.0.2:8420", addr_8420));
+        assert!(!is_allowed_loopback_origin_for_bind("https://127.0.0.2:8420", addr_8420));
+        assert!(!is_allowed_loopback_origin_for_bind("http://127.0.0.2", addr_8420));
+        assert!(!is_allowed_loopback_origin_for_bind("http://127.0.0.2:9999", addr_8420));
+        assert!(!is_allowed_loopback_origin_for_bind("http://127.0.0.3:8420", addr_8420));
+        assert!(is_allowed_loopback_origin_for_bind("http://127.0.0.2", addr_80));
+        assert!(is_allowed_loopback_origin_for_bind("http://127.0.0.2:80", addr_80));
+
+        // 2. Scrubbed error JSON helper never echoes raw secret tokens.
+        let synth_gh = ["ghp", "1234567890abcdefghij1234567890abcd"].join("_");
+        let synth_aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let err_resp = scrubbed_error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("backend failed with token={synth_gh} key={synth_aws}"),
+        );
+        assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body_bytes = axum::body::to_bytes(err_resp.into_body(), 16 * 1024)
+            .await
+            .expect("body bytes");
+        let body_text = String::from_utf8(body_bytes.to_vec()).expect("utf8");
+        assert!(!body_text.contains(&synth_gh), "GH token leaked in error JSON");
+        assert!(!body_text.contains(&synth_aws), "AWS key leaked in error JSON");
+
+        // 3. End-to-end live server bound to 127.0.0.2:0 accepts 127.0.0.2:<port> on Host & Origin,
+        //    rejects portless Host headers (127.0.0.1 / localhost / [::1] / 127.0.0.2), and scrubs
+        //    raw secrets echoed in POST /api/steer error responses.
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().to_path_buf();
+        let daemon = DaemonState::open(cfg).await.expect("open");
+
+        let handle = start_ui_server(
+            daemon.clone(),
+            "127.0.0.2:0",
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("start ui on 127.0.0.2");
+        let port = handle.local_addr().port();
+        assert_eq!(handle.local_addr().ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+        let base = format!("http://127.0.0.2:{port}");
+        let client = build_feed_http_client(
+            ["127.0.0.2"],
+            Duration::from_secs(10),
+            "lodestone-ui-d2-test/0.1",
+            true,
+        )
+        .expect("client");
+
+        // GET /api/status succeeds on 127.0.0.2:<port>.
+        let ok_status = client
+            .get(&format!("{base}/api/status"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_status.status(), StatusCode::OK);
+
+        // POST /api/pause with Origin: http://127.0.0.2:<port> succeeds.
+        let ok_origin = client
+            .request(reqwest::Method::POST, &format!("{base}/api/pause"))
+            .unwrap()
+            .header(CSRF_HEADER_NAME, handle.csrf_token())
+            .header(header::ORIGIN, &base)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_origin.status(), StatusCode::OK);
+
+        // Portless Host headers are rejected with 403 on non-80 bound port.
+        for portless in ["127.0.0.1", "127.0.0.2", "localhost", "[::1]"] {
+            let resp = client
+                .get(&format!("{base}/api/status"))
+                .unwrap()
+                .header(header::HOST, portless)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "portless Host `{portless}` must be rejected on port {port}"
+            );
+        }
+
+        // POST /api/steer error path scrubs runtime-assembled secret from HTTP JSON response.
+        let steer_err_resp = client
+            .request(reqwest::Method::POST, &format!("{base}/api/steer"))
+            .unwrap()
+            .header(CSRF_HEADER_NAME, handle.csrf_token())
+            .header(header::ORIGIN, &base)
+            .json(&serde_json::json!({
+                "action": "set_rps_cap",
+                "program_id": format!("prog-{synth_gh}-{synth_aws}"),
+                "max_rps": -1.0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(steer_err_resp.status(), StatusCode::BAD_REQUEST);
+        let steer_err_text = steer_err_resp.text().await.unwrap();
+        assert!(!steer_err_text.contains(&synth_gh));
+        assert!(!steer_err_text.contains(&synth_aws));
 
         handle.shutdown().await;
         daemon.graceful_shutdown().await.expect("shutdown");

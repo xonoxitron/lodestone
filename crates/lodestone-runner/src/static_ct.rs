@@ -1473,5 +1473,113 @@ mod tests {
         let (parsed_bad, dropped_bad) = parse_c2sp_tile_entries(&bad_fp);
         assert!(parsed_bad.is_empty());
         assert_eq!(dropped_bad, 1);
+
+        // Valid parse_c2sp_tile_entries covering BOTH x509_entry (0) and precert_entry (1)
+        // via checked encoders (exercising parse_c2sp_tile_entries closure + try_encode_* Ok paths).
+        let x509_checked = try_encode_c2sp_x509_tile_leaf(
+            1_760_000_040_000,
+            &wrap_tbs_as_x509_cert_der(&tbs),
+            b"ext",
+            &[[0x11_u8; 32]],
+        )
+        .expect("x509 encode");
+        let precert_checked = try_encode_c2sp_precert_tile_leaf(
+            1_760_000_041_000,
+            [0x22_u8; 32],
+            &tbs,
+            b"ext",
+            &wrap_tbs_as_x509_cert_der(&tbs),
+            &[[0x33_u8; 32]],
+        )
+        .expect("precert encode");
+        let mut combined_tile = Vec::new();
+        combined_tile.extend_from_slice(&x509_checked);
+        combined_tile.extend_from_slice(&precert_checked);
+        let (parsed_ok, dropped_ok) = parse_c2sp_tile_entries(&combined_tile);
+        assert_eq!(dropped_ok, 0);
+        assert_eq!(parsed_ok.len(), 2);
+        assert_eq!(parsed_ok[0].entry_type, CtEntryType::X509Entry);
+        assert_eq!(parsed_ok[1].entry_type, CtEntryType::PrecertEntry);
+        assert_eq!(parsed_ok[1].issuer_key_hash, Some([0x22_u8; 32]));
+        assert!(parsed_ok[0].dns_names.contains(&"api.acme.example".to_owned()));
+
+        // Checked precert chain_fingerprints overflow + delta conversion + max_decompressed_bytes builder.
+        let too_many_fps = vec![[0_u8; 32]; 2049];
+        assert!(try_encode_c2sp_precert_tile_leaf(1, [0; 32], &[], &[], &[], &too_many_fps).is_err());
+        let custom_mon = StaticCtMonitor::new("h1:acme", DomainSuffixTrie::new())
+            .with_max_decompressed_bytes(1024);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &vec![b'A'; 4096]).expect("write bomb");
+        let bomb_bytes = gz.finish().expect("finish bomb");
+        assert!(custom_mon.scan_gzip_tile(&bomb_bytes, &scope).is_err());
+        assert_eq!(report.deltas.len(), 1);
+        assert_eq!(report.deltas[0].kind, DeltaEventKind::CertNewlyMinted);
+
+        // DomainSuffixTrie sibling branches & reversed label ordering (`a.b.acme.example` vs `b.acme.example` vs `c.acme.example`).
+        let mut multi_trie = DomainSuffixTrie::new();
+        multi_trie.insert_apex("z.acme.example");
+        multi_trie.insert_apex("a.acme.example");
+        multi_trie.insert_apex("m.acme.example");
+        multi_trie.insert_apex("sub.a.acme.example");
+        assert!(multi_trie.matches("a.acme.example"));
+        assert!(multi_trie.matches("sub.a.acme.example"));
+        assert!(multi_trie.matches("m.acme.example"));
+        assert!(!multi_trie.matches("other.acme.example"));
+
+        // Truncated x509 / precert wire streams & invalid precert TBS DER drop cleanly.
+        let mut trunc_x509 = Vec::new();
+        trunc_x509.extend_from_slice(&1_u64.to_be_bytes());
+        trunc_x509.extend_from_slice(&0_u16.to_be_bytes());
+        push_u24_vec_bounded(&mut trunc_x509, b"short");
+        // Missing extensions/fingerprints
+        assert_eq!(parse_c2sp_tile_entries(&trunc_x509).1, 1);
+
+        let mut trunc_precert = Vec::new();
+        trunc_precert.extend_from_slice(&1_u64.to_be_bytes());
+        trunc_precert.extend_from_slice(&1_u16.to_be_bytes());
+        trunc_precert.extend_from_slice(&[0_u8; 10]); // truncated issuer_key_hash (< 32)
+        assert_eq!(parse_c2sp_tile_entries(&trunc_precert).1, 1);
+
+        let mut bad_precert_tbs = Vec::new();
+        bad_precert_tbs.extend_from_slice(&1_u64.to_be_bytes());
+        bad_precert_tbs.extend_from_slice(&1_u16.to_be_bytes());
+        bad_precert_tbs.extend_from_slice(&[0xaa_u8; 32]);
+        push_u24_vec_bounded(&mut bad_precert_tbs, b"NOT_VALID_TBS_DER");
+        push_u16_vec_bounded(&mut bad_precert_tbs, &[]);
+        push_u24_vec_bounded(&mut bad_precert_tbs, b"pre");
+        push_u16_vec_bounded(&mut bad_precert_tbs, &[]);
+        assert_eq!(parse_c2sp_tile_entries(&bad_precert_tbs).1, 1);
+
+        // 24-bit wire length overflow checks on BOTH x509 and precert checked encoders.
+        let over_u24 = vec![0_u8; MAX_U24_LEN + 1];
+        assert!(try_encode_c2sp_x509_tile_leaf(1, &over_u24, &[], &[]).is_err());
+        assert!(try_encode_c2sp_precert_tile_leaf(1, [0; 32], &over_u24, &[], &[], &[]).is_err());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_parse_c2sp_tile_and_gzip_never_panic_on_arbitrary_bytes(
+            raw in proptest::collection::vec(proptest::num::u8::ANY, 0..256),
+        ) {
+            let (entries, _drops) = parse_c2sp_tile_entries(&raw);
+            proptest::prop_assert!(entries.len() <= raw.len());
+            let _ = decompress_gzip_capped(&raw, 4096);
+        }
+
+        #[test]
+        fn prop_domain_suffix_trie_wildcard_and_apex_soundness(
+            label in "[a-z0-9]{1,12}",
+            sub in "[a-z0-9]{1,12}",
+            include_apex in proptest::bool::ANY,
+        ) {
+            let domain = format!("{label}.example");
+            let child = format!("{sub}.{domain}");
+            let mut trie = DomainSuffixTrie::new();
+            trie.insert_wildcard(&domain, include_apex);
+            proptest::prop_assert!(trie.matches(&child));
+            proptest::prop_assert_eq!(trie.matches(&domain), include_apex);
+            let unrelated = format!("not-{domain}");
+            proptest::prop_assert!(!trie.matches(&unrelated));
+        }
     }
 }

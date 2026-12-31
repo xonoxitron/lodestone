@@ -1,15 +1,31 @@
-//! Passive Asset Inventory, Post-DNS Fail-Closed Gate, Captured Telemetry Normalizer,
-//! and Zero-`serde_yaml` Read-Only Template Metadata Indexer.
+//! Passive & Active ProjectDiscovery Pipeline Stages, Post-DNS Fail-Closed Gate,
+//! Telemetry Normalizer, and Zero-`serde_yaml` Read-Only Template Metadata Indexer.
 //!
-//! All stages operate strictly within defensive asset inventory & compliance boundaries:
+//! All stages operate strictly under fail-closed authorized scope governance (`ScopeEvaluator`,
+//! `ProgramPolicy`, loopback `ScopeEgressProxy`, and GCRA rate caps):
 //! - [`PassiveSubdomainStage`] + [`ChaosCliAdapter`]: passive FQDN discovery (`subfinder` +
 //!   env-only `chaos` with zero-key graceful fallback), filtering every output FQDN through
 //!   [`ScopeEvaluator`].
 //! - [`DnsGateStage`] + [`AsnMapEnricher`]: validates **every `cname[]` hop** and **100% of
 //!   `a[]`/`aaaa[]` RRs** against [`ScopeEvaluator`] and unconditional hard-blocks.
-//! - [`TelemetryIngestStage`]: passively normalizes captured `tlsx`/`httpx`/`katana`/`nuclei`
-//!   JSONL and OASIS SARIF 2.1.0 records into [`AssetObservables`], [`GraphNode`]/[`GraphEdge`]
-//!   with `scope_distance`, and secret-redacted [`Finding`] candidates.
+//! - [`HttpProbeStage`]: active `httpx` (and optional pre-DNS-pinned `tlsx`) HTTP/TLS probing
+//!   routed through loopback `ScopeEgressProxy` via child `HTTP_PROXY`/`HTTPS_PROXY` env (zero
+//!   proxy tokens in `argv`), with sanitized `ProgramPolicy::required_headers` (`-H`), capped
+//!   `-rl`, and streaming stdout JSONL directly into [`TelemetryIngestStage`].
+//! - [`WebCrawlStage`]: active `katana` FQDN-scoped crawling routed through loopback
+//!   `ScopeEgressProxy` via child `HTTP_PROXY`/`HTTPS_PROXY` env (`-fs fqdn`, bounded depth
+//!   `1..=5`, sanitized `-H`, `-rl` capped to policy).
+//! - [`PortDiscoveryStage`]: active `naabu` bounded port inventory with single-lookup pre-DNS
+//!   RRset + CNAME + hard-block pinning (passing ONLY validated public IP literals plus
+//!   `-exclude-ip` hard-block CIDRs and policy-capped `-rate`).
+//! - [`ActiveTemplateScanStage`]: active `nuclei` HTTP-only (`-pt http`, `-ni`) template
+//!   orchestration strictly gated behind [`ActiveScanPolicy`] (`authorized_active: true`,
+//!   non-empty explicit `templates` or `tags`, zero overlap with prohibited `-etags`), loopback
+//!   `ScopeEgressProxy` via child env, sanitized `-H`, policy-capped `-rl`/`-c`, and direct
+//!   secret-redacted [`TelemetryIngestStage`] ingestion.
+//! - [`TelemetryIngestStage`]: normalizes `tlsx`/`httpx`/`katana`/`nuclei` JSONL and OASIS
+//!   SARIF 2.1.0 records into [`AssetObservables`], [`GraphNode`]/[`GraphEdge`] with
+//!   `scope_distance`, and secret-redacted [`Finding`] candidates.
 //! - [`TemplateMetadataIndex`]: zero-`serde_yaml` read-only YAML template metadata indexer
 //!   and catalog differ for operator review.
 
@@ -17,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -25,16 +41,18 @@ use ipnet::IpNet;
 use lodestone_core::{
     blake3_hex, canonical_finding_key, deterministic_graph_node_id, is_hard_blocked_hostname,
     is_hard_blocked_ip, now_unix_secs, validate_resolved_rrset, AdapterStatus, AssetObservables,
-    CommandExecutor, DeltaEvent, DeltaEventKind, ExcavatedArtifact, Finding, FindingSeverity,
-    FindingStatus, GraphEdge, GraphNode, Platform, ScopeAction, ScopeCandidate, ScopeDecision,
-    ScopeDenyReason, ScopeEvaluator, SecretRedactor, Stage, StageAdapter, StageContext, StageError,
-    StageInput, StageOutput, StageStats, Trusted,
+    AutomationPolicy, CommandExecutor, DeltaEvent, DeltaEventKind, ExcavatedArtifact, Finding,
+    FindingSeverity, FindingStatus, GraphEdge, GraphNode, Platform, ProgramPolicy, ScopeAction,
+    ScopeCandidate, ScopeDecision, ScopeDenyReason, ScopeEvaluator, SecretRedactor, Stage,
+    StageAdapter, StageContext, StageError, StageInput, StageOutput, StageStats, Trusted,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
-use url::Url;
-use zeroize::Zeroizing;
+use url::{Host, Url};
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::proxy::{ProxyDnsResolver, SystemDnsResolver};
 use crate::subprocess::{build_budgeted_command_spec, BinaryRegistry};
 
 /// Maximum template YAML file size read by [`TemplateMetadataIndex`] (`512 KiB`).
@@ -271,6 +289,7 @@ impl StageAdapter for ChaosCliAdapter {
     }
 }
 
+
 /// Passive subdomain inventory stage combining `subfinder -dL <file> -oJ -cs -silent -nc -duc`
 /// with optional [`ChaosCliAdapter`] enrichment, enforcing [`ScopeEvaluator`] on EVERY output FQDN.
 pub struct PassiveSubdomainStage {
@@ -489,6 +508,7 @@ impl StageAdapter for PassiveSubdomainStage {
         Ok(stats)
     }
 }
+
 
 /// Enrichment metadata returned by [`AsnMapEnricher`] for a resolved public IP.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1060,6 +1080,7 @@ impl StageAdapter for DnsGateStage {
     }
 }
 
+
 /// Normalized batch returned by [`TelemetryIngestStage::ingest_records`].
 #[derive(Debug, Clone, Default)]
 pub struct TelemetryIngestBatch {
@@ -1220,6 +1241,19 @@ impl TelemetryIngestStage {
             })
             .collect();
         batch
+    }
+
+    /// Convenience wrapper normalizing raw JSONL / OASIS SARIF 2.1.0 lines for `program_id`
+    /// (inferring [`Platform`] from the `program_id` prefix) via [`Self::ingest_records`].
+    #[must_use]
+    pub fn ingest_jsonl_lines(
+        &self,
+        program_id: &str,
+        lines: &[String],
+        scope: &dyn ScopeEvaluator,
+    ) -> TelemetryIngestBatch {
+        let platform = infer_platform_from_program_id(program_id);
+        self.ingest_records(program_id, platform, lines, scope)
     }
 
     /// Groups multi-program [`StageInput`] telemetry records by `program_id`, infers each
@@ -1529,6 +1563,7 @@ impl TelemetryIngestStage {
             .and_then(first_string_or_array_item);
 
         let safe_target_url = scrub_url_query_secrets(&norm_url, &self.redactor);
+        let safe_title = self.redactor.scrub(&title);
         let raw_evidence = val
             .get("extracted-results")
             .or_else(|| val.get("curl-command"))
@@ -1542,7 +1577,7 @@ impl TelemetryIngestStage {
             &safe_target_url,
             &rule_id,
             &matcher_name,
-            &title,
+            &safe_title,
             severity,
             cwe_id,
             cve_id,
@@ -1644,6 +1679,7 @@ impl TelemetryIngestStage {
                     .get(rule_id)
                     .cloned()
                     .unwrap_or_else(|| rule_id.to_owned());
+                let safe_title = self.redactor.scrub(&title);
                 let safe_target_url = scrub_url_query_secrets(&norm_url, &self.redactor);
                 let finding = build_candidate_finding(
                     program_id,
@@ -1651,7 +1687,7 @@ impl TelemetryIngestStage {
                     &safe_target_url,
                     rule_id,
                     "",
-                    &title,
+                    &safe_title,
                     severity,
                     None,
                     None,
@@ -1769,6 +1805,1862 @@ impl StageAdapter for TelemetryIngestStage {
         }
 
         stats.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(stats)
+    }
+}
+
+// ============================================================================
+// ACTIVE PROJECTDISCOVERY CLI STAGES (httpx/tlsx, katana, naabu, nuclei)
+// ============================================================================
+
+/// Default maximum top-ports count for [`PortDiscoveryStage`] when no explicit port list is given.
+const DEFAULT_NAABU_TOP_PORTS: u16 = 100;
+const MAX_NAABU_TOP_PORTS: u16 = 1000;
+const DEFAULT_KATANA_DEPTH: u8 = 2;
+const MAX_KATANA_DEPTH: u8 = 5;
+
+fn enforce_active_automation_policy(
+    policy: &ProgramPolicy,
+    stage_name: &str,
+) -> Result<(), StageError> {
+    if matches!(
+        policy.automation_mode,
+        AutomationPolicy::PassiveOnly | AutomationPolicy::ManualOnly
+    ) {
+        return Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+            detail: format!(
+                "{stage_name} refused: program automation_mode is {:?}",
+                policy.automation_mode
+            ),
+        }));
+    }
+    Ok(())
+}
+
+/// Validates that an active HTTP/crawl/template stage is bound strictly to a loopback
+/// `http://` [`crate::proxy::ScopeEgressProxy`] URL (`127.0.0.1:<port>` or `[::1]:<port>`).
+fn validate_loopback_proxy_url(proxy_url: Option<&str>) -> Result<Zeroizing<String>, StageError> {
+    let raw = proxy_url.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+        StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+            detail: "active HTTP stage requires an explicit loopback EgressComplianceProxy URL"
+                .into(),
+        })
+    })?;
+    if raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+            detail: "proxy URL contains forbidden control characters or whitespace".into(),
+        }));
+    }
+    let parsed = Url::parse(raw).map_err(|_| {
+        StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+            detail: "proxy URL is malformed".into(),
+        })
+    })?;
+    if parsed.scheme() != "http" {
+        return Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+            detail: "EgressComplianceProxy URL must use http:// scheme".into(),
+        }));
+    }
+    let is_loopback_ip = match parsed.host() {
+        Some(Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(Host::Ipv6(v6)) => v6.is_loopback(),
+        _ => false,
+    };
+    if !is_loopback_ip {
+        return Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+            detail: "EgressComplianceProxy URL must bind strictly to a loopback IP (127.0.0.1 or [::1])"
+                .into(),
+        }));
+    }
+    if parsed.port().is_none_or(|p| p == 0) {
+        return Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+            detail: "EgressComplianceProxy URL requires an explicit non-zero port".into(),
+        }));
+    }
+    Ok(Zeroizing::new(parsed.as_str().to_owned()))
+}
+
+fn compute_capped_rps(configured_rps: Option<u32>, policy: &ProgramPolicy) -> u32 {
+    let policy_rps = if policy.max_rps.is_finite() && policy.max_rps >= 1.0 {
+        (policy.max_rps.floor() as u32).clamp(1, 500)
+    } else {
+        1
+    };
+    configured_rps.map_or(policy_rps, |c| c.max(1).min(policy_rps))
+}
+
+fn compute_capped_concurrency(configured: Option<u32>, policy: &ProgramPolicy) -> u32 {
+    let policy_conc = policy.max_concurrency.clamp(1, 64);
+    configured.map_or(policy_conc, |c| c.max(1).min(policy_conc))
+}
+
+fn validate_active_url_target(raw: &str, scope: &dyn ScopeEvaluator) -> Option<String> {
+    let allow_loopback = scope.allow_loopback_sim();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let url_str = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else {
+        let host = normalize_valid_fqdn(trimmed)?;
+        format!("https://{host}")
+    };
+    let parsed = Url::parse(&url_str).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port() == Some(0)
+    {
+        return None;
+    }
+    match parsed.host()? {
+        Host::Domain(d) => {
+            let norm = d.trim_end_matches('.').to_ascii_lowercase();
+            if is_hard_blocked_hostname(&norm, allow_loopback) {
+                return None;
+            }
+        }
+        Host::Ipv4(v4) => {
+            let ip = IpAddr::V4(v4);
+            if is_hard_blocked_ip(ip, allow_loopback).is_some()
+                || !scope.evaluate_ip(ip, ScopeAction::ActiveSafe).is_allowed()
+            {
+                return None;
+            }
+        }
+        Host::Ipv6(v6) => {
+            let ip = IpAddr::V6(v6);
+            if is_hard_blocked_ip(ip, allow_loopback).is_some()
+                || !scope.evaluate_ip(ip, ScopeAction::ActiveSafe).is_allowed()
+            {
+                return None;
+            }
+        }
+    }
+    let canonical = parsed.as_str().to_owned();
+    if !scope
+        .evaluate(
+            &ScopeCandidate::Url {
+                url: canonical.clone(),
+            },
+            ScopeAction::ActiveSafe,
+        )
+        .is_allowed()
+    {
+        return None;
+    }
+    Some(canonical)
+}
+
+fn validate_active_probe_target(raw: &str, scope: &dyn ScopeEvaluator) -> Option<String> {
+    let allow_loopback = scope.allow_loopback_sim();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return validate_active_url_target(trimmed, scope);
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        if is_hard_blocked_ip(ip, allow_loopback).is_some() {
+            return None;
+        }
+        if !scope.evaluate_ip(ip, ScopeAction::ActiveSafe).is_allowed() {
+            return None;
+        }
+        if !scope
+            .evaluate(&ScopeCandidate::Ip { ip }, ScopeAction::ActiveSafe)
+            .is_allowed()
+        {
+            return None;
+        }
+        return Some(ip.to_string());
+    }
+    let host = normalize_valid_fqdn(trimmed)?;
+    if is_hard_blocked_hostname(&host, allow_loopback) {
+        return None;
+    }
+    if !scope
+        .evaluate(
+            &ScopeCandidate::Host { host: host.clone() },
+            ScopeAction::ActiveSafe,
+        )
+        .is_allowed()
+    {
+        return None;
+    }
+    Some(host)
+}
+
+fn validate_active_host_or_ip_target(raw: &str, scope: &dyn ScopeEvaluator) -> Option<String> {
+    let allow_loopback = scope.allow_loopback_sim();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let extracted = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = Url::parse(trimmed).ok()?;
+        match parsed.host()? {
+            Host::Domain(d) => d.trim_end_matches('.').to_ascii_lowercase(),
+            Host::Ipv4(v4) => v4.to_string(),
+            Host::Ipv6(v6) => v6.to_string(),
+        }
+    } else {
+        trimmed.to_owned()
+    };
+
+    if let Ok(ip) = extracted.parse::<IpAddr>() {
+        if is_hard_blocked_ip(ip, allow_loopback).is_some() {
+            return None;
+        }
+        if !scope.evaluate_ip(ip, ScopeAction::ActiveSafe).is_allowed() {
+            return None;
+        }
+        if !scope
+            .evaluate(&ScopeCandidate::Ip { ip }, ScopeAction::ActiveSafe)
+            .is_allowed()
+        {
+            return None;
+        }
+        return Some(ip.to_string());
+    }
+
+    let host = normalize_valid_fqdn(&extracted)?;
+    if is_hard_blocked_hostname(&host, allow_loopback) {
+        return None;
+    }
+    if !scope
+        .evaluate(
+            &ScopeCandidate::Host { host: host.clone() },
+            ScopeAction::ActiveSafe,
+        )
+        .is_allowed()
+    {
+        return None;
+    }
+    Some(host)
+}
+
+fn extract_tlsx_host_and_port(target: &str) -> Option<(String, u16)> {
+    if target.starts_with("http://") || target.starts_with("https://") {
+        let parsed = Url::parse(target).ok()?;
+        let port = parsed.port().unwrap_or(443);
+        let host = match parsed.host()? {
+            Host::Domain(d) => normalize_valid_fqdn(d)?,
+            Host::Ipv4(v4) => v4.to_string(),
+            Host::Ipv6(v6) => v6.to_string(),
+        };
+        Some((host, port))
+    } else if let Ok(ip) = target.parse::<IpAddr>() {
+        Some((ip.to_string(), 443))
+    } else {
+        Some((normalize_valid_fqdn(target)?, 443))
+    }
+}
+
+/// RFC 9110 §5.6.2 HTTP `tchar` token byte predicate for sanitized `-H` CLI header names.
+const fn is_http_header_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// RFC 9110 §5.5 HTTP header field value byte predicate (HTAB or visible ASCII + SP; no CTLs/CRLF).
+const fn is_valid_cli_header_value_byte(b: u8) -> bool {
+    matches!(b, b'\t' | 0x20..=0x7e)
+}
+
+/// Sanitizes `ProgramPolicy::required_headers` into safe `Name: Value` strings for `-H` flags,
+/// rejecting CRLF/control bytes, leading `-` flag injection, and hop-by-hop/auth headers.
+fn sanitize_active_cli_headers(headers: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, v) in headers {
+        let valid_name = !k.is_empty()
+            && !k.starts_with('-')
+            && k.bytes().all(is_http_header_tchar)
+            && !k.eq_ignore_ascii_case("proxy-authorization")
+            && !k.eq_ignore_ascii_case("host")
+            && !k.eq_ignore_ascii_case("content-length")
+            && !k.eq_ignore_ascii_case("transfer-encoding");
+        let valid_val = v.bytes().all(is_valid_cli_header_value_byte);
+        if valid_name && valid_val {
+            out.push(format!("{k}: {v}"));
+        }
+    }
+    out
+}
+
+/// Injects the authenticated loopback [`crate::proxy::ScopeEgressProxy`] URL strictly via
+/// child process environment variables (`HTTP_PROXY`/`HTTPS_PROXY` + lowercase equivalents) so
+/// the 256-bit proxy token NEVER appears in `argv` / `/proc/<pid>/cmdline`.
+fn build_proxy_env(proxy_url: &str) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("HTTP_PROXY".into(), proxy_url.to_owned());
+    env.insert("HTTPS_PROXY".into(), proxy_url.to_owned());
+    env.insert("http_proxy".into(), proxy_url.to_owned());
+    env.insert("https_proxy".into(), proxy_url.to_owned());
+    env
+}
+
+/// Builds the defense-in-depth `-exclude-ip` CIDR exclusion list passed to `naabu`.
+fn naabu_hard_blocked_exclude_ips(allow_loopback_sim: bool) -> String {
+    let mut cidrs = vec![
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.88.99.0/24",
+        "192.168.0.0/16",
+        "198.18.0.0/15",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    ];
+    if !allow_loopback_sim {
+        cidrs.push("127.0.0.0/8");
+        cidrs.push("::1/128");
+    }
+    cidrs.join(",")
+}
+
+/// Performs fail-closed pre-DNS scope, CNAME-chain, 100%-RRset, and hard-block validation for
+/// non-proxied TCP/TLS scanners (`naabu`, opt-in `tlsx`), returning ONLY validated pinned public
+/// IP literals (NEVER raw hostnames) and rejecting path-restricted-only or path-excluded hosts.
+async fn resolve_and_pin_non_proxied_target(
+    target: &str,
+    check_ports: &[u16],
+    scope: &dyn ScopeEvaluator,
+    dns_resolver: &dyn ProxyDnsResolver,
+) -> Option<Vec<String>> {
+    let allow_loopback = scope.allow_loopback_sim();
+    let effective_ports: &[u16] = if check_ports.is_empty() {
+        &[443]
+    } else {
+        check_ports
+    };
+    if let Ok(ip) = target.parse::<IpAddr>() {
+        if is_hard_blocked_ip(ip, allow_loopback).is_some()
+            || !scope.evaluate_ip(ip, ScopeAction::ActiveSafe).is_allowed()
+            || !scope
+                .evaluate(&ScopeCandidate::Ip { ip }, ScopeAction::ActiveSafe)
+                .is_allowed()
+        {
+            return None;
+        }
+        let ip_str = ip.to_string();
+        if !effective_ports.iter().all(|&p| {
+            scope
+                .evaluate_connect_target(&ip_str, p, ScopeAction::ActiveSafe)
+                .is_allowed()
+        }) {
+            return None;
+        }
+        return Some(vec![ip_str]);
+    }
+
+    let host = normalize_valid_fqdn(target)?;
+    if is_hard_blocked_hostname(&host, allow_loopback) {
+        return None;
+    }
+    if !scope
+        .evaluate(
+            &ScopeCandidate::Host { host: host.clone() },
+            ScopeAction::ActiveSafe,
+        )
+        .is_allowed()
+    {
+        return None;
+    }
+    if !effective_ports.iter().all(|&p| {
+        scope
+            .evaluate_connect_target(&host, p, ScopeAction::ActiveSafe)
+            .is_allowed()
+    }) {
+        return None;
+    }
+
+    let lookup_port = effective_ports[0];
+    let (ips, cnames) = dns_resolver
+        .resolve_with_cnames(&host, lookup_port)
+        .await
+        .ok()?;
+    if !cnames.is_empty() {
+        for cname in &cnames {
+            let norm_cname = normalize_valid_fqdn(cname)?;
+            if is_hard_blocked_hostname(&norm_cname, allow_loopback) {
+                return None;
+            }
+        }
+        if !scope
+            .evaluate_cname_chain(&cnames, ScopeAction::ActiveSafe)
+            .is_allowed()
+        {
+            return None;
+        }
+    }
+    if validate_resolved_rrset(&ips, allow_loopback).is_err() {
+        return None;
+    }
+    let mut pinned = BTreeSet::new();
+    for &ip in &ips {
+        if is_hard_blocked_ip(ip, allow_loopback).is_some()
+            || !scope.evaluate_ip(ip, ScopeAction::ActiveSafe).is_allowed()
+        {
+            return None;
+        }
+        pinned.insert(ip.to_string());
+    }
+    if pinned.is_empty() {
+        return None;
+    }
+    Some(pinned.into_iter().collect())
+}
+
+fn format_pinned_ip_with_optional_port(ip_str: &str, port: u16) -> String {
+    if port == 443 {
+        ip_str.to_owned()
+    } else if ip_str.contains(':') {
+        format!("[{ip_str}]:{port}")
+    } else {
+        format!("{ip_str}:{port}")
+    }
+}
+
+fn cached_telemetry_redactor() -> &'static SecretRedactor {
+    static REDACTOR: OnceLock<SecretRedactor> = OnceLock::new();
+    REDACTOR.get_or_init(SecretRedactor::new)
+}
+
+fn merge_telemetry_batch(dst: &mut TelemetryIngestBatch, src: TelemetryIngestBatch) {
+    dst.observables.extend(src.observables);
+    dst.graph_nodes.extend(src.graph_nodes);
+    dst.graph_edges.extend(src.graph_edges);
+    dst.live_origins.extend(src.live_origins);
+    dst.candidate_findings.extend(src.candidate_findings);
+    dst.dropped_out_of_scope += src.dropped_out_of_scope;
+    dst.dropped_private_ip += src.dropped_private_ip;
+    dst.parse_drop_count += src.parse_drop_count;
+}
+
+/// Active HTTP/TLS probing stage orchestrating operator-installed `httpx` (and optional
+/// pre-DNS-pinned `tlsx`) strictly through a loopback [`crate::proxy::ScopeEgressProxy`] via
+/// `HTTP_PROXY`/`HTTPS_PROXY` env vars (zero credentials in `argv`), `ScopeAction::ActiveSafe`
+/// validation, sanitized `ProgramPolicy::required_headers` (`-H`), policy-capped `-rl`, and
+/// direct [`TelemetryIngestStage::ingest_jsonl_lines`] ingestion.
+pub struct HttpProbeStage {
+    executor: Arc<dyn CommandExecutor>,
+    registry: BinaryRegistry,
+    telemetry: TelemetryIngestStage,
+    dns_resolver: Arc<dyn ProxyDnsResolver>,
+    proxy_url_override: Option<Zeroizing<String>>,
+    configured_rps: Option<u32>,
+    enable_tlsx: bool,
+    timeout_secs: u64,
+}
+
+impl std::fmt::Debug for HttpProbeStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpProbeStage")
+            .field("has_proxy_override", &self.proxy_url_override.is_some())
+            .field("configured_rps", &self.configured_rps)
+            .field("enable_tlsx", &self.enable_tlsx)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+impl HttpProbeStage {
+    /// Creates a new [`HttpProbeStage`].
+    #[must_use]
+    pub fn new(executor: Arc<dyn CommandExecutor>, registry: BinaryRegistry) -> Self {
+        Self {
+            executor,
+            registry,
+            telemetry: TelemetryIngestStage::new(),
+            dns_resolver: Arc::new(SystemDnsResolver),
+            proxy_url_override: None,
+            configured_rps: None,
+            enable_tlsx: false,
+            timeout_secs: 120,
+        }
+    }
+
+    /// Overrides the single-lookup DNS resolver used for pre-DNS pinning of opt-in `tlsx` probes.
+    #[must_use]
+    pub fn with_dns_resolver(mut self, resolver: Arc<dyn ProxyDnsResolver>) -> Self {
+        self.dns_resolver = resolver;
+        self
+    }
+
+    /// Sets an explicit loopback `ScopeEgressProxy` URL override (otherwise uses `ctx.proxy_url`).
+    #[must_use]
+    pub fn with_proxy_url(mut self, proxy_url: impl Into<String>) -> Self {
+        self.proxy_url_override = Some(Zeroizing::new(proxy_url.into()));
+        self
+    }
+
+    /// Sets an operator RPS ceiling (always further capped by `ProgramPolicy::max_rps`).
+    #[must_use]
+    pub const fn with_max_rps(mut self, rps: u32) -> Self {
+        self.configured_rps = Some(rps);
+        self
+    }
+
+    /// Enables or disables optional companion `tlsx` probing after `httpx` (default `false` so
+    /// all traffic stays strictly inside the HTTP proxy unless explicitly opted in).
+    #[must_use]
+    pub const fn with_tlsx(mut self, enabled: bool) -> Self {
+        self.enable_tlsx = enabled;
+        self
+    }
+
+    /// Overrides the subprocess wall-clock timeout in seconds.
+    #[must_use]
+    pub const fn with_timeout_secs(mut self, secs: u64) -> Self {
+        self.timeout_secs = secs;
+        self
+    }
+
+    /// Executes `httpx` (and optional `tlsx`) for `inputs`, returning the full normalized
+    /// [`TelemetryIngestBatch`] (`observables`, `graph_nodes`, `graph_edges`, `live_origins`,
+    /// `candidate_findings`) plus [`StageStats`].
+    ///
+    /// # Errors
+    /// Fails closed on disallowed automation policy, missing/non-loopback proxy URL, missing
+    /// `httpx` binary, non-zero exit status, or subprocess I/O failure.
+    pub async fn probe_batch(
+        &self,
+        ctx: &StageContext,
+        inputs: &[StageInput],
+    ) -> Result<(TelemetryIngestBatch, StageStats), StageError> {
+        let started = Instant::now();
+        let policy = ctx.policy.as_ref();
+        enforce_active_automation_policy(policy, "HttpProbeStage")?;
+        let proxy_url = validate_loopback_proxy_url(
+            self.proxy_url_override
+                .as_deref()
+                .map(String::as_str)
+                .or(ctx.proxy_url.as_deref()),
+        )?;
+
+        let mut stats = StageStats::default();
+        let mut combined_batch = TelemetryIngestBatch::default();
+        if inputs.is_empty() {
+            stats.elapsed_ms = started.elapsed().as_millis() as u64;
+            return Ok((combined_batch, stats));
+        }
+
+        let mut by_program: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for item in inputs {
+            if let Some(valid) =
+                validate_active_probe_target(&item.canonical_target, ctx.scope.as_ref())
+            {
+                by_program
+                    .entry(item.program_id.as_str())
+                    .or_default()
+                    .insert(valid);
+            } else {
+                stats.inputs_skipped += 1;
+            }
+        }
+        if by_program.is_empty() {
+            stats.elapsed_ms = started.elapsed().as_millis() as u64;
+            return Ok((combined_batch, stats));
+        }
+
+        let Some(httpx_bin) = self.registry.resolve("httpx") else {
+            return Err(StageError::BinaryUnavailable("httpx".into()));
+        };
+        let capped_rps = compute_capped_rps(self.configured_rps, policy);
+        let required_headers = sanitize_active_cli_headers(&policy.required_headers);
+        let redactor = SecretRedactor::new();
+
+        for (program_id, target_set) in by_program {
+            if ctx.cancel.is_cancelled() {
+                break;
+            }
+            let targets: Vec<String> = target_set.into_iter().collect();
+            stats.inputs_processed += targets.len() as u64;
+
+            let seed_file = write_scoped_temp_list(&ctx.scratch_dir, "httpx_targets", &targets)?;
+            let mut args = vec![
+                "-l".into(),
+                seed_file.path().display().to_string(),
+                "-rl".into(),
+                capped_rps.to_string(),
+                "-json".into(),
+                "-silent".into(),
+                "-nc".into(),
+                "-duc".into(),
+                "-no-fallback-scheme".into(),
+                "-status-code".into(),
+                "-title".into(),
+                "-tech-detect".into(),
+                "-tls-grab".into(),
+            ];
+            for hdr in &required_headers {
+                args.push("-H".into());
+                args.push(hdr.clone());
+            }
+            let spec = build_budgeted_command_spec(
+                httpx_bin.path.clone(),
+                args,
+                build_proxy_env(proxy_url.as_str()),
+                self.timeout_secs.max(1),
+                ctx.pod_budget,
+            );
+            let res = self
+                .executor
+                .run(Trusted::new(spec), ctx.cancel.clone())
+                .await?;
+            if res.exit_code != Some(0) {
+                let clean_err = redactor.scrub(&res.stderr_tail);
+                return Err(StageError::ExecutionFailed(format!(
+                    "httpx exited with status {:?}: {clean_err}",
+                    res.exit_code
+                )));
+            }
+            stats.parse_drop_count += res.dropped_lines;
+            let mut all_lines = res.stdout_lines;
+
+            if self.enable_tlsx && !ctx.cancel.is_cancelled() {
+                if let Some(tlsx_bin) = self.registry.resolve("tlsx") {
+                    // Fail-closed pre-DNS RRset & CNAME pinning for non-proxied `tlsx`:
+                    // reject path-restricted-only hosts, hard-blocked/excluded IPs, and mixed
+                    // RRsets, passing ONLY validated pinned public IP literals to `tlsx`.
+                    let mut tlsx_pinned: BTreeSet<String> = BTreeSet::new();
+                    let candidates: BTreeSet<(String, u16)> = targets
+                        .iter()
+                        .filter_map(|t| extract_tlsx_host_and_port(t))
+                        .collect();
+                    for (host_or_ip, port) in candidates {
+                        if let Some(ips) = resolve_and_pin_non_proxied_target(
+                            &host_or_ip,
+                            &[port],
+                            ctx.scope.as_ref(),
+                            self.dns_resolver.as_ref(),
+                        )
+                        .await
+                        {
+                            for ip_str in ips {
+                                tlsx_pinned
+                                    .insert(format_pinned_ip_with_optional_port(&ip_str, port));
+                            }
+                        } else {
+                            stats.inputs_skipped += 1;
+                        }
+                    }
+                    if !tlsx_pinned.is_empty() {
+                        let pinned_vec: Vec<String> = tlsx_pinned.into_iter().collect();
+                        let tls_file =
+                            write_scoped_temp_list(&ctx.scratch_dir, "tlsx_hosts", &pinned_vec)?;
+                        let tls_args = vec![
+                            "-l".into(),
+                            tls_file.path().display().to_string(),
+                            "-json".into(),
+                            "-silent".into(),
+                            "-nc".into(),
+                            "-duc".into(),
+                            "-san".into(),
+                            "-tls-version".into(),
+                            "-rl".into(),
+                            capped_rps.to_string(),
+                        ];
+                        let tls_spec = build_budgeted_command_spec(
+                            tlsx_bin.path,
+                            tls_args,
+                            BTreeMap::new(),
+                            self.timeout_secs.max(1),
+                            ctx.pod_budget,
+                        );
+                        let tls_res = self
+                            .executor
+                            .run(Trusted::new(tls_spec), ctx.cancel.clone())
+                            .await?;
+                        if tls_res.exit_code != Some(0) {
+                            let clean_err = redactor.scrub(&tls_res.stderr_tail);
+                            return Err(StageError::ExecutionFailed(format!(
+                                "tlsx exited with status {:?}: {clean_err}",
+                                tls_res.exit_code
+                            )));
+                        }
+                        stats.parse_drop_count += tls_res.dropped_lines;
+                        all_lines.extend(tls_res.stdout_lines);
+                    }
+                }
+            }
+
+            let batch = self
+                .telemetry
+                .ingest_jsonl_lines(program_id, &all_lines, ctx.scope.as_ref());
+            stats.inputs_skipped += batch.dropped_out_of_scope + batch.dropped_private_ip;
+            stats.parse_drop_count += batch.parse_drop_count;
+            merge_telemetry_batch(&mut combined_batch, batch);
+        }
+
+        stats.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok((combined_batch, stats))
+    }
+}
+
+#[async_trait]
+impl StageAdapter for HttpProbeStage {
+    fn id(&self) -> &'static str {
+        "http_probe"
+    }
+
+    fn stage(&self) -> Stage {
+        Stage::HttpTlsFingerprint
+    }
+
+    fn binary_name(&self) -> Option<&'static str> {
+        Some("httpx")
+    }
+
+    async fn health_check(&self) -> AdapterStatus {
+        match self.registry.resolve("httpx") {
+            Some(info) => AdapterStatus::Ready {
+                location: info.path.display().to_string(),
+                version: info.version,
+            },
+            None => AdapterStatus::Unavailable {
+                reason: "httpx binary not installed in standard search directories".into(),
+            },
+        }
+    }
+
+    async fn execute(
+        &self,
+        ctx: &StageContext,
+        inputs: &[StageInput],
+        tx: mpsc::Sender<StageOutput>,
+    ) -> Result<StageStats, StageError> {
+        let (batch, mut stats) = self.probe_batch(ctx, inputs).await?;
+
+        for origin in batch.live_origins {
+            let sent = tokio::select! {
+                () = ctx.cancel.cancelled() => false,
+                res = tx.send(origin) => res.is_ok(),
+            };
+            if !sent {
+                break;
+            }
+            stats.outputs_emitted += 1;
+        }
+        for node in batch.graph_nodes {
+            if node.kind == "fqdn" && node.scope_distance == 1 {
+                let sent = tokio::select! {
+                    () = ctx.cancel.cancelled() => false,
+                    res = tx.send(StageOutput::Excavated(ExcavatedArtifact::AffiliateHost {
+                        host: node.canonical_key,
+                        source_url: format!("http_probe:{}", node.program_id),
+                    })) => res.is_ok(),
+                };
+                if !sent {
+                    break;
+                }
+                stats.outputs_emitted += 1;
+            }
+        }
+        Ok(stats)
+    }
+}
+
+/// Active web crawling stage orchestrating operator-installed `katana` strictly through a
+/// loopback [`crate::proxy::ScopeEgressProxy`] (`-proxy`, `-fs fqdn`, bounded depth `1..=5`,
+/// `-rl` capped to `ProgramPolicy::max_rps`), feeding discovered endpoints/JS/API routes into
+/// [`TelemetryIngestStage`].
+pub struct WebCrawlStage {
+    executor: Arc<dyn CommandExecutor>,
+    registry: BinaryRegistry,
+    telemetry: TelemetryIngestStage,
+    proxy_url_override: Option<Zeroizing<String>>,
+    crawl_depth: u8,
+    configured_rps: Option<u32>,
+    timeout_secs: u64,
+}
+
+impl std::fmt::Debug for WebCrawlStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebCrawlStage")
+            .field("has_proxy_override", &self.proxy_url_override.is_some())
+            .field("crawl_depth", &self.crawl_depth)
+            .field("configured_rps", &self.configured_rps)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+impl WebCrawlStage {
+    /// Creates a new [`WebCrawlStage`] with default crawl depth `2` (`1..=5`).
+    #[must_use]
+    pub fn new(executor: Arc<dyn CommandExecutor>, registry: BinaryRegistry) -> Self {
+        Self {
+            executor,
+            registry,
+            telemetry: TelemetryIngestStage::new(),
+            proxy_url_override: None,
+            crawl_depth: DEFAULT_KATANA_DEPTH,
+            configured_rps: None,
+            timeout_secs: 180,
+        }
+    }
+
+    /// Sets an explicit loopback `ScopeEgressProxy` URL override (otherwise uses `ctx.proxy_url`).
+    #[must_use]
+    pub fn with_proxy_url(mut self, proxy_url: impl Into<String>) -> Self {
+        self.proxy_url_override = Some(Zeroizing::new(proxy_url.into()));
+        self
+    }
+
+    /// Configures crawl depth, clamped strictly to `1..=5`.
+    #[must_use]
+    pub fn with_depth(mut self, depth: u8) -> Self {
+        self.crawl_depth = depth.clamp(1, MAX_KATANA_DEPTH);
+        self
+    }
+
+    /// Sets an operator RPS ceiling (always further capped by `ProgramPolicy::max_rps`).
+    #[must_use]
+    pub const fn with_max_rps(mut self, rps: u32) -> Self {
+        self.configured_rps = Some(rps);
+        self
+    }
+
+    /// Overrides the subprocess wall-clock timeout in seconds.
+    #[must_use]
+    pub const fn with_timeout_secs(mut self, secs: u64) -> Self {
+        self.timeout_secs = secs;
+        self
+    }
+
+    /// Runs `katana` across scope-validated seed URLs and returns the normalized
+    /// [`TelemetryIngestBatch`] plus [`StageStats`].
+    ///
+    /// # Errors
+    /// Fails closed on disallowed automation policy, missing/non-loopback proxy URL, missing
+    /// `katana` binary, non-zero exit status, or subprocess I/O failure.
+    pub async fn crawl_batch(
+        &self,
+        ctx: &StageContext,
+        inputs: &[StageInput],
+    ) -> Result<(TelemetryIngestBatch, StageStats), StageError> {
+        let started = Instant::now();
+        let policy = ctx.policy.as_ref();
+        enforce_active_automation_policy(policy, "WebCrawlStage")?;
+        let proxy_url = validate_loopback_proxy_url(
+            self.proxy_url_override
+                .as_deref()
+                .map(String::as_str)
+                .or(ctx.proxy_url.as_deref()),
+        )?;
+
+        let mut stats = StageStats::default();
+        let mut combined_batch = TelemetryIngestBatch::default();
+        if inputs.is_empty() {
+            stats.elapsed_ms = started.elapsed().as_millis() as u64;
+            return Ok((combined_batch, stats));
+        }
+
+        let mut by_program: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for item in inputs {
+            if let Some(url) =
+                validate_active_url_target(&item.canonical_target, ctx.scope.as_ref())
+            {
+                by_program
+                    .entry(item.program_id.as_str())
+                    .or_default()
+                    .insert(url);
+            } else {
+                stats.inputs_skipped += 1;
+            }
+        }
+        if by_program.is_empty() {
+            stats.elapsed_ms = started.elapsed().as_millis() as u64;
+            return Ok((combined_batch, stats));
+        }
+
+        let Some(katana_bin) = self.registry.resolve("katana") else {
+            return Err(StageError::BinaryUnavailable("katana".into()));
+        };
+        let capped_rps = compute_capped_rps(self.configured_rps, policy);
+        let depth = self.crawl_depth.clamp(1, MAX_KATANA_DEPTH);
+        let required_headers = sanitize_active_cli_headers(&policy.required_headers);
+        let redactor = SecretRedactor::new();
+
+        for (program_id, url_set) in by_program {
+            if ctx.cancel.is_cancelled() {
+                break;
+            }
+            let urls: Vec<String> = url_set.into_iter().collect();
+            stats.inputs_processed += urls.len() as u64;
+
+            let seed_file = write_scoped_temp_list(&ctx.scratch_dir, "katana_seeds", &urls)?;
+            let mut args = vec![
+                "-list".into(),
+                seed_file.path().display().to_string(),
+                "-fs".into(),
+                "fqdn".into(),
+                "-d".into(),
+                depth.to_string(),
+                "-rl".into(),
+                capped_rps.to_string(),
+                "-jsonl".into(),
+                "-silent".into(),
+                "-nc".into(),
+                "-duc".into(),
+            ];
+            for hdr in &required_headers {
+                args.push("-H".into());
+                args.push(hdr.clone());
+            }
+            let spec = build_budgeted_command_spec(
+                katana_bin.path.clone(),
+                args,
+                build_proxy_env(proxy_url.as_str()),
+                self.timeout_secs.max(1),
+                ctx.pod_budget,
+            );
+            let res = self
+                .executor
+                .run(Trusted::new(spec), ctx.cancel.clone())
+                .await?;
+            if res.exit_code != Some(0) {
+                let clean_err = redactor.scrub(&res.stderr_tail);
+                return Err(StageError::ExecutionFailed(format!(
+                    "katana exited with status {:?}: {clean_err}",
+                    res.exit_code
+                )));
+            }
+            stats.parse_drop_count += res.dropped_lines;
+            let batch =
+                self.telemetry
+                    .ingest_jsonl_lines(program_id, &res.stdout_lines, ctx.scope.as_ref());
+            stats.inputs_skipped += batch.dropped_out_of_scope + batch.dropped_private_ip;
+            stats.parse_drop_count += batch.parse_drop_count;
+            merge_telemetry_batch(&mut combined_batch, batch);
+        }
+
+        stats.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok((combined_batch, stats))
+    }
+}
+
+#[async_trait]
+impl StageAdapter for WebCrawlStage {
+    fn id(&self) -> &'static str {
+        "web_crawl"
+    }
+
+    fn stage(&self) -> Stage {
+        Stage::CrawlAndArtifactDiff
+    }
+
+    fn binary_name(&self) -> Option<&'static str> {
+        Some("katana")
+    }
+
+    async fn health_check(&self) -> AdapterStatus {
+        match self.registry.resolve("katana") {
+            Some(info) => AdapterStatus::Ready {
+                location: info.path.display().to_string(),
+                version: info.version,
+            },
+            None => AdapterStatus::Unavailable {
+                reason: "katana binary not installed in standard search directories".into(),
+            },
+        }
+    }
+
+    async fn execute(
+        &self,
+        ctx: &StageContext,
+        inputs: &[StageInput],
+        tx: mpsc::Sender<StageOutput>,
+    ) -> Result<StageStats, StageError> {
+        let (batch, mut stats) = self.crawl_batch(ctx, inputs).await?;
+        let now = now_unix_secs();
+        let redactor = SecretRedactor::new();
+
+        for node in batch.graph_nodes {
+            if node.kind == "url" {
+                let safe_url = scrub_url_query_secrets(&node.canonical_key, &redactor);
+                let event = DeltaEvent {
+                    event_id: blake3_hex(
+                        format!(
+                            "{}|new_route_added|katana|{safe_url}",
+                            node.program_id
+                        )
+                        .as_bytes(),
+                    ),
+                    program_id: node.program_id,
+                    kind: DeltaEventKind::NewRouteAdded,
+                    canonical_key: safe_url,
+                    detail_json: serde_json::json!({ "source": "katana" }).to_string(),
+                    detected_at_unix: now,
+                };
+                let sent = tokio::select! {
+                    () = ctx.cancel.cancelled() => false,
+                    res = tx.send(StageOutput::Delta(event)) => res.is_ok(),
+                };
+                if !sent {
+                    break;
+                }
+                stats.outputs_emitted += 1;
+            }
+        }
+        Ok(stats)
+    }
+}
+
+/// Active bounded port inventory stage orchestrating operator-installed `naabu` with
+/// `ScopeAction::ActiveSafe` validation, single-lookup pre-DNS RRset/CNAME pinning (passing ONLY
+/// validated public IP literals plus `-exclude-ip` hard-block CIDRs), policy-capped `-rate`,
+/// bounded `-top-ports` (or explicit port list), and fail-closed output filtering.
+pub struct PortDiscoveryStage {
+    executor: Arc<dyn CommandExecutor>,
+    registry: BinaryRegistry,
+    dns_resolver: Arc<dyn ProxyDnsResolver>,
+    configured_rps: Option<u32>,
+    top_ports: u16,
+    ports: Vec<u16>,
+    timeout_secs: u64,
+}
+
+impl std::fmt::Debug for PortDiscoveryStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PortDiscoveryStage")
+            .field("configured_rps", &self.configured_rps)
+            .field("top_ports", &self.top_ports)
+            .field("ports_count", &self.ports.len())
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+impl PortDiscoveryStage {
+    /// Creates a new [`PortDiscoveryStage`] defaulting to `-top-ports 100`.
+    #[must_use]
+    pub fn new(executor: Arc<dyn CommandExecutor>, registry: BinaryRegistry) -> Self {
+        Self {
+            executor,
+            registry,
+            dns_resolver: Arc::new(SystemDnsResolver),
+            configured_rps: None,
+            top_ports: DEFAULT_NAABU_TOP_PORTS,
+            ports: Vec::new(),
+            timeout_secs: 180,
+        }
+    }
+
+    /// Overrides the single-lookup DNS resolver used for pre-DNS RRset pinning before `naabu`.
+    #[must_use]
+    pub fn with_dns_resolver(mut self, resolver: Arc<dyn ProxyDnsResolver>) -> Self {
+        self.dns_resolver = resolver;
+        self
+    }
+
+    /// Sets an operator rate ceiling (always further capped by `ProgramPolicy::max_rps`).
+    #[must_use]
+    pub const fn with_max_rps(mut self, rps: u32) -> Self {
+        self.configured_rps = Some(rps);
+        self
+    }
+
+    /// Configures bounded `-top-ports` count (`1..=1000`, used when no explicit `ports` are set).
+    #[must_use]
+    pub fn with_top_ports(mut self, top_ports: u16) -> Self {
+        self.top_ports = top_ports.clamp(1, MAX_NAABU_TOP_PORTS);
+        self
+    }
+
+    /// Configures an explicit non-zero port allowlist (`-p p1,p2,...`), overriding `-top-ports`.
+    #[must_use]
+    pub fn with_ports<I: IntoIterator<Item = u16>>(mut self, ports: I) -> Self {
+        let dedup: BTreeSet<u16> = ports.into_iter().filter(|&p| p != 0).collect();
+        self.ports = dedup.into_iter().collect();
+        self
+    }
+
+    /// Overrides the subprocess wall-clock timeout in seconds.
+    #[must_use]
+    pub const fn with_timeout_secs(mut self, secs: u64) -> Self {
+        self.timeout_secs = secs;
+        self
+    }
+
+    /// Runs `naabu` across scope-validated host/IP targets and returns normalized
+    /// [`TelemetryIngestBatch`] (`observables`, `graph_nodes`, `graph_edges`) plus [`StageStats`].
+    ///
+    /// # Errors
+    /// Fails closed on disallowed automation policy, missing `naabu` binary, non-zero exit
+    /// status, or subprocess I/O failure.
+    pub async fn discover_ports_batch(
+        &self,
+        ctx: &StageContext,
+        inputs: &[StageInput],
+    ) -> Result<(TelemetryIngestBatch, StageStats), StageError> {
+        let started = Instant::now();
+        let policy = ctx.policy.as_ref();
+        enforce_active_automation_policy(policy, "PortDiscoveryStage")?;
+
+        let mut stats = StageStats::default();
+        let mut combined_batch = TelemetryIngestBatch::default();
+        if inputs.is_empty() {
+            stats.elapsed_ms = started.elapsed().as_millis() as u64;
+            return Ok((combined_batch, stats));
+        }
+
+        let mut by_program: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for item in inputs {
+            if let Some(target) =
+                validate_active_host_or_ip_target(&item.canonical_target, ctx.scope.as_ref())
+            {
+                by_program
+                    .entry(item.program_id.as_str())
+                    .or_default()
+                    .insert(target);
+            } else {
+                stats.inputs_skipped += 1;
+            }
+        }
+        if by_program.is_empty() {
+            stats.elapsed_ms = started.elapsed().as_millis() as u64;
+            return Ok((combined_batch, stats));
+        }
+
+        let Some(naabu_bin) = self.registry.resolve("naabu") else {
+            return Err(StageError::BinaryUnavailable("naabu".into()));
+        };
+        let capped_rate = compute_capped_rps(self.configured_rps, policy);
+        let exclude_ip_csv = naabu_hard_blocked_exclude_ips(ctx.scope.allow_loopback_sim());
+        let redactor = SecretRedactor::new();
+
+        for (program_id, target_set) in by_program {
+            if ctx.cancel.is_cancelled() {
+                break;
+            }
+            // Perform fail-closed pre-DNS RRset/CNAME/hard-block resolution and pin ONLY
+            // validated public IP literals so `naabu` NEVER performs unchecked internal DNS lookups.
+            let mut pinned_ips: BTreeSet<String> = BTreeSet::new();
+            for candidate in target_set {
+                if let Some(ips) = resolve_and_pin_non_proxied_target(
+                    &candidate,
+                    &self.ports,
+                    ctx.scope.as_ref(),
+                    self.dns_resolver.as_ref(),
+                )
+                .await
+                {
+                    for ip in ips {
+                        pinned_ips.insert(ip);
+                    }
+                } else {
+                    stats.inputs_skipped += 1;
+                }
+            }
+            if pinned_ips.is_empty() {
+                continue;
+            }
+            let targets: Vec<String> = pinned_ips.into_iter().collect();
+            stats.inputs_processed += targets.len() as u64;
+
+            let seed_file = write_scoped_temp_list(&ctx.scratch_dir, "naabu_targets", &targets)?;
+            let mut args = vec![
+                "-list".into(),
+                seed_file.path().display().to_string(),
+                "-exclude-ip".into(),
+                exclude_ip_csv.clone(),
+                "-json".into(),
+                "-silent".into(),
+                "-nc".into(),
+                "-duc".into(),
+                "-rate".into(),
+                capped_rate.to_string(),
+            ];
+            if !self.ports.is_empty() {
+                let port_csv = self
+                    .ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                args.push("-p".into());
+                args.push(port_csv);
+            } else {
+                args.push("-top-ports".into());
+                args.push(self.top_ports.clamp(1, MAX_NAABU_TOP_PORTS).to_string());
+            }
+
+            let spec = build_budgeted_command_spec(
+                naabu_bin.path.clone(),
+                args,
+                BTreeMap::new(),
+                self.timeout_secs.max(1),
+                ctx.pod_budget,
+            );
+            let res = self
+                .executor
+                .run(Trusted::new(spec), ctx.cancel.clone())
+                .await?;
+            if res.exit_code != Some(0) {
+                let clean_err = redactor.scrub(&res.stderr_tail);
+                return Err(StageError::ExecutionFailed(format!(
+                    "naabu exited with status {:?}: {clean_err}",
+                    res.exit_code
+                )));
+            }
+            stats.parse_drop_count += res.dropped_lines;
+            let batch = parse_naabu_jsonl(program_id, &res.stdout_lines, ctx.scope.as_ref());
+            stats.inputs_skipped += batch.dropped_out_of_scope + batch.dropped_private_ip;
+            stats.parse_drop_count += batch.parse_drop_count;
+            merge_telemetry_batch(&mut combined_batch, batch);
+        }
+
+        stats.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok((combined_batch, stats))
+    }
+}
+
+fn parse_naabu_jsonl(
+    program_id: &str,
+    lines: &[String],
+    scope: &dyn ScopeEvaluator,
+) -> TelemetryIngestBatch {
+    let allow_loopback = scope.allow_loopback_sim();
+    let mut batch = TelemetryIngestBatch::default();
+    let mut observables: BTreeMap<String, AssetObservables> = BTreeMap::new();
+    let mut nodes: BTreeMap<String, GraphNode> = BTreeMap::new();
+    let mut edges: BTreeSet<(String, String, String, u32)> = BTreeSet::new();
+
+    for raw in lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            batch.parse_drop_count += 1;
+            continue;
+        };
+        let Some(port) = val.get("port").and_then(|v| parse_bounded_u16(v, 1, 65535)) else {
+            batch.parse_drop_count += 1;
+            continue;
+        };
+
+        let raw_ip = val.get("ip").and_then(Value::as_str).map(str::trim);
+        let parsed_ip = match raw_ip {
+            Some("") | None => None,
+            Some(s) => match s.parse::<IpAddr>() {
+                Ok(ip) => Some(ip),
+                Err(_) => {
+                    batch.parse_drop_count += 1;
+                    continue;
+                }
+            },
+        };
+        if let Some(ip) = parsed_ip {
+            if is_hard_blocked_ip(ip, allow_loopback).is_some()
+                || !scope.evaluate_ip(ip, ScopeAction::ActiveSafe).is_allowed()
+            {
+                batch.dropped_private_ip += 1;
+                continue;
+            }
+        }
+
+        let raw_host = val.get("host").and_then(Value::as_str).map(str::trim);
+        let validated_host = match raw_host {
+            Some("") | None => None,
+            Some(h) => {
+                if let Ok(ip_in_host) = h.parse::<IpAddr>() {
+                    if is_hard_blocked_ip(ip_in_host, allow_loopback).is_some()
+                        || !scope
+                            .evaluate_ip(ip_in_host, ScopeAction::ActiveSafe)
+                            .is_allowed()
+                        || !scope
+                            .evaluate(
+                                &ScopeCandidate::Ip { ip: ip_in_host },
+                                ScopeAction::ActiveSafe,
+                            )
+                            .is_allowed()
+                    {
+                        batch.dropped_out_of_scope += 1;
+                        continue;
+                    }
+                    Some((ip_in_host.to_string(), "ip"))
+                } else {
+                    let Some(norm_host) = normalize_valid_fqdn(h) else {
+                        batch.parse_drop_count += 1;
+                        continue;
+                    };
+                    if is_hard_blocked_hostname(&norm_host, allow_loopback)
+                        || !scope
+                            .evaluate(
+                                &ScopeCandidate::Host {
+                                    host: norm_host.clone(),
+                                },
+                                ScopeAction::ActiveSafe,
+                            )
+                            .is_allowed()
+                    {
+                        batch.dropped_out_of_scope += 1;
+                        continue;
+                    }
+                    Some((norm_host, "fqdn"))
+                }
+            }
+        };
+
+        let (primary_key, primary_kind) = match (validated_host, parsed_ip) {
+            (Some((h, kind)), _) => (h, kind),
+            (None, Some(ip)) => {
+                if !scope
+                    .evaluate(&ScopeCandidate::Ip { ip }, ScopeAction::ActiveSafe)
+                    .is_allowed()
+                {
+                    batch.dropped_out_of_scope += 1;
+                    continue;
+                }
+                (ip.to_string(), "ip")
+            }
+            (None, None) => {
+                batch.parse_drop_count += 1;
+                continue;
+            }
+        };
+
+        let service_key = format!("{primary_key}:{port}");
+        let obs = observables
+            .entry(service_key.clone())
+            .or_insert_with(|| AssetObservables {
+                asset_id: service_key.clone(),
+                ..AssetObservables::default()
+            });
+        classify_url_signals(&service_key, obs);
+
+        let host_node_id = upsert_graph_node(&mut nodes, program_id, primary_kind, &primary_key, 0, 0, "{}");
+        let svc_node_id = upsert_graph_node(
+            &mut nodes,
+            program_id,
+            "service",
+            &service_key,
+            0,
+            1,
+            &serde_json::json!({ "port": port, "ip": parsed_ip.map(|i| i.to_string()) }).to_string(),
+        );
+        edges.insert((host_node_id.clone(), svc_node_id, "EXPOSES_PORT".into(), 100));
+        if let Some(ip) = parsed_ip {
+            if primary_kind == "fqdn" {
+                let ip_node_id =
+                    upsert_graph_node(&mut nodes, program_id, "ip", &ip.to_string(), 0, 1, "{}");
+                edges.insert((host_node_id, ip_node_id, "RESOLVES_TO".into(), 50));
+            }
+        }
+    }
+
+    batch.observables = observables.into_values().collect();
+    batch.graph_nodes = nodes.into_values().collect();
+    batch.graph_edges = edges
+        .into_iter()
+        .map(|(src, dst, rel, weight)| GraphEdge {
+            src_node_id: src,
+            dst_node_id: dst,
+            relation: rel,
+            weight_millis: weight,
+        })
+        .collect();
+    batch
+}
+
+#[async_trait]
+impl StageAdapter for PortDiscoveryStage {
+    fn id(&self) -> &'static str {
+        "port_discovery"
+    }
+
+    fn stage(&self) -> Stage {
+        Stage::PortInventory
+    }
+
+    fn binary_name(&self) -> Option<&'static str> {
+        Some("naabu")
+    }
+
+    async fn health_check(&self) -> AdapterStatus {
+        match self.registry.resolve("naabu") {
+            Some(info) => AdapterStatus::Ready {
+                location: info.path.display().to_string(),
+                version: info.version,
+            },
+            None => AdapterStatus::Unavailable {
+                reason: "naabu binary not installed in standard search directories".into(),
+            },
+        }
+    }
+
+    async fn execute(
+        &self,
+        ctx: &StageContext,
+        inputs: &[StageInput],
+        tx: mpsc::Sender<StageOutput>,
+    ) -> Result<StageStats, StageError> {
+        let (batch, mut stats) = self.discover_ports_batch(ctx, inputs).await?;
+        let now = now_unix_secs();
+
+        for node in batch.graph_nodes {
+            if node.kind == "service" {
+                let event = DeltaEvent {
+                    event_id: blake3_hex(
+                        format!(
+                            "{}|port_opened|naabu|{}",
+                            node.program_id, node.canonical_key
+                        )
+                        .as_bytes(),
+                    ),
+                    program_id: node.program_id,
+                    kind: DeltaEventKind::StatusFlipOrPortOpened,
+                    canonical_key: node.canonical_key,
+                    detail_json: node.metadata_json,
+                    detected_at_unix: now,
+                };
+                let sent = tokio::select! {
+                    () = ctx.cancel.cancelled() => false,
+                    res = tx.send(StageOutput::Delta(event)) => res.is_ok(),
+                };
+                if !sent {
+                    break;
+                }
+                stats.outputs_emitted += 1;
+            }
+        }
+        Ok(stats)
+    }
+}
+
+/// Operator authorization and template selection policy for [`ActiveTemplateScanStage`].
+///
+/// Fails closed by default (`authorized_active == false` and `allow_intrusive_or_dos == false`).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveScanPolicy {
+    /// Explicit operator authorization gate. MUST be `true` or [`ActiveTemplateScanStage`]
+    /// fails closed immediately with [`StageError::ScopeDenied`].
+    #[serde(default)]
+    pub authorized_active: bool,
+    /// Operator-installed Nuclei template paths/directories passed via `-t`.
+    #[serde(default)]
+    pub templates: Vec<PathBuf>,
+    /// Operator-configured template tags passed via `-tags`.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Operator-configured severity filter passed via `-severity` (`info`/`low`/`medium`/`high`/`critical`).
+    #[serde(default)]
+    pub severities: Vec<String>,
+    /// Opt-in flag allowing `dos`/`intrusive` tags ONLY when also not prohibited by [`ProgramPolicy`].
+    #[serde(default)]
+    pub allow_intrusive_or_dos: bool,
+    /// Optional operator RPS ceiling (always capped to `ProgramPolicy::max_rps`).
+    #[serde(default)]
+    pub max_rps: Option<u32>,
+    /// Optional operator template concurrency ceiling (always capped to `ProgramPolicy::max_concurrency`).
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
+    /// Optional explicit loopback `ScopeEgressProxy` URL override (redacted in `Debug`, zeroized on `Drop`).
+    #[serde(default, skip_serializing)]
+    pub proxy_url: Option<String>,
+}
+
+impl Drop for ActiveScanPolicy {
+    fn drop(&mut self) {
+        if let Some(url) = &mut self.proxy_url {
+            url.zeroize();
+        }
+    }
+}
+
+impl std::fmt::Debug for ActiveScanPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveScanPolicy")
+            .field("authorized_active", &self.authorized_active)
+            .field("templates", &self.templates)
+            .field("tags", &self.tags)
+            .field("severities", &self.severities)
+            .field("allow_intrusive_or_dos", &self.allow_intrusive_or_dos)
+            .field("max_rps", &self.max_rps)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+fn validate_nuclei_template_path(path: &Path) -> Result<String, StageError> {
+    let rendered = path.to_string_lossy();
+    let trimmed = rendered.trim();
+    if trimmed.is_empty()
+        || rendered.as_ref() != trimmed
+        || trimmed.starts_with('-')
+        || rendered.contains('\0')
+        || rendered.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+            detail: format!("invalid nuclei template path `{rendered}`"),
+        }));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_nuclei_tag(tag: &str) -> Result<String, StageError> {
+    if tag.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+            detail: "invalid nuclei tag containing control characters".into(),
+        }));
+    }
+    let trimmed = tag.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+            detail: format!("invalid nuclei tag `{tag}`"),
+        }));
+    }
+    Ok(trimmed)
+}
+
+fn validate_nuclei_severity(sev: &str) -> Result<&'static str, StageError> {
+    if sev.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+            detail: "invalid nuclei severity containing control characters".into(),
+        }));
+    }
+    let trimmed = sev.trim();
+    if trimmed.starts_with('-') {
+        return Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+            detail: format!("invalid nuclei severity `{sev}`"),
+        }));
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "info" => Ok("info"),
+        "low" => Ok("low"),
+        "medium" => Ok("medium"),
+        "high" => Ok("high"),
+        "critical" => Ok("critical"),
+        other => Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+            detail: format!("invalid nuclei severity `{other}`"),
+        })),
+    }
+}
+
+fn policy_prohibits_class(policy: &ProgramPolicy, needle: &str) -> bool {
+    policy
+        .prohibited_classes
+        .iter()
+        .any(|c| c.trim().to_ascii_lowercase().contains(needle))
+}
+
+fn compute_nuclei_etags(scan_policy: &ActiveScanPolicy, program_policy: &ProgramPolicy) -> Vec<&'static str> {
+    let mut etags = BTreeSet::new();
+    if !scan_policy.allow_intrusive_or_dos || policy_prohibits_class(program_policy, "dos") {
+        etags.insert("dos");
+    }
+    if !scan_policy.allow_intrusive_or_dos || policy_prohibits_class(program_policy, "intrusive") {
+        etags.insert("intrusive");
+    }
+    if policy_prohibits_class(program_policy, "fuzz") {
+        etags.insert("fuzz");
+    }
+    if policy_prohibits_class(program_policy, "brute") {
+        etags.insert("bruteforce");
+    }
+    etags.into_iter().collect()
+}
+
+/// Active template scanning stage orchestrating operator-installed `nuclei` strictly behind
+/// [`ActiveScanPolicy`] (`authorized_active: true`), loopback [`crate::proxy::ScopeEgressProxy`]
+/// (`-proxy`), policy-capped `-rl`/`-c`, automatic `-etags` exclusion of `dos`/`intrusive`,
+/// and secret-redacted [`TelemetryIngestStage`] ingestion.
+pub struct ActiveTemplateScanStage {
+    executor: Arc<dyn CommandExecutor>,
+    registry: BinaryRegistry,
+    telemetry: TelemetryIngestStage,
+    scan_policy: ActiveScanPolicy,
+    timeout_secs: u64,
+}
+
+impl std::fmt::Debug for ActiveTemplateScanStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveTemplateScanStage")
+            .field("scan_policy", &self.scan_policy)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+impl ActiveTemplateScanStage {
+    /// Creates a new [`ActiveTemplateScanStage`] governed by `scan_policy`.
+    #[must_use]
+    pub fn new(
+        executor: Arc<dyn CommandExecutor>,
+        registry: BinaryRegistry,
+        scan_policy: ActiveScanPolicy,
+    ) -> Self {
+        Self {
+            executor,
+            registry,
+            telemetry: TelemetryIngestStage::new(),
+            scan_policy,
+            timeout_secs: 300,
+        }
+    }
+
+    /// Overrides the subprocess wall-clock timeout in seconds.
+    #[must_use]
+    pub const fn with_timeout_secs(mut self, secs: u64) -> Self {
+        self.timeout_secs = secs;
+        self
+    }
+
+    /// Returns the configured [`ActiveScanPolicy`].
+    #[must_use]
+    pub const fn scan_policy(&self) -> &ActiveScanPolicy {
+        &self.scan_policy
+    }
+
+    /// Runs operator-installed `nuclei` across scope-validated target URLs, returning the full
+    /// secret-redacted [`TelemetryIngestBatch`] plus [`StageStats`].
+    ///
+    /// # Errors
+    /// Fails closed when `authorized_active == false`, program `automation_mode` forbids active
+    /// scanning, loopback proxy URL is missing/non-loopback, template/tag/severity args are
+    /// invalid, `nuclei` binary is missing, or execution fails.
+    pub async fn scan_batch(
+        &self,
+        ctx: &StageContext,
+        inputs: &[StageInput],
+    ) -> Result<(TelemetryIngestBatch, StageStats), StageError> {
+        let started = Instant::now();
+        if !self.scan_policy.authorized_active {
+            return Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+                detail: "ActiveTemplateScanStage refused: ActiveScanPolicy.authorized_active is false"
+                    .into(),
+            }));
+        }
+        let policy = ctx.policy.as_ref();
+        enforce_active_automation_policy(policy, "ActiveTemplateScanStage")?;
+        let proxy_url = validate_loopback_proxy_url(
+            self.scan_policy
+                .proxy_url
+                .as_deref()
+                .or(ctx.proxy_url.as_deref()),
+        )?;
+
+        let mut validated_templates = Vec::with_capacity(self.scan_policy.templates.len());
+        for t in &self.scan_policy.templates {
+            validated_templates.push(validate_nuclei_template_path(t)?);
+        }
+        let mut validated_tags = Vec::with_capacity(self.scan_policy.tags.len());
+        for tag in &self.scan_policy.tags {
+            validated_tags.push(validate_nuclei_tag(tag)?);
+        }
+        let mut validated_severities = Vec::with_capacity(self.scan_policy.severities.len());
+        for sev in &self.scan_policy.severities {
+            validated_severities.push(validate_nuclei_severity(sev)?);
+        }
+        if validated_templates.is_empty() && validated_tags.is_empty() {
+            return Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+                detail: "ActiveTemplateScanStage refused: explicit templates or tags are required when authorized_active is true"
+                    .into(),
+            }));
+        }
+        let etags = compute_nuclei_etags(&self.scan_policy, policy);
+        for tag in &validated_tags {
+            if etags.contains(&tag.as_str()) {
+                return Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed {
+                    detail: format!(
+                        "ActiveTemplateScanStage refused: requested nuclei tag `{tag}` is prohibited by policy exclusions"
+                    ),
+                }));
+            }
+        }
+
+        let mut stats = StageStats::default();
+        let mut combined_batch = TelemetryIngestBatch::default();
+        if inputs.is_empty() {
+            stats.elapsed_ms = started.elapsed().as_millis() as u64;
+            return Ok((combined_batch, stats));
+        }
+
+        let mut by_program: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for item in inputs {
+            if let Some(url) =
+                validate_active_url_target(&item.canonical_target, ctx.scope.as_ref())
+            {
+                by_program
+                    .entry(item.program_id.as_str())
+                    .or_default()
+                    .insert(url);
+            } else {
+                stats.inputs_skipped += 1;
+            }
+        }
+        if by_program.is_empty() {
+            stats.elapsed_ms = started.elapsed().as_millis() as u64;
+            return Ok((combined_batch, stats));
+        }
+
+        let Some(nuclei_bin) = self.registry.resolve("nuclei") else {
+            return Err(StageError::BinaryUnavailable("nuclei".into()));
+        };
+        let capped_rps = compute_capped_rps(self.scan_policy.max_rps, policy);
+        let capped_concurrency = compute_capped_concurrency(self.scan_policy.max_concurrency, policy);
+        let required_headers = sanitize_active_cli_headers(&policy.required_headers);
+        let redactor = SecretRedactor::new();
+
+        for (program_id, url_set) in by_program {
+            if ctx.cancel.is_cancelled() {
+                break;
+            }
+            let targets: Vec<String> = url_set.into_iter().collect();
+            stats.inputs_processed += targets.len() as u64;
+
+            let seed_file = write_scoped_temp_list(&ctx.scratch_dir, "nuclei_targets", &targets)?;
+            let mut args = vec![
+                "-l".into(),
+                seed_file.path().display().to_string(),
+                "-pt".into(),
+                "http".into(),
+                "-ni".into(),
+                "-jsonl".into(),
+                "-silent".into(),
+                "-nc".into(),
+                "-duc".into(),
+                "-rl".into(),
+                capped_rps.to_string(),
+                "-c".into(),
+                capped_concurrency.to_string(),
+            ];
+            for hdr in &required_headers {
+                args.push("-H".into());
+                args.push(hdr.clone());
+            }
+            for tmpl in &validated_templates {
+                args.push("-t".into());
+                args.push(tmpl.clone());
+            }
+            if !validated_tags.is_empty() {
+                args.push("-tags".into());
+                args.push(validated_tags.join(","));
+            }
+            if !validated_severities.is_empty() {
+                args.push("-severity".into());
+                args.push(validated_severities.join(","));
+            }
+            if !etags.is_empty() {
+                args.push("-etags".into());
+                args.push(etags.join(","));
+            }
+
+            let spec = build_budgeted_command_spec(
+                nuclei_bin.path.clone(),
+                args,
+                build_proxy_env(proxy_url.as_str()),
+                self.timeout_secs.max(1),
+                ctx.pod_budget,
+            );
+            let res = self
+                .executor
+                .run(Trusted::new(spec), ctx.cancel.clone())
+                .await?;
+            if res.exit_code != Some(0) {
+                let clean_err = redactor.scrub(&res.stderr_tail);
+                return Err(StageError::ExecutionFailed(format!(
+                    "nuclei exited with status {:?}: {clean_err}",
+                    res.exit_code
+                )));
+            }
+            stats.parse_drop_count += res.dropped_lines;
+            let batch =
+                self.telemetry
+                    .ingest_jsonl_lines(program_id, &res.stdout_lines, ctx.scope.as_ref());
+            stats.inputs_skipped += batch.dropped_out_of_scope + batch.dropped_private_ip;
+            stats.parse_drop_count += batch.parse_drop_count;
+            merge_telemetry_batch(&mut combined_batch, batch);
+        }
+
+        stats.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok((combined_batch, stats))
+    }
+}
+
+#[async_trait]
+impl StageAdapter for ActiveTemplateScanStage {
+    fn id(&self) -> &'static str {
+        "active_template_scan"
+    }
+
+    fn stage(&self) -> Stage {
+        Stage::TargetedDetection
+    }
+
+    fn binary_name(&self) -> Option<&'static str> {
+        Some("nuclei")
+    }
+
+    async fn health_check(&self) -> AdapterStatus {
+        if !self.scan_policy.authorized_active {
+            return AdapterStatus::DegradedNative {
+                reason: "ActiveScanPolicy.authorized_active is false; active template scanning disabled"
+                    .into(),
+            };
+        }
+        match self.registry.resolve("nuclei") {
+            Some(info) => AdapterStatus::Ready {
+                location: info.path.display().to_string(),
+                version: info.version,
+            },
+            None => AdapterStatus::Unavailable {
+                reason: "nuclei binary not installed in standard search directories".into(),
+            },
+        }
+    }
+
+    async fn execute(
+        &self,
+        ctx: &StageContext,
+        inputs: &[StageInput],
+        tx: mpsc::Sender<StageOutput>,
+    ) -> Result<StageStats, StageError> {
+        let (batch, mut stats) = self.scan_batch(ctx, inputs).await?;
+        for finding in batch.candidate_findings {
+            let sent = tokio::select! {
+                () = ctx.cancel.cancelled() => false,
+                res = tx.send(StageOutput::CandidateFinding(Box::new(finding))) => res.is_ok(),
+            };
+            if !sent {
+                break;
+            }
+            stats.outputs_emitted += 1;
+        }
         Ok(stats)
     }
 }
@@ -2464,7 +4356,17 @@ fn write_scoped_temp_list(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(scratch_dir, std::fs::Permissions::from_mode(0o700));
+        let meta = std::fs::symlink_metadata(scratch_dir)?;
+        if !meta.file_type().is_dir() {
+            return Err(StageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "scratch_dir `{}` must be a real directory (not a symlink or file)",
+                    scratch_dir.display()
+                ),
+            )));
+        }
+        std::fs::set_permissions(scratch_dir, std::fs::Permissions::from_mode(0o700))?;
     }
     let mut file = tempfile::Builder::new()
         .prefix(prefix)
@@ -2653,32 +4555,66 @@ fn is_sensitive_query_param(key: &str) -> bool {
         || k.ends_with("apikey")
 }
 
+fn scrub_kv_segment_secrets(segment: &str, redactor: &SecretRedactor) -> String {
+    segment
+        .split('&')
+        .map(|part| {
+            if let Some((raw_k, raw_v)) = part.split_once('=') {
+                let param_name = raw_k.rsplit(['/', ';', '?']).next().unwrap_or(raw_k);
+                if is_sensitive_query_param(param_name) {
+                    format!("{raw_k}=[REDACTED]")
+                } else {
+                    format!("{raw_k}={}", redactor.scrub(raw_v))
+                }
+            } else {
+                redactor.scrub(part)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn scrub_fragment_secrets(fragment: &str, redactor: &SecretRedactor) -> String {
+    if let Some((prefix, query)) = fragment.split_once('?') {
+        format!(
+            "{}?{}",
+            scrub_kv_segment_secrets(prefix, redactor),
+            scrub_kv_segment_secrets(query, redactor)
+        )
+    } else {
+        scrub_kv_segment_secrets(fragment, redactor)
+    }
+}
+
 fn scrub_url_query_secrets(raw_url: &str, redactor: &SecretRedactor) -> String {
     let Ok(mut parsed) = Url::parse(raw_url) else {
         return redactor.scrub(raw_url);
     };
-    if parsed.query().is_none() {
-        return redactor.scrub(parsed.as_str());
-    }
-    let pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .map(|(k, v)| {
-            let key_str = k.into_owned();
-            let val_str = v.into_owned();
-            let new_val = if is_sensitive_query_param(&key_str) {
-                "[REDACTED]".to_owned()
-            } else {
-                redactor.scrub(&val_str)
-            };
-            (key_str, new_val)
-        })
-        .collect();
-    {
-        let mut ser = parsed.query_pairs_mut();
-        ser.clear();
-        for (k, v) in &pairs {
-            ser.append_pair(k, v);
+    if parsed.query().is_some() {
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| {
+                let key_str = k.into_owned();
+                let val_str = v.into_owned();
+                let new_val = if is_sensitive_query_param(&key_str) {
+                    "[REDACTED]".to_owned()
+                } else {
+                    redactor.scrub(&val_str)
+                };
+                (key_str, new_val)
+            })
+            .collect();
+        {
+            let mut ser = parsed.query_pairs_mut();
+            ser.clear();
+            for (k, v) in &pairs {
+                ser.append_pair(k, v);
+            }
         }
+    }
+    if let Some(frag) = parsed.fragment().map(str::to_owned) {
+        let scrubbed_frag = scrub_fragment_secrets(&frag, redactor);
+        parsed.set_fragment(Some(&scrubbed_frag));
     }
     redactor.scrub(parsed.as_str())
 }
@@ -2842,7 +4778,8 @@ fn validate_telemetry_url(raw: &str, scope: &dyn ScopeEvaluator) -> Option<(Stri
         return None;
     }
 
-    Some((norm_url, host))
+    let scrubbed_url = scrub_url_query_secrets(&norm_url, cached_telemetry_redactor());
+    Some((scrubbed_url, host))
 }
 
 fn classify_url_signals(url: &str, obs: &mut AssetObservables) {
@@ -3270,6 +5207,7 @@ mod tests {
             excluded_ips: Vec::new(),
         };
 
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
         let records = vec![
             // Valid httpx record
             r#"{"url":"https://admin.acme.example/api/v1/login","status_code":200,"a":["93.184.216.34"],"tech":["Nginx","Next.js"]}"#.into(),
@@ -3280,7 +5218,9 @@ mod tests {
             // Valid tlsx record with in-scope and affiliate SAN
             r#"{"host":"admin.acme.example","ip":"93.184.216.34","port":443,"tls_version":"tls13","subject_an":["admin.acme.example","partner.cdn.example"]}"#.into(),
             // Valid nuclei record with secret in extracted-results -> redacted CandidateFinding
-            r#"{"template-id":"exposed-config","matcher-name":"aws","matched-at":"https://admin.acme.example/config.json","ip":"93.184.216.34","info":{"name":"Exposed Config","severity":"high","classification":{"cwe-id":"CWE-200"}},"extracted-results":["AKIAIOSFODNN7EXAMPLE"]}"#.into(),
+            format!(
+                r#"{{"template-id":"exposed-config","matcher-name":"aws","matched-at":"https://admin.acme.example/config.json","ip":"93.184.216.34","info":{{"name":"Exposed Config","severity":"high","classification":{{"cwe-id":"CWE-200"}}}},"extracted-results":["{aws_tok}"]}}"#
+            ),
             // Valid OASIS SARIF 2.1.0 document
             r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"audit","rules":[{"id":"SARIF-001","shortDescription":{"text":"Missing HSTS"}}]}},"results":[{"ruleId":"SARIF-001","level":"warning","message":{"text":"Missing header on endpoint"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"https://admin.acme.example/api/v1/login"}}}]}]}]}"#.into(),
         ];
@@ -3295,7 +5235,7 @@ mod tests {
         // Verify candidate findings are strictly Candidate & secret-redacted.
         for f in &batch.candidate_findings {
             assert_eq!(f.status, FindingStatus::Candidate);
-            assert!(!f.redacted_evidence.contains("AKIAIOSFODNN7EXAMPLE"));
+            assert!(!f.redacted_evidence.contains(&aws_tok));
         }
 
         // Verify AssetObservables signal extraction.
@@ -4154,5 +6094,1535 @@ info:\n\
                 ..
             })
         ));
+    }
+
+    struct FailingMockExecutor {
+        exit_code: Option<i32>,
+        stderr: String,
+    }
+
+    #[async_trait]
+    impl CommandExecutor for FailingMockExecutor {
+        async fn run(
+            &self,
+            _spec: Trusted<CommandSpec>,
+            _cancel: CancellationToken,
+        ) -> Result<CommandResult, StageError> {
+            Ok(CommandResult {
+                exit_code: self.exit_code,
+                stdout_lines: Vec::new(),
+                stderr_tail: self.stderr.clone(),
+                dropped_lines: 0,
+                elapsed_ms: 1,
+            })
+        }
+    }
+
+    #[test]
+    fn telemetry_ingest_scrubs_title_and_url_fragment_secrets_and_write_temp_rejects_symlink() {
+        let stage = TelemetryIngestStage::new();
+        let scope = AcmeScope {
+            excluded_hosts: vec!["excluded.acme.example".into()],
+            excluded_ips: vec!["198.51.100.99".parse().expect("ip")],
+        };
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let oauth_frag_tok = "oauth2_implicit_live_secret_xyz987";
+
+        let records = vec![
+            // Nuclei finding with secret in title AND OAuth2 implicit secret in URL #fragment
+            format!(
+                r#"{{"template-id":"oauth-leak","matcher-name":"frag","matched-at":"https://app.acme.example/cb#access_token={oauth_frag_tok}&state=ok","info":{{"name":"Leak {aws_tok}","severity":"critical","classification":{{"cve-id":["CVE-2026-0001"],"cwe-id":"CWE-200"}}}},"extracted-results":["ok"]}}"#
+            ),
+            // SARIF finding with secret in rule shortDescription title AND SPA hash query secret
+            format!(
+                r#"{{"version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"s","rules":[{{"id":"R-SEC","shortDescription":{{"text":"Exposed {aws_tok}"}}}}]}}}},"results":[{{"ruleId":"R-SEC","level":"error","message":{{"text":"msg"}},"locations":[{{"physicalLocation":{{"artifactLocation":{{"uri":"https://app.acme.example/#/callback?id_token={oauth_frag_tok}&tab=1"}}}}}}]}}]}}]}}"#
+            ),
+        ];
+
+        let batch = stage.ingest_records("h1:acme", Platform::HackerOne, &records, &scope);
+        assert_eq!(batch.candidate_findings.len(), 2);
+        for f in &batch.candidate_findings {
+            assert!(
+                !f.title.contains(&aws_tok),
+                "unscrubbed secret leaked in title: {}",
+                f.title
+            );
+            assert!(
+                !f.target_url.contains(oauth_frag_tok),
+                "unscrubbed fragment secret leaked in target_url: {}",
+                f.target_url
+            );
+            assert!(f.target_url.contains("[REDACTED]"));
+        }
+
+        // Ordinary anchor fragments remain untouched; invalid URL falls back cleanly.
+        let red = SecretRedactor::new();
+        assert_eq!(
+            scrub_url_query_secrets("https://app.acme.example/docs#overview", &red),
+            "https://app.acme.example/docs#overview"
+        );
+        assert!(
+            !scrub_url_query_secrets(&format!("not a url {aws_tok}"), &red).contains(&aws_tok)
+        );
+
+        // Symlinked scratch_dir must be rejected with StageError::Io (never ignored).
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("dir");
+            let real_dir = dir.path().join("real");
+            std::fs::create_dir_all(&real_dir).expect("mkdir");
+            let link_dir = dir.path().join("link_scratch");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink");
+            let err = write_scoped_temp_list(&link_dir, "test", &["acme.example".into()]);
+            assert!(matches!(err, Err(StageError::Io(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn stages_cover_adapters_ipv6_asnmap_errors_platforms_and_template_edge_cases() {
+        let bin_dir = make_fake_bin_dir(&["chaos", "subfinder", "dnsx"]);
+        let scratch = tempfile::tempdir().expect("scratch");
+        let reg = BinaryRegistry::discover_in_dirs(
+            vec![bin_dir.path().to_path_buf()],
+            &["chaos", "subfinder", "dnsx"],
+        );
+        let empty_reg = BinaryRegistry::discover_in_dirs(Vec::new(), &[]);
+        let scope = Arc::new(AcmeScope {
+            excluded_hosts: vec!["excluded.acme.example".into()],
+            excluded_ips: vec!["198.51.100.77".parse().expect("ip")],
+        });
+        let ctx = make_stage_ctx(scratch.path(), scope.clone());
+
+        // 1. Metadata accessors & failing exit codes across Chaos, Subfinder, and DnsGate.
+        let fail_exec = Arc::new(FailingMockExecutor {
+            exit_code: Some(2),
+            stderr: "tool failed".into(),
+        });
+        let chaos_fail = ChaosCliAdapter::new(fail_exec.clone(), reg.clone())
+            .with_key_source(ChaosKeySource::Fixed(Some(Zeroizing::new("k".into()))));
+        assert_eq!(chaos_fail.id(), "chaos_cli");
+        assert_eq!(chaos_fail.stage(), Stage::PassiveRecon);
+        assert_eq!(chaos_fail.binary_name(), Some("chaos"));
+        assert!(matches!(
+            chaos_fail.health_check().await,
+            AdapterStatus::Ready { .. }
+        ));
+        let good_input = vec![StageInput {
+            program_id: "h1:acme".into(),
+            canonical_target: "acme.example".into(),
+            hop_depth: 0,
+            metadata_json: None,
+        }];
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(matches!(
+            chaos_fail.execute(&ctx, &good_input, tx).await,
+            Err(StageError::ExecutionFailed(_))
+        ));
+
+        let sub_fail = PassiveSubdomainStage::new(fail_exec.clone(), reg.clone());
+        assert_eq!(sub_fail.id(), "passive_subdomain");
+        assert_eq!(sub_fail.stage(), Stage::PassiveRecon);
+        assert_eq!(sub_fail.binary_name(), Some("subfinder"));
+        assert!(format!("{sub_fail:?}").contains("PassiveSubdomainStage"));
+        assert!(matches!(
+            sub_fail.health_check().await,
+            AdapterStatus::Ready { .. }
+        ));
+        let sub_no_bin = PassiveSubdomainStage::new(fail_exec.clone(), empty_reg.clone());
+        assert!(matches!(
+            sub_no_bin.health_check().await,
+            AdapterStatus::DegradedNative { .. }
+        ));
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(matches!(
+            sub_fail.execute(&ctx, &good_input, tx).await,
+            Err(StageError::ExecutionFailed(_))
+        ));
+
+        // Subfinder with malformed JSON, missing host, invalid FQDN, hard-blocked host, out-of-scope host.
+        let noisy_sub = Arc::new(MockExecutor::new(
+            vec![
+                "".into(),
+                "not-json".into(),
+                r#"{"no_host":1}"#.into(),
+                r#"{"host":"bad/host"}"#.into(),
+                r#"{"host":"localhost.localdomain"}"#.into(),
+                r#"{"host":"other.outside.test"}"#.into(),
+                r#"{"host":"ok.acme.example","source":"crtsh"}"#.into(),
+            ],
+            1,
+        ));
+        let sub_stage = PassiveSubdomainStage::new(noisy_sub, reg.clone()).with_chaos_adapter(
+            ChaosCliAdapter::new(
+                Arc::new(MockExecutor::new(
+                    vec![
+                        "bad/host".into(),
+                        "localhost".into(),
+                        "outside.other.test".into(),
+                        "chaos-hit.acme.example".into(),
+                    ],
+                    0,
+                )),
+                reg.clone(),
+            )
+            .with_key_source(ChaosKeySource::Fixed(Some(Zeroizing::new("k".into())))),
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let st = sub_stage
+            .execute(&ctx, &good_input, tx)
+            .await
+            .expect("sub + chaos");
+        assert_eq!(st.outputs_emitted, 2);
+        assert!(st.parse_drop_count >= 4);
+        assert!(rx.recv().await.is_some());
+
+        // 2. IPv6 AsnMapEnricher longest-prefix lookup + bad ASN lines.
+        let mut asn = AsnMapEnricher::new();
+        asn.insert_cidr(
+            "2606:4700::/32".parse().expect("v6 /32"),
+            13335,
+            Some("CF-ROOT".into()),
+        );
+        asn.insert_cidr(
+            "2606:4700:4700::/48".parse().expect("v6 /48"),
+            13336,
+            Some("CF-DNS".into()),
+        );
+        assert_eq!(
+            asn.lookup("2606:4700:4700::1111".parse().expect("ip"))
+                .expect("v6 lpm")
+                .asn,
+            13336
+        );
+        assert_eq!(
+            asn.lookup("2606:4700:1::1".parse().expect("ip"))
+                .expect("v6 root")
+                .asn,
+            13335
+        );
+        assert!(asn.lookup("2001:db8::1".parse().expect("ip")).is_none());
+
+        // 3. DnsGateStage error paths: BinaryUnavailable, ExecutionFailed, CNAME/host/IP denials.
+        let dns_nobin = DnsGateStage::new(fail_exec.clone(), empty_reg.clone());
+        assert_eq!(dns_nobin.id(), "dns_gate");
+        assert_eq!(dns_nobin.stage(), Stage::DnsAndPostGate);
+        assert_eq!(dns_nobin.binary_name(), Some("dnsx"));
+        assert!(format!("{dns_nobin:?}").contains("DnsGateStage"));
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(matches!(
+            dns_nobin.execute(&ctx, &good_input, tx).await,
+            Err(StageError::BinaryUnavailable(_))
+        ));
+
+        let dns_fail = DnsGateStage::new(fail_exec, reg.clone());
+        assert!(matches!(
+            dns_fail.health_check().await,
+            AdapterStatus::Ready { .. }
+        ));
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(matches!(
+            dns_fail.execute(&ctx, &good_input, tx).await,
+            Err(StageError::ExecutionFailed(_))
+        ));
+
+        // CNAME invalid / hard-blocked / excluded / excluded IP / bad host.
+        for bad_rec in [
+            RawDnsRecord {
+                host: "bad host".into(),
+                a: vec!["93.184.216.34".into()],
+                aaaa: vec![],
+                cname: vec![],
+                cdn_name: None,
+            },
+            RawDnsRecord {
+                host: "metadata.google.internal".into(),
+                a: vec!["93.184.216.34".into()],
+                aaaa: vec![],
+                cname: vec![],
+                cdn_name: None,
+            },
+            RawDnsRecord {
+                host: "api.acme.example".into(),
+                a: vec!["93.184.216.34".into()],
+                aaaa: vec![],
+                cname: vec!["bad/cname".into()],
+                cdn_name: None,
+            },
+            RawDnsRecord {
+                host: "api.acme.example".into(),
+                a: vec!["93.184.216.34".into()],
+                aaaa: vec![],
+                cname: vec!["metadata.google.internal".into()],
+                cdn_name: None,
+            },
+            RawDnsRecord {
+                host: "api.acme.example".into(),
+                a: vec!["93.184.216.34".into()],
+                aaaa: vec![],
+                cname: vec!["excluded.acme.example".into()],
+                cdn_name: None,
+            },
+            RawDnsRecord {
+                host: "api.acme.example".into(),
+                a: vec!["198.51.100.77".into()],
+                aaaa: vec![],
+                cname: vec![],
+                cdn_name: None,
+            },
+        ] {
+            assert!(dns_fail.validate_record(&bad_rec, scope.as_ref()).is_err());
+        }
+
+        // 4. TelemetryIngestStage execute(), execute_batches(), tlsx/httpx/katana/nuclei edge paths.
+        let ingest = TelemetryIngestStage::new();
+        assert_eq!(ingest.id(), "telemetry_ingest");
+        assert_eq!(ingest.stage(), Stage::HttpTlsFingerprint);
+        assert_eq!(ingest.binary_name(), None);
+        assert!(matches!(
+            ingest.health_check().await,
+            AdapterStatus::Ready { .. }
+        ));
+        let (tx, _rx) = mpsc::channel(4);
+        assert_eq!(
+            ingest.execute(&ctx, &[], tx).await.expect("empty").outputs_emitted,
+            0
+        );
+
+        let mixed_inputs = vec![
+            StageInput {
+                program_id: "bugcrowd:acme".into(),
+                canonical_target: "api.acme.example".into(),
+                hop_depth: 0,
+                metadata_json: Some(
+                    r#"{"url":"https://api.acme.example/v1","status_code":200,"ip":"93.184.216.34:443","tech":["Nginx"],"hash":{"body_sha256":"abc"},"subject_an":["api.acme.example","partner.other.test","excluded.acme.example","localhost"]}"#.into(),
+                ),
+            },
+            StageInput {
+                program_id: "bugcrowd:acme".into(),
+                canonical_target: "api.acme.example".into(),
+                hop_depth: 0,
+                metadata_json: Some(
+                    r#"{"host":"api.acme.example","port":"8443","tls_version":"tls13","subject_an":["san2.other.test"]}"#.into(),
+                ),
+            },
+            StageInput {
+                program_id: "bugcrowd:acme".into(),
+                canonical_target: "api.acme.example".into(),
+                hop_depth: 0,
+                metadata_json: Some(
+                    r#"{"host":"api.acme.example","port":0,"tls_version":"tls13"}"#.into(),
+                ),
+            },
+            StageInput {
+                program_id: "bugcrowd:acme".into(),
+                canonical_target: "api.acme.example".into(),
+                hop_depth: 0,
+                metadata_json: Some(
+                    r#"{"url":"https://api.acme.example/bad-status","status_code":999}"#.into(),
+                ),
+            },
+            StageInput {
+                program_id: "bugcrowd:acme".into(),
+                canonical_target: "api.acme.example".into(),
+                hop_depth: 0,
+                metadata_json: Some(
+                    r#"{"url":"https://api.acme.example/bad-ip","status_code":200,"ip":12345}"#.into(),
+                ),
+            },
+            StageInput {
+                program_id: "bugcrowd:acme".into(),
+                canonical_target: "api.acme.example".into(),
+                hop_depth: 0,
+                metadata_json: Some(r#"{"unknown_tool":true}"#.into()),
+            },
+        ];
+        let batches = ingest.execute_batches(&mixed_inputs, scope.as_ref());
+        assert_eq!(batches.len(), 1);
+        let (tx, mut rx) = mpsc::channel(32);
+        let exec_stats = ingest
+            .execute(&ctx, &mixed_inputs, tx)
+            .await
+            .expect("ingest exec");
+        assert!(exec_stats.outputs_emitted >= 2);
+        let mut emitted = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            emitted.push(item);
+        }
+        assert!(emitted
+            .iter()
+            .any(|o| matches!(o, StageOutput::LiveOrigin { .. })));
+        assert!(emitted
+            .iter()
+            .any(|o| matches!(o, StageOutput::Excavated(ExcavatedArtifact::AffiliateHost { .. }))));
+
+        // 5. All platform prefix mappings + canonicalize_url_no_query + default_scratch_dir.
+        assert_eq!(infer_platform_from_program_id("h1:a"), Platform::HackerOne);
+        assert_eq!(infer_platform_from_program_id("bc:a"), Platform::Bugcrowd);
+        assert_eq!(infer_platform_from_program_id("intigriti:a"), Platform::Intigriti);
+        assert_eq!(infer_platform_from_program_id("ywh:a"), Platform::YesWeHack);
+        assert_eq!(infer_platform_from_program_id("federacy:a"), Platform::Federacy);
+        assert_eq!(infer_platform_from_program_id("immunefi:a"), Platform::Immunefi);
+        assert_eq!(infer_platform_from_program_id("hackenproof:a"), Platform::HackenProof);
+        assert_eq!(infer_platform_from_program_id("bugbountych:a"), Platform::BugBountyCh);
+        assert_eq!(infer_platform_from_program_id("custom:a"), Platform::Custom);
+        assert_eq!(
+            canonicalize_url_no_query("https://api.acme.example:8443/v1/?x=1#f"),
+            "https://api.acme.example:8443/v1"
+        );
+        assert_eq!(canonicalize_url_no_query("not-a-url/path/?q=1"), "not-a-url/path");
+        assert!(default_scratch_dir().ends_with("lodestone-runner-scratch"));
+
+        // 6. TemplateMetadataIndex error, symlink escape, oversized file, multiline lists, id/name match.
+        let tdir = tempfile::tempdir().expect("tdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let outside_yaml = outside.path().join("escape.yaml");
+        std::fs::write(&outside_yaml, "id: escape\ninfo:\n  name: Escape\n").expect("write");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_yaml, tdir.path().join("escape.yaml"))
+                .expect("symlink");
+        }
+        std::fs::write(tdir.path().join("bad_utf8.yaml"), [0xff_u8, 0xfe, 0xfd]).expect("write");
+        let big = std::fs::File::create(tdir.path().join("huge.yaml")).expect("create");
+        big.set_len(MAX_TEMPLATE_FILE_BYTES + 16).expect("set_len");
+        std::fs::write(
+            tdir.path().join("multiline.yml"),
+            "---\nid: multi-list\ninfo:\n  name: \"Apache Tomcat Panel\"\n  severity: critical\n  tags:\n    - tomcat\n    - panel\n  classification:\n    cve-id:\n      - CVE-2026-9999\n    cwe-id:\n      - CWE-284\n",
+        )
+        .expect("write multiline");
+
+        assert!(matches!(
+            TemplateMetadataIndex::index_directory(&tdir.path().join("does-not-exist")),
+            Err(StageError::Io(_))
+        ));
+        let tidx = TemplateMetadataIndex::index_directory(tdir.path()).expect("index");
+        assert_eq!(tidx.len(), 1);
+        assert!(tidx.parse_drop_count() >= 1);
+        let m = tidx.get("multi-list").expect("multi-list");
+        assert_eq!(m.severity, FindingSeverity::Critical);
+        assert_eq!(m.cve_ids, vec!["CVE-2026-9999"]);
+        assert_eq!(m.cwe_ids, vec!["CWE-284"]);
+        // Substring match against `name` ("apache") not present in `tags`.
+        assert_eq!(tidx.match_technologies(&["apache".into()]).len(), 1);
+    }
+
+    fn write_exec_stub(dir: &Path, name: &str, script: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, script).expect("write stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        p
+    }
+
+    struct StaticTestDnsResolver {
+        records: BTreeMap<String, (Vec<IpAddr>, Vec<String>)>,
+    }
+
+    impl StaticTestDnsResolver {
+        fn with_hosts(entries: &[(&str, &[&str], &[&str])]) -> Arc<Self> {
+            let mut records = BTreeMap::new();
+            for (host, ips, cnames) in entries {
+                let parsed_ips = ips
+                    .iter()
+                    .map(|s| s.parse::<IpAddr>().expect("valid test ip"))
+                    .collect();
+                let parsed_cnames = cnames.iter().map(|s| (*s).to_owned()).collect();
+                records.insert((*host).to_owned(), (parsed_ips, parsed_cnames));
+            }
+            Arc::new(Self { records })
+        }
+    }
+
+    #[async_trait]
+    impl ProxyDnsResolver for StaticTestDnsResolver {
+        async fn resolve(&self, host: &str, _port: u16) -> std::io::Result<Vec<IpAddr>> {
+            self.records
+                .get(host)
+                .map(|(ips, _)| ips.clone())
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "nxdomain"))
+        }
+
+        async fn resolve_with_cnames(
+            &self,
+            host: &str,
+            _port: u16,
+        ) -> std::io::Result<(Vec<IpAddr>, Vec<String>)> {
+            self.records
+                .get(host)
+                .cloned()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "nxdomain"))
+        }
+    }
+
+    fn make_authorized_scan_policy(
+        templates: Vec<PathBuf>,
+        tags: Vec<String>,
+        severities: Vec<String>,
+        proxy_url: Option<String>,
+    ) -> ActiveScanPolicy {
+        ActiveScanPolicy {
+            authorized_active: true,
+            templates,
+            tags,
+            severities,
+            allow_intrusive_or_dos: false,
+            max_rps: None,
+            max_concurrency: None,
+            proxy_url,
+        }
+    }
+
+    fn make_active_ctx(
+        scratch: &Path,
+        scope: Arc<dyn ScopeEvaluator>,
+        proxy_url: Option<String>,
+        max_rps: f64,
+        max_concurrency: u32,
+        automation_mode: AutomationPolicy,
+    ) -> StageContext {
+        let policy = ProgramPolicy {
+            automation_mode,
+            max_rps,
+            max_concurrency,
+            ..ProgramPolicy::default()
+        };
+        StageContext {
+            policy: Trusted::new(policy),
+            scope,
+            pod_budget: PodProfile::Standard4Gb.budget(),
+            cancel: CancellationToken::new(),
+            proxy_url,
+            scratch_dir: scratch.to_path_buf(),
+        }
+    }
+
+    #[tokio::test]
+    async fn active_stages_fail_closed_on_unauthorized_missing_or_non_loopback_proxy_and_oos() {
+        let bin_dir = make_fake_bin_dir(&["httpx", "katana", "naabu", "nuclei"]);
+        let scratch = tempfile::tempdir().expect("scratch");
+        let reg = BinaryRegistry::discover_in_dirs(
+            vec![bin_dir.path().to_path_buf()],
+            &["httpx", "katana", "naabu", "nuclei"],
+        );
+        let scope = Arc::new(AcmeScope {
+            excluded_hosts: vec!["excluded.acme.example".into()],
+            excluded_ips: vec!["198.51.100.42".parse().expect("ip")],
+        });
+        let mock = Arc::new(MockExecutor::new(Vec::new(), 0));
+        let good_inputs = vec![StageInput {
+            program_id: "h1:acme".into(),
+            canonical_target: "https://app.acme.example".into(),
+            hop_depth: 0,
+            metadata_json: None,
+        }];
+        let oos_inputs = vec![
+            StageInput {
+                program_id: "h1:acme".into(),
+                canonical_target: "https://excluded.acme.example".into(),
+                hop_depth: 0,
+                metadata_json: None,
+            },
+            StageInput {
+                program_id: "h1:acme".into(),
+                canonical_target: "https://169.254.169.254/latest".into(),
+                hop_depth: 0,
+                metadata_json: None,
+            },
+            StageInput {
+                program_id: "h1:acme".into(),
+                canonical_target: "other.unscoped.test".into(),
+                hop_depth: 0,
+                metadata_json: None,
+            },
+        ];
+
+        // 1. ActiveTemplateScanStage with default authorized_active == false MUST fail closed!
+        let unauth_nuclei = ActiveTemplateScanStage::new(
+            mock.clone(),
+            reg.clone(),
+            ActiveScanPolicy::default(),
+        );
+        assert!(matches!(
+            unauth_nuclei.health_check().await,
+            AdapterStatus::DegradedNative { .. }
+        ));
+        let ctx_ok_proxy = make_active_ctx(
+            scratch.path(),
+            scope.clone(),
+            Some("http://lodestone:tok@127.0.0.1:8888".into()),
+            3.0,
+            2,
+            AutomationPolicy::ActiveAllowed,
+        );
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(matches!(
+            unauth_nuclei.execute(&ctx_ok_proxy, &good_inputs, tx).await,
+            Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+        ));
+        assert!(mock.recorded_specs.lock().is_empty());
+
+        // 1b. authorized_active == true with EMPTY templates AND EMPTY tags MUST fail closed!
+        let empty_catalog_nuclei = ActiveTemplateScanStage::new(
+            mock.clone(),
+            reg.clone(),
+            make_authorized_scan_policy(Vec::new(), Vec::new(), Vec::new(), None),
+        );
+        assert!(matches!(
+            empty_catalog_nuclei
+                .scan_batch(&ctx_ok_proxy, &good_inputs)
+                .await,
+            Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+        ));
+
+        // 1c. Requesting prohibited tag (`dos` or `intrusive`) MUST fail closed instead of overriding `-etags`!
+        for bad_tag in ["dos", "intrusive"] {
+            let clash_nuclei = ActiveTemplateScanStage::new(
+                mock.clone(),
+                reg.clone(),
+                make_authorized_scan_policy(Vec::new(), vec![bad_tag.into()], Vec::new(), None),
+            );
+            assert!(matches!(
+                clash_nuclei.scan_batch(&ctx_ok_proxy, &good_inputs).await,
+                Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+            ));
+        }
+
+        // 2. Missing proxy URL AND non-loopback proxy URLs fail closed across httpx/katana/nuclei!
+        let http_stage = HttpProbeStage::new(mock.clone(), reg.clone());
+        let crawl_stage = WebCrawlStage::new(mock.clone(), reg.clone());
+        let auth_nuclei = ActiveTemplateScanStage::new(
+            mock.clone(),
+            reg.clone(),
+            make_authorized_scan_policy(Vec::new(), vec!["exposure".into()], Vec::new(), None),
+        );
+        for bad_proxy in [
+            None,
+            Some("".into()),
+            Some("http://evil.example:8080".into()),
+            Some("http://10.0.0.5:8080".into()),
+            Some("http://localhost:8080".into()),
+            Some("https://127.0.0.1:8080".into()),
+            Some("socks5://127.0.0.1:1080".into()),
+            Some("http://127.0.0.1:0".into()),
+        ] {
+            let bad_ctx = make_active_ctx(
+                scratch.path(),
+                scope.clone(),
+                bad_proxy,
+                5.0,
+                4,
+                AutomationPolicy::ActiveAllowed,
+            );
+            let (tx1, _rx1) = mpsc::channel(4);
+            assert!(matches!(
+                http_stage.execute(&bad_ctx, &good_inputs, tx1).await,
+                Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+            ));
+            let (tx2, _rx2) = mpsc::channel(4);
+            assert!(matches!(
+                crawl_stage.execute(&bad_ctx, &good_inputs, tx2).await,
+                Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+            ));
+            let (tx3, _rx3) = mpsc::channel(4);
+            assert!(matches!(
+                auth_nuclei.execute(&bad_ctx, &good_inputs, tx3).await,
+                Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+            ));
+        }
+
+        // 3. PassiveOnly automation_mode blocks ALL 4 active stages fail-closed.
+        let passive_ctx = make_active_ctx(
+            scratch.path(),
+            scope.clone(),
+            Some("http://127.0.0.1:8888".into()),
+            5.0,
+            4,
+            AutomationPolicy::PassiveOnly,
+        );
+        let port_stage = PortDiscoveryStage::new(mock.clone(), reg.clone());
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(matches!(
+            port_stage.execute(&passive_ctx, &good_inputs, tx).await,
+            Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+        ));
+
+        // 4. Out-of-scope / excluded / hard-blocked targets are skipped with zero subprocess spawns.
+        let (tx_h, _rx_h) = mpsc::channel(4);
+        let st_h = http_stage
+            .execute(&ctx_ok_proxy, &oos_inputs, tx_h)
+            .await
+            .expect("oos skipped");
+        assert_eq!(st_h.inputs_processed, 0);
+        assert_eq!(st_h.inputs_skipped, 3);
+        let (tx_c, _rx_c) = mpsc::channel(4);
+        let st_c = crawl_stage
+            .execute(&ctx_ok_proxy, &oos_inputs, tx_c)
+            .await
+            .expect("oos skipped");
+        assert_eq!(st_c.inputs_skipped, 3);
+        let (tx_p, _rx_p) = mpsc::channel(4);
+        let st_p = port_stage
+            .execute(&ctx_ok_proxy, &oos_inputs, tx_p)
+            .await
+            .expect("oos skipped");
+        assert_eq!(st_p.inputs_skipped, 3);
+        let (tx_n, _rx_n) = mpsc::channel(4);
+        let st_n = auth_nuclei
+            .execute(&ctx_ok_proxy, &oos_inputs, tx_n)
+            .await
+            .expect("oos skipped");
+        assert_eq!(st_n.inputs_skipped, 3);
+        assert!(mock.recorded_specs.lock().is_empty());
+
+        // 5. Flag injection, untrimmed leading `-`, and control chars in template/tag/severity fail closed.
+        for bad_tmpl in ["--evil", " -evil", "/opt/t\n", "   "] {
+            let bad_tmpl_stage = ActiveTemplateScanStage::new(
+                mock.clone(),
+                reg.clone(),
+                make_authorized_scan_policy(vec![PathBuf::from(bad_tmpl)], Vec::new(), Vec::new(), None),
+            );
+            assert!(matches!(
+                bad_tmpl_stage.scan_batch(&ctx_ok_proxy, &good_inputs).await,
+                Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+            ));
+        }
+        for bad_tag in ["-evil", " -evil", "misconfig\n", "exposure\r\n", ""] {
+            let bad_tag_stage = ActiveTemplateScanStage::new(
+                mock.clone(),
+                reg.clone(),
+                make_authorized_scan_policy(Vec::new(), vec![bad_tag.into()], Vec::new(), None),
+            );
+            assert!(matches!(
+                bad_tag_stage.scan_batch(&ctx_ok_proxy, &good_inputs).await,
+                Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+            ));
+        }
+        for bad_sev in ["bogus", "-high", "high\n", "low\r"] {
+            let bad_sev_stage = ActiveTemplateScanStage::new(
+                mock.clone(),
+                reg.clone(),
+                make_authorized_scan_policy(
+                    Vec::new(),
+                    vec!["exposure".into()],
+                    vec![bad_sev.into()],
+                    None,
+                ),
+            );
+            assert!(matches!(
+                bad_sev_stage.scan_batch(&ctx_ok_proxy, &good_inputs).await,
+                Err(StageError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn active_stages_verify_exact_cli_flags_env_proxy_headers_and_policy_rps_caps() {
+        let bin_dir = make_fake_bin_dir(&["httpx", "tlsx", "katana", "naabu", "nuclei"]);
+        let scratch = tempfile::tempdir().expect("scratch");
+        let reg = BinaryRegistry::discover_in_dirs(
+            vec![bin_dir.path().to_path_buf()],
+            &["httpx", "tlsx", "katana", "naabu", "nuclei"],
+        );
+        let scope = Arc::new(AcmeScope {
+            excluded_hosts: Vec::new(),
+            excluded_ips: Vec::new(),
+        });
+        let dns = StaticTestDnsResolver::with_hosts(&[(
+            "api.acme.example",
+            &["93.184.216.34"],
+            &[],
+        )]);
+        let proxy_url = "http://lodestone:tok123@127.0.0.1:43210";
+        // Policy strictly caps RPS to 3.0 and concurrency to 2, includes valid + CRLF-poisoned headers!
+        let mut required_headers = BTreeMap::new();
+        required_headers.insert("X-HackerOne-Research".into(), "researcher-1".into());
+        required_headers.insert("X-Evil-Crlf".into(), "ok\r\nX-Injected: 1".into());
+        required_headers.insert("-bad-flag-hdr".into(), "nope".into());
+        required_headers.insert("Proxy-Authorization".into(), "Basic leaked".into());
+        let policy = ProgramPolicy {
+            automation_mode: AutomationPolicy::ActiveAllowed,
+            max_rps: 3.0,
+            max_concurrency: 2,
+            required_headers,
+            ..ProgramPolicy::default()
+        };
+        let ctx = StageContext {
+            policy: Trusted::new(policy),
+            scope,
+            pod_budget: PodProfile::Standard4Gb.budget(),
+            cancel: CancellationToken::new(),
+            proxy_url: Some(proxy_url.into()),
+            scratch_dir: scratch.path().to_path_buf(),
+        };
+        let inputs = vec![StageInput {
+            program_id: "h1:acme".into(),
+            canonical_target: "https://api.acme.example/v1".into(),
+            hop_depth: 0,
+            metadata_json: None,
+        }];
+
+        // 1. HttpProbeStage (httpx + optional pre-DNS-pinned tlsx)
+        let mock_http = Arc::new(MockExecutor::new(Vec::new(), 0));
+        let http = HttpProbeStage::new(mock_http.clone(), reg.clone())
+            .with_dns_resolver(dns.clone())
+            .with_max_rps(50)
+            .with_tlsx(true)
+            .with_timeout_secs(30);
+        assert_eq!(http.id(), "http_probe");
+        assert_eq!(http.stage(), Stage::HttpTlsFingerprint);
+        assert_eq!(http.binary_name(), Some("httpx"));
+        assert!(format!("{http:?}").contains("HttpProbeStage"));
+        assert!(matches!(http.health_check().await, AdapterStatus::Ready { .. }));
+        let _ = http.probe_batch(&ctx, &inputs).await.expect("probe");
+        let http_specs = mock_http.recorded_specs.lock().clone();
+        assert_eq!(http_specs.len(), 2);
+        let httpx_spec = &http_specs[0];
+        // Proxy URL MUST be in env (HTTP_PROXY/HTTPS_PROXY), NEVER in argv!
+        assert_eq!(
+            httpx_spec.env.get("HTTP_PROXY").map(String::as_str),
+            Some("http://lodestone:tok123@127.0.0.1:43210/")
+        );
+        assert_eq!(
+            httpx_spec.env.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://lodestone:tok123@127.0.0.1:43210/")
+        );
+        assert!(!httpx_spec.args.iter().any(|a| a.contains("tok123") || a == "-http-proxy"));
+        assert!(httpx_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["-H", "X-HackerOne-Research: researcher-1"]));
+        assert!(!httpx_spec.args.iter().any(|a| a.contains("X-Evil-Crlf") || a.contains("Proxy-Authorization") || a.contains("-bad-flag-hdr")));
+        assert!(httpx_spec.args.windows(2).any(|w| w == ["-rl", "3"]));
+        for flag in [
+            "-json",
+            "-silent",
+            "-nc",
+            "-duc",
+            "-no-fallback-scheme",
+            "-status-code",
+            "-title",
+            "-tech-detect",
+            "-tls-grab",
+        ] {
+            assert!(httpx_spec.args.iter().any(|a| a == flag), "missing {flag}");
+        }
+        assert!(http_specs[1].args.windows(2).any(|w| w == ["-rl", "3"]));
+
+        // 2. WebCrawlStage (katana) — depth clamped 99 -> 5, -fs fqdn, env proxy, -H, -rl 3
+        let mock_crawl = Arc::new(MockExecutor::new(Vec::new(), 0));
+        let crawl = WebCrawlStage::new(mock_crawl.clone(), reg.clone())
+            .with_depth(99)
+            .with_max_rps(100)
+            .with_timeout_secs(45);
+        assert_eq!(crawl.id(), "web_crawl");
+        assert_eq!(crawl.stage(), Stage::CrawlAndArtifactDiff);
+        assert_eq!(crawl.binary_name(), Some("katana"));
+        assert!(matches!(crawl.health_check().await, AdapterStatus::Ready { .. }));
+        assert!(format!("{crawl:?}").contains("crawl_depth: 5"));
+        let _ = crawl.crawl_batch(&ctx, &inputs).await.expect("crawl");
+        let k_spec = mock_crawl.recorded_specs.lock()[0].clone();
+        assert_eq!(
+            k_spec.env.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://lodestone:tok123@127.0.0.1:43210/")
+        );
+        assert!(!k_spec.args.iter().any(|a| a.contains("tok123") || a == "-proxy"));
+        assert!(k_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["-H", "X-HackerOne-Research: researcher-1"]));
+        assert!(k_spec.args.windows(2).any(|w| w == ["-fs", "fqdn"]));
+        assert!(k_spec.args.windows(2).any(|w| w == ["-d", "5"]));
+        assert!(k_spec.args.windows(2).any(|w| w == ["-rl", "3"]));
+        for flag in ["-jsonl", "-silent", "-nc", "-duc"] {
+            assert!(k_spec.args.iter().any(|a| a == flag), "missing {flag}");
+        }
+
+        // 3. PortDiscoveryStage (naabu) — pre-DNS pinned IP, -exclude-ip hard-blocks, explicit ports + capped -rate 3
+        let mock_port = Arc::new(MockExecutor::new(Vec::new(), 0));
+        let port_stage = PortDiscoveryStage::new(mock_port.clone(), reg.clone())
+            .with_dns_resolver(dns)
+            .with_max_rps(500)
+            .with_ports([443, 8443, 0, 80]);
+        assert_eq!(port_stage.id(), "port_discovery");
+        assert_eq!(port_stage.stage(), Stage::PortInventory);
+        assert_eq!(port_stage.binary_name(), Some("naabu"));
+        assert!(matches!(port_stage.health_check().await, AdapterStatus::Ready { .. }));
+        let _ = port_stage
+            .discover_ports_batch(&ctx, &inputs)
+            .await
+            .expect("ports");
+        let n_args = mock_port.recorded_specs.lock()[0].args.clone();
+        assert!(n_args.windows(2).any(|w| w == ["-rate", "3"]));
+        assert!(n_args.windows(2).any(|w| w == ["-p", "80,443,8443"]));
+        assert!(n_args
+            .windows(2)
+            .any(|w| w[0] == "-exclude-ip" && w[1].contains("169.254.0.0/16") && w[1].contains("127.0.0.0/8")));
+        for flag in ["-json", "-silent", "-nc", "-duc"] {
+            assert!(n_args.iter().any(|a| a == flag), "missing {flag}");
+        }
+
+        // 4. ActiveTemplateScanStage (nuclei) — -pt http, -ni, env proxy (zero token in argv), -H, -rl 3, -c 2, -t, -tags, -severity, -etags dos,intrusive
+        let mock_nuc = Arc::new(MockExecutor::new(Vec::new(), 0));
+        let scan_policy = ActiveScanPolicy {
+            authorized_active: true,
+            templates: vec![PathBuf::from("/opt/templates/http")],
+            tags: vec!["misconfig".into(), "exposure".into()],
+            severities: vec!["high".into(), "critical".into()],
+            allow_intrusive_or_dos: false,
+            max_rps: Some(50),
+            max_concurrency: Some(32),
+            proxy_url: Some("http://lodestone:override_secret@127.0.0.1:43211".into()),
+        };
+        assert!(!format!("{scan_policy:?}").contains("override_secret"));
+        let nuclei = ActiveTemplateScanStage::new(mock_nuc.clone(), reg, scan_policy)
+            .with_timeout_secs(60);
+        assert_eq!(nuclei.id(), "active_template_scan");
+        assert_eq!(nuclei.stage(), Stage::TargetedDetection);
+        assert_eq!(nuclei.binary_name(), Some("nuclei"));
+        assert!(nuclei.scan_policy().authorized_active);
+        assert!(matches!(nuclei.health_check().await, AdapterStatus::Ready { .. }));
+        let _ = nuclei.scan_batch(&ctx, &inputs).await.expect("scan");
+        let nuc_spec = mock_nuc.recorded_specs.lock()[0].clone();
+        assert_eq!(
+            nuc_spec.env.get("HTTP_PROXY").map(String::as_str),
+            Some("http://lodestone:override_secret@127.0.0.1:43211/")
+        );
+        assert_eq!(
+            nuc_spec.env.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://lodestone:override_secret@127.0.0.1:43211/")
+        );
+        assert!(!nuc_spec
+            .args
+            .iter()
+            .any(|a| a.contains("override_secret") || a == "-proxy"));
+        assert!(nuc_spec.args.windows(2).any(|w| w == ["-pt", "http"]));
+        assert!(nuc_spec.args.iter().any(|a| a == "-ni"));
+        assert!(nuc_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["-H", "X-HackerOne-Research: researcher-1"]));
+        assert!(nuc_spec.args.windows(2).any(|w| w == ["-rl", "3"]));
+        assert!(nuc_spec.args.windows(2).any(|w| w == ["-c", "2"]));
+        assert!(nuc_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["-t", "/opt/templates/http"]));
+        assert!(nuc_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["-tags", "misconfig,exposure"]));
+        assert!(nuc_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["-severity", "high,critical"]));
+        assert!(nuc_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["-etags", "dos,intrusive"]));
+        for flag in ["-jsonl", "-silent", "-nc", "-duc"] {
+            assert!(nuc_spec.args.iter().any(|a| a == flag), "missing {flag}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn active_stages_end_to_end_live_stub_scripts_ingest_jsonl_and_scrub_secrets() {
+        use crate::subprocess::TokioCommandExecutor;
+
+        let bin_dir = tempfile::tempdir().expect("bin_dir");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let aws_secret = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let frag_secret = "oauth_live_fragment_secret_8899";
+
+        write_exec_stub(
+            bin_dir.path(),
+            "httpx",
+            r#"#!/bin/sh
+printf '{"url":"https://app.acme.example/api/v1?api_key=httpx_live_key_999#access_token=httpx_frag_secret","status_code":200,"ip":"93.184.216.34","tech":["Nginx","GraphQL"],"subject_an":["app.acme.example","partner.other.test"]}\n'
+printf '{"url":"https://excluded.acme.example/secret","status_code":200,"ip":"93.184.216.34"}\n'
+printf '{"url":"https://app.acme.example/internal","status_code":200,"ip":"127.0.0.1"}\n'
+"#,
+        );
+        write_exec_stub(
+            bin_dir.path(),
+            "katana",
+            r#"#!/bin/sh
+printf '{"request":{"endpoint":"https://app.acme.example/static/app.js?version=2"},"ip":"93.184.216.34"}\n'
+printf '{"request":{"endpoint":"https://app.acme.example/api/upload?token=secret_query_val#id_token=katana_frag_secret"},"ip":"93.184.216.34"}\n'
+printf '{"request":{"endpoint":"https://excluded.acme.example/hidden"},"ip":"93.184.216.34"}\n'
+"#,
+        );
+        write_exec_stub(
+            bin_dir.path(),
+            "naabu",
+            r#"#!/bin/sh
+# Verify naabu target list contains ONLY pinned public IP literals (never raw hostnames!).
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-list" ]; then
+    shift
+    grep -q '^93\.184\.216\.34$' "$1" || exit 42
+    if grep -q 'acme\.example' "$1"; then exit 43; fi
+  fi
+  shift
+done
+printf '{"host":"app.acme.example","ip":"93.184.216.34","port":443}\n'
+printf '{"host":"app.acme.example","ip":"93.184.216.34","port":8443}\n'
+printf '{"host":"excluded.acme.example","ip":"93.184.216.34","port":443}\n'
+printf '{"host":"app.acme.example","ip":"10.0.0.1","port":8080}\n'
+"#,
+        );
+        write_exec_stub(
+            bin_dir.path(),
+            "nuclei",
+            &format!(
+                "#!/bin/sh\n\
+                 printf '{{\"template-id\":\"exposed-config\",\"matcher-name\":\"body\",\"matched-at\":\"https://app.acme.example/cb?api_key=live_k_123#access_token={frag_secret}\",\"ip\":\"93.184.216.34\",\"info\":{{\"name\":\"Exposed {aws_secret}\",\"severity\":\"high\",\"classification\":{{\"cwe-id\":\"CWE-200\"}}}},\"extracted-results\":[\"{aws_secret}\"]}}\\n'\n\
+                 printf '{{\"template-id\":\"oos-hit\",\"matched-at\":\"https://excluded.acme.example/admin\",\"info\":{{\"name\":\"Excluded\",\"severity\":\"critical\"}}}}\\n'\n"
+            ),
+        );
+
+        let reg = BinaryRegistry::discover_in_dirs(
+            vec![bin_dir.path().to_path_buf()],
+            &["httpx", "katana", "naabu", "nuclei"],
+        );
+        let exec = Arc::new(TokioCommandExecutor::new(PodProfile::Standard4Gb.budget()));
+        let scope = Arc::new(AcmeScope {
+            excluded_hosts: vec!["excluded.acme.example".into()],
+            excluded_ips: Vec::new(),
+        });
+        let dns = StaticTestDnsResolver::with_hosts(&[(
+            "app.acme.example",
+            &["93.184.216.34"],
+            &[],
+        )]);
+        let ctx = make_active_ctx(
+            scratch.path(),
+            scope,
+            Some("http://lodestone:tok@127.0.0.1:44444".into()),
+            5.0,
+            4,
+            AutomationPolicy::ActiveAllowed,
+        );
+        let inputs = vec![StageInput {
+            program_id: "h1:acme".into(),
+            canonical_target: "https://app.acme.example".into(),
+            hop_depth: 0,
+            metadata_json: None,
+        }];
+
+        // 1. Live HttpProbeStage -> emits scrubbed LiveOrigin + distance-1 SAN affiliate, drops excluded & 127.0.0.1.
+        let http = HttpProbeStage::new(exec.clone(), reg.clone()).with_dns_resolver(dns.clone());
+        let (http_batch, http_stats) = http.probe_batch(&ctx, &inputs).await.expect("httpx batch");
+        assert_eq!(http_batch.live_origins.len(), 1);
+        assert_eq!(http_batch.observables.len(), 1);
+        // Verify URL query & fragment secrets were scrubbed in observables, graph_nodes, and live_origins!
+        assert!(!http_batch.observables[0].asset_id.contains("httpx_live_key_999"));
+        assert!(!http_batch.observables[0].asset_id.contains("httpx_frag_secret"));
+        for node in &http_batch.graph_nodes {
+            assert!(!node.canonical_key.contains("httpx_live_key_999"));
+            assert!(!node.canonical_key.contains("httpx_frag_secret"));
+        }
+        assert!(!http_batch.graph_nodes.is_empty());
+        assert!(!http_batch.graph_edges.is_empty());
+        assert_eq!(http_stats.inputs_skipped, 2);
+        let (tx, mut rx) = mpsc::channel(16);
+        let exec_http_stats = http.execute(&ctx, &inputs, tx).await.expect("httpx exec");
+        assert_eq!(exec_http_stats.outputs_emitted, 2);
+        let mut http_outs = Vec::new();
+        while let Ok(o) = rx.try_recv() {
+            http_outs.push(o);
+        }
+        assert!(http_outs.iter().any(|o| matches!(
+            o,
+            StageOutput::LiveOrigin { url, .. }
+            if !url.contains("httpx_live_key_999") && !url.contains("httpx_frag_secret")
+        )));
+        assert!(http_outs.iter().any(|o| matches!(
+            o,
+            StageOutput::Excavated(ExcavatedArtifact::AffiliateHost { host, .. })
+            if host == "partner.other.test"
+        )));
+
+        // 2. Live WebCrawlStage -> parses JS & upload routes, scrubs query & fragment secrets in observables, graph_nodes, and deltas!
+        let crawl = WebCrawlStage::new(exec.clone(), reg.clone());
+        let (crawl_batch, _) = crawl.crawl_batch(&ctx, &inputs).await.expect("katana batch");
+        assert_eq!(crawl_batch.observables.len(), 2);
+        for obs in &crawl_batch.observables {
+            assert!(!obs.asset_id.contains("secret_query_val"));
+            assert!(!obs.asset_id.contains("katana_frag_secret"));
+        }
+        for node in &crawl_batch.graph_nodes {
+            assert!(!node.canonical_key.contains("secret_query_val"));
+            assert!(!node.canonical_key.contains("katana_frag_secret"));
+        }
+        assert!(crawl_batch.graph_edges.iter().any(|e| e.relation == "EMITS_JS"));
+        let (tx, mut rx) = mpsc::channel(16);
+        let crawl_stats = crawl.execute(&ctx, &inputs, tx).await.expect("katana exec");
+        assert_eq!(crawl_stats.outputs_emitted, 2);
+        while let Ok(o) = rx.try_recv() {
+            if let StageOutput::Delta(d) = o {
+                assert_eq!(d.kind, DeltaEventKind::NewRouteAdded);
+                assert!(!d.canonical_key.contains("secret_query_val"));
+                assert!(!d.canonical_key.contains("katana_frag_secret"));
+            }
+        }
+
+        // 3. Live PortDiscoveryStage -> verifies pinned IP literal in target file, keeps 443 & 8443, drops excluded host & 10.0.0.1.
+        let ports = PortDiscoveryStage::new(exec.clone(), reg.clone())
+            .with_dns_resolver(dns)
+            .with_top_ports(100);
+        let (port_batch, port_stats) = ports
+            .discover_ports_batch(&ctx, &inputs)
+            .await
+            .expect("naabu batch");
+        assert_eq!(port_batch.observables.len(), 2);
+        assert_eq!(port_stats.inputs_skipped, 2);
+        assert!(port_batch
+            .graph_edges
+            .iter()
+            .any(|e| e.relation == "EXPOSES_PORT"));
+        let (tx, mut rx) = mpsc::channel(16);
+        let port_exec_stats = ports.execute(&ctx, &inputs, tx).await.expect("naabu exec");
+        assert_eq!(port_exec_stats.outputs_emitted, 2);
+        let first_delta = rx.recv().await.expect("port delta");
+        assert!(matches!(
+            first_delta,
+            StageOutput::Delta(DeltaEvent {
+                kind: DeltaEventKind::StatusFlipOrPortOpened,
+                ..
+            })
+        ));
+
+        // 4. Live ActiveTemplateScanStage -> emits 1 scrubbed CandidateFinding, drops out-of-scope hit!
+        let nuclei = ActiveTemplateScanStage::new(
+            exec,
+            reg,
+            make_authorized_scan_policy(Vec::new(), vec!["exposure".into()], Vec::new(), None),
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let nuc_stats = nuclei.execute(&ctx, &inputs, tx).await.expect("nuclei exec");
+        assert_eq!(nuc_stats.outputs_emitted, 1);
+        let Some(StageOutput::CandidateFinding(finding)) = rx.recv().await else {
+            panic!("expected CandidateFinding");
+        };
+        assert_eq!(finding.rule_id, "exposed-config");
+        assert_eq!(finding.severity, FindingSeverity::High);
+        assert!(!finding.title.contains(&aws_secret));
+        assert!(!finding.redacted_evidence.contains(&aws_secret));
+        assert!(!finding.target_url.contains("live_k_123"));
+        assert!(!finding.target_url.contains(frag_secret));
+    }
+
+    #[tokio::test]
+    async fn pre_dns_ssrf_pinning_blocks_imds_private_mixed_cname_and_path_restricted_targets() {
+        // Custom scope evaluator denying `evaluate_connect_target` on `pathonly.acme.example`
+        // (modeling a path-restricted UrlPrefix include or path-specific exclusion!).
+        struct PathRestrictedScope {
+            inner: AcmeScope,
+        }
+
+        impl ScopeEvaluator for PathRestrictedScope {
+            fn evaluate(&self, candidate: &ScopeCandidate, action: ScopeAction) -> ScopeDecision {
+                self.inner.evaluate(candidate, action)
+            }
+            fn evaluate_ip(&self, ip: IpAddr, action: ScopeAction) -> ScopeDecision {
+                self.inner.evaluate_ip(ip, action)
+            }
+            fn evaluate_cname_chain(&self, cnames: &[String], action: ScopeAction) -> ScopeDecision {
+                self.inner.evaluate_cname_chain(cnames, action)
+            }
+            fn evaluate_connect_target(
+                &self,
+                host: &str,
+                _port: u16,
+                action: ScopeAction,
+            ) -> ScopeDecision {
+                if host == "pathonly.acme.example" {
+                    return ScopeDecision::Deny {
+                        reason: ScopeDenyReason::PolicyDisallowed {
+                            detail: "path-restricted host cannot be probed without URL path".into(),
+                        },
+                    };
+                }
+                self.inner.evaluate(
+                    &ScopeCandidate::Host {
+                        host: host.to_owned(),
+                    },
+                    action,
+                )
+            }
+        }
+
+        let bin_dir = make_fake_bin_dir(&["httpx", "tlsx", "naabu"]);
+        let scratch = tempfile::tempdir().expect("scratch");
+        let reg = BinaryRegistry::discover_in_dirs(
+            vec![bin_dir.path().to_path_buf()],
+            &["httpx", "tlsx", "naabu"],
+        );
+        let scope = Arc::new(PathRestrictedScope {
+            inner: AcmeScope {
+                excluded_hosts: vec!["excluded.acme.example".into()],
+                excluded_ips: vec!["198.51.100.77".parse().expect("ip")],
+            },
+        });
+        let dns = StaticTestDnsResolver::with_hosts(&[
+            ("imds.acme.example", &["169.254.169.254"], &[]),
+            ("loopback.acme.example", &["127.0.0.1"], &[]),
+            ("mixed.acme.example", &["93.184.216.34", "10.0.0.5"], &[]),
+            ("exclip.acme.example", &["198.51.100.77"], &[]),
+            ("cname-oos.acme.example", &["93.184.216.34"], &["excluded.acme.example"]),
+            ("cname-imds.acme.example", &["93.184.216.34"], &["metadata.google.internal"]),
+            ("pathonly.acme.example", &["93.184.216.34"], &[]),
+            ("v6ok.acme.example", &["2606:4700::1"], &[]),
+        ]);
+        let ctx = make_active_ctx(
+            scratch.path(),
+            scope,
+            Some("http://lodestone:tok@127.0.0.1:44444".into()),
+            5.0,
+            4,
+            AutomationPolicy::ActiveAllowed,
+        );
+
+        let evil_inputs: Vec<StageInput> = [
+            "imds.acme.example",
+            "loopback.acme.example",
+            "mixed.acme.example",
+            "exclip.acme.example",
+            "cname-oos.acme.example",
+            "cname-imds.acme.example",
+            "pathonly.acme.example",
+            "nxdomain.acme.example",
+        ]
+        .into_iter()
+        .map(|h| StageInput {
+            program_id: "h1:acme".into(),
+            canonical_target: h.into(),
+            hop_depth: 0,
+            metadata_json: None,
+        })
+        .collect();
+
+        // 1. PortDiscoveryStage (`naabu`) MUST drop EVERY SSRF/mixed/CNAME/path-restricted/NXDOMAIN target with ZERO spawns!
+        let mock_naabu = Arc::new(MockExecutor::new(Vec::new(), 0));
+        let ports = PortDiscoveryStage::new(mock_naabu.clone(), reg.clone()).with_dns_resolver(dns.clone());
+        let (_b, st) = ports
+            .discover_ports_batch(&ctx, &evil_inputs)
+            .await
+            .expect("naabu fail-closed");
+        assert!(
+            mock_naabu.recorded_specs.lock().is_empty(),
+            "naabu must NEVER spawn when all targets fail pre-DNS pinning"
+        );
+        assert_eq!(st.inputs_skipped, evil_inputs.len() as u64);
+
+        // 2. HttpProbeStage with `tlsx` enabled: `httpx` runs via proxy, `tlsx` MUST NOT spawn for evil/path-restricted targets!
+        let mock_http = Arc::new(MockExecutor::new(Vec::new(), 0));
+        let http = HttpProbeStage::new(mock_http.clone(), reg.clone())
+            .with_dns_resolver(dns.clone())
+            .with_tlsx(true);
+        let _ = http.probe_batch(&ctx, &evil_inputs).await.expect("httpx runs");
+        let specs = mock_http.recorded_specs.lock().clone();
+        assert_eq!(specs.len(), 1, "only proxied httpx should run; tlsx must skip all evil targets");
+        assert!(specs[0].program.ends_with("httpx"));
+
+        // 3. Valid public IPv6 host + non-443 port formats bracketed `[ip]:port` cleanly for tlsx!
+        let mock_v6 = Arc::new(MockExecutor::new(Vec::new(), 0));
+        let http_v6 = HttpProbeStage::new(mock_v6.clone(), reg)
+            .with_dns_resolver(dns)
+            .with_tlsx(true);
+        let v6_in = vec![StageInput {
+            program_id: "h1:acme".into(),
+            canonical_target: "https://v6ok.acme.example:8443/app".into(),
+            hop_depth: 0,
+            metadata_json: None,
+        }];
+        let _ = http_v6.probe_batch(&ctx, &v6_in).await.expect("v6 ok");
+        assert_eq!(mock_v6.recorded_specs.lock().len(), 2);
+        assert_eq!(
+            format_pinned_ip_with_optional_port("2606:4700::1", 8443),
+            "[2606:4700::1]:8443"
+        );
+        assert_eq!(
+            format_pinned_ip_with_optional_port("93.184.216.34", 8443),
+            "93.184.216.34:8443"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_stage_unavailable_health_checks_error_branches_and_ip_parsing() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let empty_reg = BinaryRegistry::discover_in_dirs(vec![scratch.path().to_path_buf()], &[]);
+        let bin_dir = make_fake_bin_dir(&["httpx", "tlsx", "katana", "naabu", "nuclei"]);
+        let full_reg = BinaryRegistry::discover_in_dirs(
+            vec![bin_dir.path().to_path_buf()],
+            &["httpx", "tlsx", "katana", "naabu", "nuclei"],
+        );
+        let ok_mock = Arc::new(MockExecutor::new(Vec::new(), 0));
+
+        // 1. Unavailable health checks & BinaryUnavailable errors on all 4 active stages.
+        let h_unavail = HttpProbeStage::new(ok_mock.clone(), empty_reg.clone())
+            .with_proxy_url("http://lodestone:t@127.0.0.1:44444");
+        let c_unavail = WebCrawlStage::new(ok_mock.clone(), empty_reg.clone())
+            .with_proxy_url("http://lodestone:t@127.0.0.1:44444");
+        let p_unavail = PortDiscoveryStage::new(ok_mock.clone(), empty_reg.clone())
+            .with_timeout_secs(20);
+        let n_unavail = ActiveTemplateScanStage::new(
+            ok_mock.clone(),
+            empty_reg,
+            make_authorized_scan_policy(Vec::new(), vec!["exposure".into()], Vec::new(), None),
+        );
+        assert!(matches!(h_unavail.health_check().await, AdapterStatus::Unavailable { .. }));
+        assert!(matches!(c_unavail.health_check().await, AdapterStatus::Unavailable { .. }));
+        assert!(matches!(p_unavail.health_check().await, AdapterStatus::Unavailable { .. }));
+        assert!(matches!(n_unavail.health_check().await, AdapterStatus::Unavailable { .. }));
+        assert!(format!("{p_unavail:?}").contains("PortDiscoveryStage"));
+        assert!(format!("{n_unavail:?}").contains("ActiveTemplateScanStage"));
+
+        // Custom scope permitting public IP literal `93.184.216.34` as well as `acme.example`.
+        struct IpAwareAcmeScope;
+        impl ScopeEvaluator for IpAwareAcmeScope {
+            fn evaluate(&self, candidate: &ScopeCandidate, _action: ScopeAction) -> ScopeDecision {
+                match candidate {
+                    ScopeCandidate::Ip { ip } if *ip == "93.184.216.34".parse::<IpAddr>().expect("ip") => {
+                        ScopeDecision::Allow {
+                            program_id: "h1:acme".into(),
+                            rule_id: "inc-ip".into(),
+                            eligible_for_bounty: true,
+                        }
+                    }
+                    ScopeCandidate::Url { url } if url.contains("93.184.216.34") || url.contains("acme.example") => {
+                        ScopeDecision::Allow {
+                            program_id: "h1:acme".into(),
+                            rule_id: "inc-url".into(),
+                            eligible_for_bounty: true,
+                        }
+                    }
+                    ScopeCandidate::Host { host } if host.ends_with("acme.example") => {
+                        ScopeDecision::Allow {
+                            program_id: "h1:acme".into(),
+                            rule_id: "inc-host".into(),
+                            eligible_for_bounty: true,
+                        }
+                    }
+                    _ => ScopeDecision::Deny {
+                        reason: ScopeDenyReason::NotInScope,
+                    },
+                }
+            }
+            fn evaluate_ip(&self, ip: IpAddr, _action: ScopeAction) -> ScopeDecision {
+                if is_hard_blocked_ip(ip, false).is_some() {
+                    ScopeDecision::Deny {
+                        reason: ScopeDenyReason::HardBlockedInfra {
+                            category: "blocked".into(),
+                            value: ip.to_string(),
+                        },
+                    }
+                } else {
+                    ScopeDecision::Allow {
+                        program_id: "h1:acme".into(),
+                        rule_id: "ok".into(),
+                        eligible_for_bounty: true,
+                    }
+                }
+            }
+            fn evaluate_cname_chain(&self, _: &[String], _: ScopeAction) -> ScopeDecision {
+                ScopeDecision::Allow {
+                    program_id: "h1:acme".into(),
+                    rule_id: "ok".into(),
+                    eligible_for_bounty: true,
+                }
+            }
+        }
+
+        let scope: Arc<dyn ScopeEvaluator> = Arc::new(IpAwareAcmeScope);
+        let ctx = make_active_ctx(
+            scratch.path(),
+            scope.clone(),
+            Some("http://lodestone:tok@127.0.0.1:44444".into()),
+            5.0,
+            4,
+            AutomationPolicy::ActiveAllowed,
+        );
+        let ip_inputs = vec![StageInput {
+            program_id: "h1:acme".into(),
+            canonical_target: "93.184.216.34".into(),
+            hop_depth: 0,
+            metadata_json: None,
+        }];
+        let url_inputs = vec![StageInput {
+            program_id: "h1:acme".into(),
+            canonical_target: "https://93.184.216.34/status".into(),
+            hop_depth: 0,
+            metadata_json: None,
+        }];
+
+        // Empty input fast-paths across all 4 active stages.
+        assert_eq!(h_unavail.probe_batch(&ctx, &[]).await.expect("empty").1.inputs_processed, 0);
+        assert_eq!(c_unavail.crawl_batch(&ctx, &[]).await.expect("empty").1.inputs_processed, 0);
+        assert_eq!(p_unavail.discover_ports_batch(&ctx, &[]).await.expect("empty").1.inputs_processed, 0);
+        assert_eq!(n_unavail.scan_batch(&ctx, &[]).await.expect("empty").1.inputs_processed, 0);
+
+        // BinaryUnavailable errors on non-empty valid inputs.
+        assert!(matches!(h_unavail.probe_batch(&ctx, &ip_inputs).await, Err(StageError::BinaryUnavailable(_))));
+        assert!(matches!(c_unavail.crawl_batch(&ctx, &url_inputs).await, Err(StageError::BinaryUnavailable(_))));
+        assert!(matches!(p_unavail.discover_ports_batch(&ctx, &ip_inputs).await, Err(StageError::BinaryUnavailable(_))));
+        assert!(matches!(n_unavail.scan_batch(&ctx, &url_inputs).await, Err(StageError::BinaryUnavailable(_))));
+
+        // IPv4/IPv6 literal guards in validate_active_* and parse_naabu_jsonl & validate_telemetry_url.
+        assert_eq!(validate_active_probe_target("93.184.216.34", scope.as_ref()).as_deref(), Some("93.184.216.34"));
+        assert!(validate_active_probe_target("10.0.0.1", scope.as_ref()).is_none());
+        assert!(validate_active_url_target("https://[::1]/a", scope.as_ref()).is_none());
+        assert!(validate_active_host_or_ip_target("https://93.184.216.34/x", scope.as_ref()).is_some());
+        assert!(validate_active_host_or_ip_target("10.0.0.5", scope.as_ref()).is_none());
+        assert!(validate_telemetry_url("https://93.184.216.34/ok?token=topsecret", scope.as_ref())
+            .is_some_and(|(u, h)| h == "93.184.216.34" && !u.contains("topsecret")));
+        assert!(validate_telemetry_url("https://10.0.0.1/bad", scope.as_ref()).is_none());
+        assert!(validate_telemetry_url("https://[::1]/bad", scope.as_ref()).is_none());
+
+        // parse_naabu_jsonl IP-as-host, IP-only, malformed IP, bad port, bad JSON.
+        let naabu_batch = parse_naabu_jsonl(
+            "h1:acme",
+            &[
+                String::new(),
+                "not-json".into(),
+                r#"{"host":"93.184.216.34","port":443}"#.into(),
+                r#"{"host":"10.0.0.1","port":443}"#.into(),
+                r#"{"ip":"93.184.216.34","port":8080}"#.into(),
+                r#"{"ip":"bad-ip","port":80}"#.into(),
+                r#"{"port":443}"#.into(),
+                r#"{"host":"bad/host","port":443}"#.into(),
+                r#"{"host":"app.acme.example","port":0}"#.into(),
+            ],
+            scope.as_ref(),
+        );
+        assert_eq!(naabu_batch.observables.len(), 2);
+        assert!(naabu_batch.parse_drop_count >= 4);
+        assert!(naabu_batch.dropped_out_of_scope >= 1);
+
+        // Non-zero exit ExecutionFailed paths on httpx, katana, naabu, nuclei.
+        struct NonZeroExec;
+        #[async_trait]
+        impl CommandExecutor for NonZeroExec {
+            async fn run(&self, _spec: Trusted<CommandSpec>, _c: CancellationToken) -> Result<CommandResult, StageError> {
+                Ok(CommandResult {
+                    exit_code: Some(1),
+                    stdout_lines: Vec::new(),
+                    stderr_tail: "boom".into(),
+                    dropped_lines: 0,
+                    elapsed_ms: 1,
+                })
+            }
+        }
+        let fail_exec: Arc<dyn CommandExecutor> = Arc::new(NonZeroExec);
+        assert!(matches!(
+            HttpProbeStage::new(fail_exec.clone(), full_reg.clone())
+                .probe_batch(&ctx, &ip_inputs)
+                .await,
+            Err(StageError::ExecutionFailed(_))
+        ));
+        assert!(matches!(
+            WebCrawlStage::new(fail_exec.clone(), full_reg.clone())
+                .crawl_batch(&ctx, &url_inputs)
+                .await,
+            Err(StageError::ExecutionFailed(_))
+        ));
+        assert!(matches!(
+            PortDiscoveryStage::new(fail_exec.clone(), full_reg.clone())
+                .discover_ports_batch(&ctx, &ip_inputs)
+                .await,
+            Err(StageError::ExecutionFailed(_))
+        ));
+        assert!(matches!(
+            ActiveTemplateScanStage::new(
+                fail_exec,
+                full_reg.clone(),
+                make_authorized_scan_policy(Vec::new(), vec!["exposure".into()], Vec::new(), None)
+            )
+            .scan_batch(&ctx, &url_inputs)
+            .await,
+            Err(StageError::ExecutionFailed(_))
+        ));
+
+        // ChaosKeySource::ProcessEnv + Fixed Debug + ActiveScanPolicy serde round-trip + prohibited fuzz/brute.
+        assert_eq!(format!("{:?}", ChaosKeySource::ProcessEnv), "ChaosKeySource::ProcessEnv");
+        assert!(format!("{:?}", ChaosKeySource::Fixed(Some(Zeroizing::new("k".into())))).contains("REDACTED"));
+        assert!(format!("{:?}", ChaosKeySource::Fixed(None)).contains("None"));
+        let _ = ChaosKeySource::ProcessEnv.resolve_key();
+        assert!(validate_loopback_proxy_url(Some("http://127.0.0.1:8080/a\nb")).is_err());
+        assert!(validate_loopback_proxy_url(Some("http://[::1:bad")).is_err());
+        let parsed_policy: ActiveScanPolicy =
+            serde_json::from_str(r#"{"authorized_active":true,"tags":["exposure"]}"#)
+                .expect("serde per-field default");
+        assert!(parsed_policy.authorized_active);
+        assert_eq!(parsed_policy.tags, vec!["exposure"]);
+        assert!(parsed_policy.proxy_url.is_none());
+
+        // Prohibited `fuzz` and `brute` classes reject matching tags and appear in compute_nuclei_etags.
+        let strict_prog = ProgramPolicy {
+            prohibited_classes: vec!["fuzzing".into(), "bruteforce".into()],
+            ..ProgramPolicy::default()
+        };
+        let allow_dos_pol = ActiveScanPolicy {
+            authorized_active: true,
+            templates: Vec::new(),
+            tags: vec!["fuzz".into()],
+            severities: Vec::new(),
+            allow_intrusive_or_dos: true,
+            max_rps: None,
+            max_concurrency: None,
+            proxy_url: None,
+        };
+        let etags = compute_nuclei_etags(&allow_dos_pol, &strict_prog);
+        assert!(etags.contains(&"fuzz") && etags.contains(&"bruteforce"));
+
+        // HttpProbeStage where httpx succeeds (exit 0) and opt-in tlsx fails (exit 1).
+        struct SecondFailExec {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait]
+        impl CommandExecutor for SecondFailExec {
+            async fn run(&self, _spec: Trusted<CommandSpec>, _c: CancellationToken) -> Result<CommandResult, StageError> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(CommandResult {
+                    exit_code: Some(if n == 0 { 0 } else { 1 }),
+                    stdout_lines: Vec::new(),
+                    stderr_tail: if n == 0 { String::new() } else { "tlsx fail".into() },
+                    dropped_lines: 0,
+                    elapsed_ms: 1,
+                })
+            }
+        }
+        let second_fail = Arc::new(SecondFailExec {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        assert!(matches!(
+            HttpProbeStage::new(second_fail, full_reg)
+                .with_tlsx(true)
+                .probe_batch(&ctx, &ip_inputs)
+                .await,
+            Err(StageError::ExecutionFailed(msg)) if msg.contains("tlsx")
+        ));
+
+        // TemplateMetadataIndex nested subdirectory walk + top-level info.cve-id + missing-id drop.
+        let nested_dir = tempfile::tempdir().expect("nested");
+        let sub = nested_dir.path().join("http").join("cves");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        std::fs::write(
+            sub.join("good.yaml"),
+            "id: nested-cve\ninfo:\n  name: Nested CVE\n  severity: medium\n  cve-id: CVE-2025-1234\n",
+        )
+        .expect("write good");
+        std::fs::write(sub.join("noid.yaml"), "info:\n  name: Missing ID\n").expect("write noid");
+        let nested_idx = TemplateMetadataIndex::index_directory(nested_dir.path()).expect("idx");
+        assert_eq!(nested_idx.len(), 1);
+        assert_eq!(nested_idx.parse_drop_count(), 1);
+        assert_eq!(
+            nested_idx.get("nested-cve").expect("nested-cve").cve_ids,
+            vec!["CVE-2025-1234"]
+        );
     }
 }

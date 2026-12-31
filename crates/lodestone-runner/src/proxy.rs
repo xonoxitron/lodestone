@@ -16,6 +16,7 @@
 //!   eliminating TOCTOU DNS rebinding.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,6 +45,9 @@ const MAX_HEADER_COUNT: usize = 128;
 const MAX_FORWARD_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AUDIT_EVENTS: usize = 1024;
 const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
+/// Hard ceiling on concurrently spawned `503 Service Unavailable` reject writers so a
+/// connection storm can never cause unbounded task allocation.
+const MAX_CONCURRENT_OVERLOAD_REJECTS: usize = 32;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -239,30 +243,47 @@ impl ProxyRuntimeOptions {
     }
 
     /// Derives `CONNECT` port allowlists, path-restricted include guards, and path-specific
-    /// exclusion guards directly from active [`ProgramRecord`] scope rules.
+    /// exclusion guards directly from [`ProgramRecord`] scope rules.
+    ///
+    /// Security invariant: `excludes` (including path-specific `UrlPrefix` and wildcard-URL
+    /// `UnsupportedManual` exclusions such as `https://*.example.com/admin`) are collected
+    /// across **ALL** programs — including inactive programs — matching `CompiledScopeAst`.
     #[must_use]
     pub fn with_programs(mut self, programs: &[ProgramRecord]) -> Self {
         let mut whole_host_includes: BTreeSet<String> = BTreeSet::new();
         let mut path_restricted_candidates: BTreeSet<String> = BTreeSet::new();
 
         for prog in programs {
+            // Collect exclusions globally across BOTH active and inactive programs.
+            for exc in &prog.excludes {
+                match &exc.kind {
+                    AssetKind::UrlPrefix {
+                        host,
+                        port,
+                        path_prefix,
+                        ..
+                    } => {
+                        let norm_host = canonicalize_proxy_host(host);
+                        let norm_path = normalize_rule_path_prefix(path_prefix);
+                        if !norm_host.is_empty() && norm_path != "/" {
+                            self.path_excluded_connect_targets.push((norm_host, *port));
+                        }
+                    }
+                    AssetKind::UnsupportedManual { .. } => {
+                        if let Some((pattern, port, norm_path)) =
+                            parse_wildcard_url_exclusion(&exc.raw_identifier)
+                                .or_else(|| parse_wildcard_url_exclusion(&exc.canonical))
+                        {
+                            if norm_path != "/" {
+                                self.path_excluded_connect_targets.push((pattern, port));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if !prog.active {
                 continue;
-            }
-            for exc in &prog.excludes {
-                if let AssetKind::UrlPrefix {
-                    host,
-                    port,
-                    path_prefix,
-                    ..
-                } = &exc.kind
-                {
-                    let norm_host = canonicalize_proxy_host(host);
-                    let norm_path = normalize_rule_path_prefix(path_prefix);
-                    if !norm_host.is_empty() && norm_path != "/" {
-                        self.path_excluded_connect_targets.push((norm_host, *port));
-                    }
-                }
             }
             for inc in &prog.includes {
                 if !inc.eligible_for_submission {
@@ -371,6 +392,7 @@ struct ProxyState {
     allow_loopback_sim: bool,
     options: ProxyRuntimeOptions,
     conn_slots: Arc<Semaphore>,
+    reject_slots: Arc<Semaphore>,
     token: Zeroizing<String>,
     expected_b64: Zeroizing<String>,
     expected_auth_header: Zeroizing<String>,
@@ -429,13 +451,15 @@ impl ProxyState {
     }
 
     fn connect_blocked_by_path_rules(&self, host: &str, port: u16) -> Option<&'static str> {
-        if self.options.path_restricted_only_hosts.contains(host) {
+        let norm_host = canonicalize_proxy_host(host);
+        if self.options.path_restricted_only_hosts.contains(&norm_host) {
             return Some(
                 "CONNECT denied: target host is authorized solely by a path-restricted UrlPrefix",
             );
         }
         for (ex_host, ex_port) in &self.options.path_excluded_connect_targets {
-            if ex_host == host && ex_port.is_none_or(|p| p == port) {
+            if host_matches_connect_pattern(ex_host, &norm_host) && ex_port.is_none_or(|p| p == port)
+            {
                 return Some(
                     "CONNECT denied: target host has path-specific exclusions that cannot be enforced inside an encrypted tunnel",
                 );
@@ -443,6 +467,122 @@ impl ProxyState {
         }
         None
     }
+}
+
+fn host_matches_connect_pattern(pattern: &str, host: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == host;
+    }
+    if let Some(base) = pattern.strip_prefix("*.") {
+        if !base.contains('*') {
+            return host.len() > base.len() + 1
+                && host.ends_with(base)
+                && host.as_bytes()[host.len() - base.len() - 1] == b'.';
+        }
+    }
+    wildcard_glob_match(pattern.as_bytes(), host.as_bytes())
+}
+
+fn wildcard_glob_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0_usize, 0_usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0_usize;
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn parse_strict_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty()
+        || port_str.len() > 5
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
+fn normalize_host_idna_strict(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip.to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.is_ascii() && !lower.split('.').any(|label| label.starts_with("xn--")) {
+        return Some(lower);
+    }
+    let ascii = idna::domain_to_ascii_strict(&lower).ok()?;
+    let clean = ascii.trim_end_matches('.').to_ascii_lowercase();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn parse_wildcard_url_exclusion(raw: &str) -> Option<(String, Option<u16>, String)> {
+    let trimmed = raw.trim();
+    let after_scheme = if let Some(rest) = trimmed.get(..8) {
+        if rest.eq_ignore_ascii_case("https://") {
+            &trimmed[8..]
+        } else if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            &trimmed[7..]
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    let pre_qf = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+    let (authority, raw_path) = match pre_qf.find('/') {
+        Some(idx) => (&pre_qf[..idx], &pre_qf[idx..]),
+        None => (pre_qf, "/"),
+    };
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let (host_part, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = parse_strict_port(p_str)?;
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if !host_part.contains('*') {
+        return None;
+    }
+    let norm_pattern = if let Some(base) = host_part.strip_prefix("*.") {
+        let norm_base = canonicalize_proxy_host(base);
+        if norm_base.is_empty() {
+            return None;
+        }
+        format!("*.{norm_base}")
+    } else {
+        host_part.trim_end_matches('.').to_ascii_lowercase()
+    };
+    Some((norm_pattern, port, normalize_rule_path_prefix(raw_path)))
 }
 
 fn split_auth_scheme_and_token(trimmed: &str) -> Option<(&str, &str)> {
@@ -464,7 +604,8 @@ fn canonicalize_proxy_host(raw: &str) -> String {
     if let Ok(v6) = stripped.parse::<Ipv6Addr>() {
         return v6.to_string();
     }
-    stripped.trim_end_matches('.').to_ascii_lowercase()
+    normalize_host_idna_strict(stripped)
+        .unwrap_or_else(|| stripped.trim_end_matches('.').to_ascii_lowercase())
 }
 
 fn normalize_rule_path_prefix(raw: &str) -> String {
@@ -536,6 +677,7 @@ impl ScopeEgressProxy {
             allow_loopback_sim: config.allow_loopback_sim,
             options,
             conn_slots: Arc::new(Semaphore::new(max_conns)),
+            reject_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_OVERLOAD_REJECTS)),
             token,
             expected_b64,
             expected_auth_header,
@@ -567,18 +709,27 @@ impl ScopeEgressProxy {
                                             None,
                                             "proxy max concurrent connections reached",
                                         );
-                                        let reject_state = Arc::clone(&accept_state);
-                                        tokio::spawn(async move {
-                                            write_error_response(
-                                                &mut stream,
-                                                &reject_state,
-                                                503,
-                                                "Service Unavailable",
-                                                &[("Retry-After", "1".into())],
-                                                "proxy concurrency limit reached",
-                                            )
-                                            .await;
-                                        });
+                                        if let Ok(reject_permit) =
+                                            Arc::clone(&accept_state.reject_slots).try_acquire_owned()
+                                        {
+                                            let reject_state = Arc::clone(&accept_state);
+                                            tokio::spawn(async move {
+                                                let _reject_permit = reject_permit;
+                                                write_error_response(
+                                                    &mut stream,
+                                                    &reject_state,
+                                                    503,
+                                                    "Service Unavailable",
+                                                    &[("Retry-After", "1".into())],
+                                                    "proxy concurrency limit reached",
+                                                )
+                                                .await;
+                                            });
+                                        } else {
+                                            // Overload cap reached: immediately drop the socket
+                                            // without spawning additional rejection tasks.
+                                            drop(stream);
+                                        }
                                     }
                                 }
                             }
@@ -858,17 +1009,20 @@ async fn write_error_response(
     extra_headers: &[(&str, String)],
     body: &str,
 ) {
-    let mut resp = format!("HTTP/1.1 {status} {reason}\r\n");
+    let mut resp = String::with_capacity(192 + body.len());
+    let _ = write!(resp, "HTTP/1.1 {status} {reason}\r\n");
     for (k, v) in extra_headers {
         resp.push_str(k);
         resp.push_str(": ");
         resp.push_str(v);
         resp.push_str("\r\n");
     }
-    resp.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-    resp.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    resp.push_str("Connection: close\r\n\r\n");
-    resp.push_str(body);
+    let _ = write!(
+        resp,
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
     let write_timeout = state.options.upstream_read_timeout.min(ERROR_WRITE_TIMEOUT);
     let deadline = tokio::time::Instant::now() + write_timeout;
     let _ = write_all_bounded(stream, resp.as_bytes(), deadline, &state.cancel).await;
@@ -938,23 +1092,22 @@ fn parse_connect_authority(authority: &str) -> Result<(String, u16), &'static st
         let (ip_str, port_part) = rest
             .split_once("]:")
             .ok_or("malformed IPv6 CONNECT authority")?;
-        let port: u16 = port_part.parse().map_err(|_| "invalid CONNECT port")?;
+        let port = parse_strict_port(port_part).ok_or("invalid CONNECT port")?;
         let v6 = ip_str
             .parse::<Ipv6Addr>()
             .map_err(|_| "invalid IPv6 CONNECT address")?;
-        if port == 0 {
-            return Err("invalid CONNECT port 0");
-        }
         return Ok((v6.to_string(), port));
     }
     let (host, port_str) = authority
         .rsplit_once(':')
         .ok_or("CONNECT authority missing :port")?;
-    let port: u16 = port_str.parse().map_err(|_| "invalid CONNECT port")?;
-    if host.is_empty() || port == 0 || host.contains(':') {
+    let port = parse_strict_port(port_str).ok_or("invalid CONNECT port")?;
+    if host.is_empty() || host.contains(':') {
         return Err("invalid CONNECT host or port");
     }
-    Ok((host.trim_end_matches('.').to_ascii_lowercase(), port))
+    let norm_host =
+        normalize_host_idna_strict(host).ok_or("invalid IDN or malformed CONNECT host")?;
+    Ok((norm_host, port))
 }
 
 struct ProxyReject {
@@ -1318,9 +1471,36 @@ async fn handle_connect_tunnel(
         return;
     }
 
-    // Evaluate CONNECT against root HTTPS URL `https://{host}:{port}/` so port-pinned and
-    // path-restricted UrlPrefix rules (`https://api.example.test:8443/v2`) fail closed even
-    // when the caller supplies only a generic ScopeEvaluator.
+    // Authoritative CONNECT scope gate: routes through `ScopeEvaluator::evaluate_connect_target`
+    // so wildcard-URL exclusions, path-specific exclusions, IDN homographs, and inactive-program
+    // exclusions are enforced fail-closed directly by the scope AST.
+    if let ScopeDecision::Deny { reason } = state
+        .scope
+        .evaluate_connect_target(&host, port, state.action)
+    {
+        let detail = format!("CONNECT target denied by scope evaluator: {reason}");
+        state.record_audit(
+            "CONNECT",
+            &req.target,
+            ProxyAuditDecision::DeniedScope,
+            None,
+            &detail,
+        );
+        write_error_response(
+            &mut client,
+            &state,
+            403,
+            "Forbidden",
+            &[],
+            &state.redact_text(&detail),
+        )
+        .await;
+        return;
+    }
+
+    // Also evaluate CONNECT against root HTTPS URL `https://{host}:{port}/` inside
+    // `resolve_and_pin_target` so custom evaluators without a custom `evaluate_connect_target`
+    // override still enforce port-pinned and path-restricted UrlPrefix rules fail-closed.
     let url_host = if host.contains(':') {
         format!("[{host}]")
     } else {
@@ -1902,15 +2082,17 @@ async fn handle_plain_http_forward(
         }
     };
 
-    // Read full bounded request body under a SINGLE total deadline (anti-slowloris).
+    // Read full bounded request body under a SINGLE total deadline (anti-slowloris) using a
+    // stack-allocated 8 KiB buffer to eliminate per-iteration heap churn.
     let mut body = req.body_prefix;
     if body.len() > expected_body_len {
         body.truncate(expected_body_len);
     }
     let body_deadline = tokio::time::Instant::now() + state.options.body_read_timeout;
+    let mut chunk = [0_u8; 8192];
     while body.len() < expected_body_len {
-        let mut chunk = vec![0_u8; (expected_body_len - body.len()).min(8192)];
-        match tokio::time::timeout_at(body_deadline, client.read(&mut chunk)).await {
+        let to_read = (expected_body_len - body.len()).min(chunk.len());
+        match tokio::time::timeout_at(body_deadline, client.read(&mut chunk[..to_read])).await {
             Ok(Ok(0)) | Ok(Err(_)) => {
                 write_error_response(
                     &mut client,
@@ -1952,23 +2134,29 @@ async fn handle_plain_http_forward(
         }
     }
 
-    // Build canonical origin-form HTTP/1.1 request, ALWAYS stripping Proxy-Authorization & hop-by-hop headers.
-    let origin_path = match parsed_url.query() {
-        Some(q) => format!("{}?{q}", parsed_url.path()),
-        None => parsed_url.path().to_owned(),
-    };
-    let canonical_host_header = if port == 80 {
-        host_for_hdr
-    } else {
-        format!("{host_for_hdr}:{port}")
-    };
-
-    let mut upstream_req = format!("{} {} HTTP/1.1\r\n", req.method, origin_path);
-    upstream_req.push_str(&format!("Host: {canonical_host_header}\r\n"));
+    // Build canonical origin-form HTTP/1.1 request in a single pre-sized buffer (zero
+    // per-header `format!` heap allocations), ALWAYS stripping Proxy-Authorization & hop-by-hop headers.
+    let mut upstream_req = String::with_capacity(256 + req.headers.len() * 48);
+    upstream_req.push_str(&req.method);
+    upstream_req.push(' ');
+    upstream_req.push_str(parsed_url.path());
+    if let Some(q) = parsed_url.query() {
+        upstream_req.push('?');
+        upstream_req.push_str(q);
+    }
+    upstream_req.push_str(" HTTP/1.1\r\nHost: ");
+    upstream_req.push_str(&host_for_hdr);
+    if port != 80 {
+        let _ = write!(upstream_req, ":{port}");
+    }
+    upstream_req.push_str("\r\n");
 
     let mut injected_keys_lower: HashSet<String> = HashSet::new();
     for (k, v) in &state.required_headers {
-        upstream_req.push_str(&format!("{k}: {v}\r\n"));
+        upstream_req.push_str(k);
+        upstream_req.push_str(": ");
+        upstream_req.push_str(v);
+        upstream_req.push_str("\r\n");
         injected_keys_lower.insert(k.to_ascii_lowercase());
     }
 
@@ -1982,12 +2170,15 @@ async fn handle_plain_http_forward(
         {
             continue;
         }
-        upstream_req.push_str(&format!("{k}: {v}\r\n"));
+        upstream_req.push_str(k);
+        upstream_req.push_str(": ");
+        upstream_req.push_str(v);
+        upstream_req.push_str("\r\n");
     }
     // Always emit canonical Content-Length when a body or explicit Content-Length was present,
     // so `Connection: content-length` can never cause request-framing desync upstream.
     if has_content_length || !body.is_empty() {
-        upstream_req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        let _ = write!(upstream_req, "Content-Length: {}\r\n", body.len());
     }
     upstream_req.push_str("Connection: close\r\n\r\n");
 
@@ -2225,20 +2416,19 @@ fn parse_host_header(host_header: &str) -> Option<(String, Option<u16>)> {
         if tail.is_empty() {
             return Some((canonical, None));
         }
-        let port = tail.strip_prefix(':')?.parse::<u16>().ok()?;
-        if port == 0 {
-            return None;
-        }
+        let port = parse_strict_port(tail.strip_prefix(':')?)?;
         return Some((canonical, Some(port)));
     }
     if let Some((h, port_str)) = trimmed.rsplit_once(':') {
-        let port = port_str.parse::<u16>().ok()?;
-        if port == 0 || h.is_empty() || h.contains(':') {
+        let port = parse_strict_port(port_str)?;
+        if h.is_empty() || h.contains(':') {
             return None;
         }
-        return Some((h.trim_end_matches('.').to_ascii_lowercase(), Some(port)));
+        let norm = normalize_host_idna_strict(h)?;
+        return Some((norm, Some(port)));
     }
-    Some((trimmed.trim_end_matches('.').to_ascii_lowercase(), None))
+    let norm = normalize_host_idna_strict(trimmed)?;
+    Some((norm, None))
 }
 
 const fn status_reason(status: u16) -> &'static str {
@@ -3745,5 +3935,1012 @@ mod tests {
         drop(stalled_client);
         proxy.shutdown().await;
         let _ = tokio::time::timeout(Duration::from_secs(2), upstream_task).await;
+    }
+
+    struct ConnectGateScope {
+        denied_connect_hosts: Vec<String>,
+        excluded_ips: Vec<IpAddr>,
+        allow_loopback: bool,
+    }
+
+    impl ScopeEvaluator for ConnectGateScope {
+        fn evaluate(&self, candidate: &ScopeCandidate, _action: ScopeAction) -> ScopeDecision {
+            let host = match candidate {
+                ScopeCandidate::Host { host } => host.clone(),
+                ScopeCandidate::Url { url } => Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_default(),
+                ScopeCandidate::Ip { ip } => ip.to_string(),
+                ScopeCandidate::SourceRepo { .. } => String::new(),
+            };
+            if host.ends_with(".example") || host == "127.0.0.1" {
+                ScopeDecision::Allow {
+                    program_id: "h1:connect".into(),
+                    rule_id: "inc".into(),
+                    eligible_for_bounty: true,
+                }
+            } else {
+                ScopeDecision::Deny {
+                    reason: ScopeDenyReason::NotInScope,
+                }
+            }
+        }
+
+        fn evaluate_ip(&self, ip: IpAddr, _action: ScopeAction) -> ScopeDecision {
+            if self.excluded_ips.contains(&ip) {
+                ScopeDecision::Deny {
+                    reason: ScopeDenyReason::ExplicitlyExcluded {
+                        rule_id: "ex-ip".into(),
+                    },
+                }
+            } else {
+                ScopeDecision::Allow {
+                    program_id: "h1:connect".into(),
+                    rule_id: "inc-ip".into(),
+                    eligible_for_bounty: true,
+                }
+            }
+        }
+
+        fn evaluate_cname_chain(&self, cnames: &[String], _action: ScopeAction) -> ScopeDecision {
+            if cnames.iter().any(|c| c.contains("forbidden-cname")) {
+                ScopeDecision::Deny {
+                    reason: ScopeDenyReason::ExplicitlyExcluded {
+                        rule_id: "ex-cname".into(),
+                    },
+                }
+            } else {
+                ScopeDecision::Allow {
+                    program_id: "h1:connect".into(),
+                    rule_id: "inc-cname".into(),
+                    eligible_for_bounty: true,
+                }
+            }
+        }
+
+        fn evaluate_connect_target(
+            &self,
+            host: &str,
+            _port: u16,
+            _action: ScopeAction,
+        ) -> ScopeDecision {
+            if self.denied_connect_hosts.iter().any(|h| h == host) {
+                ScopeDecision::Deny {
+                    reason: ScopeDenyReason::ExplicitlyExcluded {
+                        rule_id: "ex-connect-wildcard-path".into(),
+                    },
+                }
+            } else {
+                ScopeDecision::Allow {
+                    program_id: "h1:connect".into(),
+                    rule_id: "inc-connect".into(),
+                    eligible_for_bounty: true,
+                }
+            }
+        }
+
+        fn allow_loopback_sim(&self) -> bool {
+            self.allow_loopback
+        }
+    }
+
+    type MockDnsOutcome = std::io::Result<(Vec<IpAddr>, Vec<String>)>;
+
+    struct ErrorAndCnameDnsResolver {
+        mode: Mutex<VecDeque<MockDnsOutcome>>,
+    }
+
+    #[async_trait]
+    impl ProxyDnsResolver for ErrorAndCnameDnsResolver {
+        async fn resolve(&self, _host: &str, _port: u16) -> std::io::Result<Vec<IpAddr>> {
+            Ok(Vec::new())
+        }
+
+        async fn resolve_with_cnames(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> std::io::Result<(Vec<IpAddr>, Vec<String>)> {
+            self.mode
+                .lock()
+                .pop_front()
+                .unwrap_or_else(|| Err(std::io::Error::other("mock dns failure")))
+        }
+    }
+
+    #[test]
+    fn proxy_parses_strict_ports_idna_hosts_and_with_programs_inactive_wildcard_exclusions() {
+        use lodestone_core::{Platform, ScopeRule};
+
+        // 1. Strict ASCII-digit port parsing rejects signed `+443`, `-443`, `0`, overflow.
+        assert!(parse_connect_authority("api.example:+443").is_err());
+        assert!(parse_connect_authority("api.example:-443").is_err());
+        assert!(parse_connect_authority("api.example:0").is_err());
+        assert!(parse_connect_authority("[::1]:+443").is_err());
+        assert!(parse_connect_authority("[::1]:0").is_err());
+        assert!(parse_host_header("api.example:+443").is_none());
+        assert!(parse_host_header("[::1]:+443").is_none());
+        assert!(parse_host_header("[::1]:0").is_none());
+        assert_eq!(parse_host_header("[::1]:8443"), Some(("::1".into(), Some(8443))));
+        assert_eq!(parse_host_header("[::1]"), Some(("::1".into(), None)));
+
+        // 2. IDNA strict normalization maps Unicode host to punycode and rejects invalid IDN.
+        assert_eq!(
+            parse_connect_authority("münchen.de:443").expect("idna connect"),
+            ("xn--mnchen-3ya.de".into(), 443)
+        );
+        assert_eq!(
+            parse_host_header("münchen.de:443"),
+            Some(("xn--mnchen-3ya.de".into(), Some(443)))
+        );
+        assert!(parse_connect_authority("bad\u{200d}homograph.example:443").is_err());
+        assert!(parse_connect_authority("xn--invalid---.example:443").is_err());
+        assert_eq!(canonicalize_proxy_host("münchen.de"), "xn--mnchen-3ya.de");
+
+        // 3. ProxyRuntimeOptions builder methods + with_programs (inactive + wildcard-URL + IDN).
+        let direct_opts = ProxyRuntimeOptions::default()
+            .with_allowed_connect_ports([443, 0, 9443])
+            .with_path_excluded_host("münchen.de", Some(443))
+            .with_path_restricted_host("tenant.example");
+        assert!(direct_opts.allowed_connect_ports.contains(&9443));
+        assert!(!direct_opts.allowed_connect_ports.contains(&0));
+        assert!(direct_opts
+            .path_excluded_connect_targets
+            .iter()
+            .any(|(h, p)| h == "xn--mnchen-3ya.de" && *p == Some(443)));
+        assert!(direct_opts
+            .path_restricted_only_hosts
+            .contains("tenant.example"));
+
+        let active_prog = ProgramRecord {
+            program_id: "h1:active".into(),
+            platform: Platform::HackerOne,
+            name: "Active".into(),
+            url: "https://hackerone.com/active".into(),
+            active: true,
+            offers_bounty: true,
+            managed: true,
+            policy: ProgramPolicy::default(),
+            payout_table: lodestone_core::PayoutTable::default(),
+            includes: vec![
+                ScopeRule {
+                    rule_id: "inc-wild".into(),
+                    raw_identifier: "*.acme.example".into(),
+                    kind: AssetKind::WildcardDomain {
+                        base_domain: "acme.example".into(),
+                        include_apex: true,
+                    },
+                    canonical: "*.acme.example".into(),
+                    is_exclusion: false,
+                    eligible_for_bounty: true,
+                    eligible_for_submission: true,
+                    max_severity: None,
+                    instruction: None,
+                },
+                ScopeRule {
+                    rule_id: "inc-apex".into(),
+                    raw_identifier: "apex.example".into(),
+                    kind: AssetKind::ApexDomain {
+                        domain: "apex.example".into(),
+                    },
+                    canonical: "apex.example".into(),
+                    is_exclusion: false,
+                    eligible_for_bounty: true,
+                    eligible_for_submission: true,
+                    max_severity: None,
+                    instruction: None,
+                },
+            ],
+            excludes: vec![ScopeRule {
+                rule_id: "ex-wild-url".into(),
+                raw_identifier: "https://*.acme.example/admin".into(),
+                kind: AssetKind::UnsupportedManual {
+                    raw_type: "URL".into(),
+                },
+                canonical: "https://*.acme.example/admin".into(),
+                is_exclusion: true,
+                eligible_for_bounty: false,
+                eligible_for_submission: false,
+                max_severity: None,
+                instruction: None,
+            }],
+            scope_blake3: "0".repeat(64),
+            policy_blake3: "0".repeat(64),
+            fetched_at_unix: 1,
+        };
+        let inactive_prog = ProgramRecord {
+            program_id: "h1:inactive".into(),
+            platform: Platform::HackerOne,
+            name: "Inactive".into(),
+            url: "https://hackerone.com/inactive".into(),
+            active: false,
+            offers_bounty: false,
+            managed: false,
+            policy: ProgramPolicy::default(),
+            payout_table: lodestone_core::PayoutTable::default(),
+            includes: Vec::new(),
+            excludes: vec![
+                ScopeRule {
+                    rule_id: "ex-inactive-path".into(),
+                    raw_identifier: "https://münchen.de/secret".into(),
+                    kind: AssetKind::UrlPrefix {
+                        scheme: Some("https".into()),
+                        host: "münchen.de".into(),
+                        port: None,
+                        path_prefix: "/secret".into(),
+                    },
+                    canonical: "https://xn--mnchen-3ya.de/secret".into(),
+                    is_exclusion: true,
+                    eligible_for_bounty: false,
+                    eligible_for_submission: false,
+                    max_severity: None,
+                    instruction: None,
+                },
+                ScopeRule {
+                    rule_id: "ex-glob-url".into(),
+                    raw_identifier: "http://staging-*.acme.example:8443/internal".into(),
+                    kind: AssetKind::UnsupportedManual {
+                        raw_type: "URL".into(),
+                    },
+                    canonical: "http://staging-*.acme.example:8443/internal".into(),
+                    is_exclusion: true,
+                    eligible_for_bounty: false,
+                    eligible_for_submission: false,
+                    max_severity: None,
+                    instruction: None,
+                },
+            ],
+            scope_blake3: "0".repeat(64),
+            policy_blake3: "0".repeat(64),
+            fetched_at_unix: 1,
+        };
+        let opts = ProxyRuntimeOptions::default().with_programs(&[active_prog, inactive_prog]);
+        assert!(opts
+            .path_excluded_connect_targets
+            .iter()
+            .any(|(h, p)| h == "*.acme.example" && p.is_none()));
+        assert!(opts
+            .path_excluded_connect_targets
+            .iter()
+            .any(|(h, p)| h == "xn--mnchen-3ya.de" && p.is_none()));
+        assert!(opts
+            .path_excluded_connect_targets
+            .iter()
+            .any(|(h, p)| h == "staging-*.acme.example" && *p == Some(8443)));
+
+        assert!(host_matches_connect_pattern("*.acme.example", "api.acme.example"));
+        assert!(!host_matches_connect_pattern("*.acme.example", "acme.example"));
+        assert!(host_matches_connect_pattern(
+            "staging-*.acme.example",
+            "staging-eu.acme.example"
+        ));
+        assert!(!host_matches_connect_pattern(
+            "staging-*.acme.example",
+            "prod-eu.acme.example"
+        ));
+
+        for code in [400, 403, 407, 408, 413, 429, 431, 502, 503, 504, 599] {
+            assert!(!status_reason(code).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_connect_uses_evaluate_connect_target_and_covers_dns_timeout_and_upstream_errors()
+    {
+        // 1. Bind & drop an ephemeral listener to obtain a reliably closed port for 502 Bad Gateway.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed_port = closed_listener.local_addr().expect("addr").port();
+        drop(closed_listener);
+
+        // 2. Bind a slow-drip upstream that accepts and stalls to trigger 504 Gateway Timeout.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let slow_port = slow_listener.local_addr().expect("addr").port();
+        let slow_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = slow_listener.accept().await {
+                let mut req = [0_u8; 512];
+                let _ = sock.read(&mut req).await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+        });
+
+        let scope = Arc::new(ConnectGateScope {
+            denied_connect_hosts: vec!["blocked-connect.example".into(), "xn--mnchen-3ya.de".into()],
+            excluded_ips: vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 55))],
+            allow_loopback: true,
+        });
+        let resolver = Arc::new(ErrorAndCnameDnsResolver {
+            mode: Mutex::new(VecDeque::from([
+                // Req 1: DNS resolver I/O error -> 403 DeniedDns
+                Err(std::io::Error::other("nxdomain")),
+                // Req 2: empty RRset -> 403 DeniedDns
+                Ok((Vec::new(), Vec::new())),
+                // Req 3: CNAME chain denied by evaluate_cname_chain -> 403 DeniedDns
+                Ok((
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                    vec!["forbidden-cname.cdn.net".into()],
+                )),
+                // Req 4: hard-blocked CNAME hop -> 403 DeniedDns
+                Ok((
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                    vec!["metadata.google.internal".into()],
+                )),
+                // Req 5: excluded resolved IP -> 403 DeniedDns
+                Ok((vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 55))], Vec::new())),
+                // Req 6: CONNECT to closed port -> 502 Bad Gateway
+                Ok((vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], Vec::new())),
+                // Req 7: plain HTTP to closed port -> 502 Bad Gateway
+                Ok((vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], Vec::new())),
+                // Req 8: plain HTTP to slow-drip upstream -> 504 Gateway Timeout
+                Ok((vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], Vec::new())),
+            ])),
+        });
+        let rate_controller = Arc::new(EgressRateController::new(
+            DualGcraLimiter::new(GcraQuota::new(100.0, 50), GcraQuota::new(100.0, 50), None),
+            BackoffController::new(BackoffConfig::default()),
+        ));
+
+        let cfg = ProxyConfig {
+            program_id: "h1:connect".into(),
+            action: ScopeAction::ActiveSafe,
+            policy: ProgramPolicy::default(),
+            scope,
+            rate_controller,
+            dns_resolver: resolver,
+            allow_loopback_sim: true,
+        };
+        assert!(format!("{cfg:?}").contains("ProxyConfig"));
+
+        let proxy = ScopeEgressProxy::start_with_options(
+            cfg,
+            ProxyRuntimeOptions::default()
+                .with_extra_connect_ports([closed_port])
+                .with_header_read_timeout(Duration::from_millis(120))
+                .with_upstream_timeouts(Duration::from_millis(120), Duration::from_millis(250)),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("start proxy");
+        assert!(format!("{proxy:?}").contains("ScopeEgressProxy"));
+        assert!(proxy.proxy_url().as_str().contains("http://lodestone:"));
+        let auth = proxy.proxy_authorization_header();
+
+        // A. CONNECT denied via `evaluate_connect_target` (even with default empty ProxyRuntimeOptions).
+        let r_connect_deny = send_raw_http(
+            proxy.local_addr(),
+            &format!(
+                "CONNECT blocked-connect.example:443 HTTP/1.1\r\n\
+                 Host: blocked-connect.example:443\r\n\
+                 Proxy-Authorization: {}\r\n\r\n",
+                auth.as_str()
+            ),
+        )
+        .await;
+        assert!(
+            r_connect_deny.starts_with("HTTP/1.1 403 Forbidden"),
+            "evaluate_connect_target must deny CONNECT: {r_connect_deny}"
+        );
+
+        // B. CONNECT with Unicode IDN target + punycode Host normalized and denied via evaluate_connect_target.
+        let r_idn = send_raw_http(
+            proxy.local_addr(),
+            &format!(
+                "CONNECT münchen.de:443 HTTP/1.1\r\n\
+                 Host: xn--mnchen-3ya.de:443\r\n\
+                 Proxy-Authorization: {}\r\n\r\n",
+                auth.as_str()
+            ),
+        )
+        .await;
+        assert!(
+            r_idn.starts_with("HTTP/1.1 403 Forbidden"),
+            "IDN CONNECT must normalize to punycode and fail closed: {r_idn}"
+        );
+
+        // C. Signed `+443` port in CONNECT rejected as 400 Bad Request.
+        let r_plus = send_raw_http(
+            proxy.local_addr(),
+            &format!(
+                "CONNECT ok.example:+443 HTTP/1.1\r\n\
+                 Host: ok.example:443\r\n\
+                 Proxy-Authorization: {}\r\n\r\n",
+                auth.as_str()
+            ),
+        )
+        .await;
+        assert!(r_plus.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // D. CONNECT malformed cases: TE header, missing Host, Host mismatch.
+        for bad_connect in [
+            format!(
+                "CONNECT ok.example:443 HTTP/1.1\r\nHost: ok.example:443\r\nTransfer-Encoding: chunked\r\nProxy-Authorization: {}\r\n\r\n",
+                auth.as_str()
+            ),
+            format!(
+                "CONNECT ok.example:443 HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n",
+                auth.as_str()
+            ),
+            format!(
+                "CONNECT ok.example:443 HTTP/1.1\r\nHost: other.example:443\r\nProxy-Authorization: {}\r\n\r\n",
+                auth.as_str()
+            ),
+        ] {
+            let resp = send_raw_http(proxy.local_addr(), &bad_connect).await;
+            assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");
+        }
+
+        // E. 5 DNS failure modes -> all strictly 403 DeniedDns.
+        for i in 1..=5 {
+            let resp = send_raw_http(
+                proxy.local_addr(),
+                &format!(
+                    "GET http://dns{i}.example/test HTTP/1.1\r\n\
+                     Host: dns{i}.example\r\n\
+                     Proxy-Authorization: {}\r\n\r\n",
+                    auth.as_str()
+                ),
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "DNS case {i} must return 403: {resp}"
+            );
+        }
+
+        // F. CONNECT to closed port -> 502 Bad Gateway.
+        let r_502_conn = send_raw_http(
+            proxy.local_addr(),
+            &format!(
+                "CONNECT closed.example:{closed_port} HTTP/1.1\r\n\
+                 Host: closed.example:{closed_port}\r\n\
+                 Proxy-Authorization: {}\r\n\r\n",
+                auth.as_str()
+            ),
+        )
+        .await;
+        assert!(
+            r_502_conn.starts_with("HTTP/1.1 502 Bad Gateway"),
+            "got: {r_502_conn}"
+        );
+
+        // G. Plain HTTP to closed port -> 502 Bad Gateway.
+        let r_502_http = send_raw_http(
+            proxy.local_addr(),
+            &format!(
+                "GET http://closed.example:{closed_port}/path HTTP/1.1\r\n\
+                 Host: closed.example:{closed_port}\r\n\
+                 Proxy-Authorization: {}\r\n\r\n",
+                auth.as_str()
+            ),
+        )
+        .await;
+        assert!(
+            r_502_http.starts_with("HTTP/1.1 502 Bad Gateway"),
+            "got: {r_502_http}"
+        );
+
+        // H. Plain HTTP to slow-drip upstream -> 504 Gateway Timeout.
+        let r_504 = send_raw_http(
+            proxy.local_addr(),
+            &format!(
+                "GET http://slow.example:{slow_port}/drip HTTP/1.1\r\n\
+                 Host: slow.example:{slow_port}\r\n\
+                 Proxy-Authorization: {}\r\n\r\n",
+                auth.as_str()
+            ),
+        )
+        .await;
+        assert!(
+            r_504.starts_with("HTTP/1.1 504 Gateway Timeout"),
+            "got: {r_504}"
+        );
+
+        // I. Hard-blocked literal IP & excluded literal IP on plain HTTP -> 403.
+        let r_imds = send_raw_http(
+            proxy.local_addr(),
+            &format!(
+                "GET http://169.254.169.254/latest HTTP/1.1\r\n\
+                 Host: 169.254.169.254\r\n\
+                 Proxy-Authorization: {}\r\n\r\n",
+                auth.as_str()
+            ),
+        )
+        .await;
+        assert!(r_imds.starts_with("HTTP/1.1 403 Forbidden"));
+
+        let r_ex_ip = send_raw_http(
+            proxy.local_addr(),
+            &format!(
+                "GET http://198.51.100.55/x HTTP/1.1\r\n\
+                 Host: 198.51.100.55\r\n\
+                 Proxy-Authorization: {}\r\n\r\n",
+                auth.as_str()
+            ),
+        )
+        .await;
+        assert!(r_ex_ip.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // J. Stalled request headers -> 408 Request Timeout.
+        let mut slow_hdr = TcpStream::connect(proxy.local_addr())
+            .await
+            .expect("connect");
+        slow_hdr.write_all(b"GET http://a.example/ HTTP/1.1\r\n").await.expect("write");
+        let mut hdr_out = Vec::new();
+        let _ = slow_hdr.read_to_end(&mut hdr_out).await;
+        assert!(String::from_utf8_lossy(&hdr_out).starts_with("HTTP/1.1 408"));
+
+        // Verify DeniedDns & UpstreamError events were recorded in audit log.
+        let events = proxy.audit_events();
+        assert!(events
+            .iter()
+            .any(|e| e.decision == ProxyAuditDecision::DeniedDns));
+        assert!(events
+            .iter()
+            .any(|e| e.decision == ProxyAuditDecision::UpstreamError));
+
+        proxy.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), slow_server).await;
+    }
+
+    #[tokio::test]
+    async fn proxy_covers_plain_http_smuggling_body_timeouts_resolve_pin_branches_and_helpers() {
+        // Scope denying `oos.example`, denying IP `93.184.216.99` on URL/Host, allowing `ok.example`
+        // except excluding `https://ok.example/admin` and `http://ok.example/secret`.
+        struct RichProxyScope;
+        impl ScopeEvaluator for RichProxyScope {
+            fn evaluate(&self, candidate: &ScopeCandidate, _action: ScopeAction) -> ScopeDecision {
+                match candidate {
+                    ScopeCandidate::Url { url } if url.contains("/admin") => ScopeDecision::Deny {
+                        reason: ScopeDenyReason::ExplicitlyExcluded {
+                            rule_id: "ex-admin".into(),
+                        },
+                    },
+                    ScopeCandidate::Url { url } if url.contains("/secret") => ScopeDecision::Deny {
+                        reason: ScopeDenyReason::ExplicitlyExcluded {
+                            rule_id: "ex-secret".into(),
+                        },
+                    },
+                    ScopeCandidate::Url { url }
+                        if url.contains("93.184.216.99") || url.contains("oos.example") =>
+                    {
+                        ScopeDecision::Deny {
+                            reason: ScopeDenyReason::NotInScope,
+                        }
+                    }
+                    ScopeCandidate::Ip { ip }
+                        if *ip == IpAddr::V4(Ipv4Addr::new(93, 184, 216, 99)) =>
+                    {
+                        ScopeDecision::Deny {
+                            reason: ScopeDenyReason::NotInScope,
+                        }
+                    }
+                    ScopeCandidate::Ip { ip }
+                        if *ip == IpAddr::V4(Ipv4Addr::new(93, 184, 216, 88)) =>
+                    {
+                        ScopeDecision::Deny {
+                            reason: ScopeDenyReason::ExplicitlyExcluded {
+                                rule_id: "ex-ip88".into(),
+                            },
+                        }
+                    }
+                    ScopeCandidate::Host { host } if host == "excluded-cname.example" => {
+                        ScopeDecision::Deny {
+                            reason: ScopeDenyReason::ExplicitlyExcluded {
+                                rule_id: "ex-cname".into(),
+                            },
+                        }
+                    }
+                    ScopeCandidate::Host { host }
+                        if host == "oos.example" || host == "93.184.216.99" =>
+                    {
+                        ScopeDecision::Deny {
+                            reason: ScopeDenyReason::NotInScope,
+                        }
+                    }
+                    _ => ScopeDecision::Allow {
+                        program_id: "h1:rich".into(),
+                        rule_id: "ok".into(),
+                        eligible_for_bounty: true,
+                    },
+                }
+            }
+            fn evaluate_ip(&self, ip: IpAddr, _action: ScopeAction) -> ScopeDecision {
+                if ip == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)) {
+                    ScopeDecision::Deny {
+                        reason: ScopeDenyReason::ExplicitlyExcluded {
+                            rule_id: "ex-ip".into(),
+                        },
+                    }
+                } else {
+                    ScopeDecision::Allow {
+                        program_id: "h1:rich".into(),
+                        rule_id: "ok".into(),
+                        eligible_for_bounty: true,
+                    }
+                }
+            }
+            fn evaluate_cname_chain(&self, _: &[String], _: ScopeAction) -> ScopeDecision {
+                ScopeDecision::Allow {
+                    program_id: "h1:rich".into(),
+                    rule_id: "ok".into(),
+                    eligible_for_bounty: true,
+                }
+            }
+            fn allow_loopback_sim(&self) -> bool {
+                true
+            }
+        }
+
+        // Spin up a local echo server so allowed plain-HTTP requests with bodies succeed.
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
+        let echo_port = echo_listener.local_addr().expect("echo addr").port();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        let scope: Arc<dyn ScopeEvaluator> = Arc::new(RichProxyScope);
+        let resolver: Arc<dyn ProxyDnsResolver> = Arc::new(SequenceDnsResolver::new(vec![
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+            16
+        ]));
+        let rate_controller = Arc::new(EgressRateController::new(
+            DualGcraLimiter::new(GcraQuota::new(200.0, 100), GcraQuota::new(200.0, 100), None),
+            BackoffController::new(BackoffConfig::default()),
+        ));
+        let cfg = ProxyConfig {
+            program_id: "h1:rich".into(),
+            action: ScopeAction::ActiveSafe,
+            policy: ProgramPolicy::default(),
+            scope: scope.clone(),
+            rate_controller: rate_controller.clone(),
+            dns_resolver: resolver.clone(),
+            allow_loopback_sim: true,
+        };
+        let opts = ProxyRuntimeOptions::default()
+            .with_extra_connect_ports([echo_port])
+            .with_body_read_timeout(Duration::from_millis(120))
+            .with_connect_timeouts(Duration::from_millis(120), Duration::from_millis(250));
+        let proxy = ScopeEgressProxy::start_with_options(cfg, opts, CancellationToken::new())
+            .await
+            .expect("start rich proxy");
+        let auth = proxy.proxy_authorization_header();
+
+        // 1. Direct `resolve_and_pin_target` branch coverage (IP URL deny, IP None NotInScope->Host deny,
+        //    IP None Explicit deny, hostname hard-blocked, hostname None deny).
+        let state = proxy.state.clone();
+        assert_eq!(
+            resolve_and_pin_target(&state, "93.184.216.99", 80, Some("http://93.184.216.99/a"))
+                .await
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert_eq!(
+            resolve_and_pin_target(&state, "93.184.216.99", 80, None)
+                .await
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert_eq!(
+            resolve_and_pin_target(&state, "93.184.216.88", 80, None)
+                .await
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert_eq!(
+            resolve_and_pin_target(&state, "metadata.google.internal", 80, None)
+                .await
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert_eq!(
+            resolve_and_pin_target(&state, "oos.example", 80, None)
+                .await
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert_eq!(
+            resolve_and_pin_target(&state, "oos.example", 80, Some("http://oos.example/p"))
+                .await
+                .unwrap_err()
+                .status,
+            403
+        );
+        // CNAME hop explicitly excluded via ScopeEvaluator::evaluate(Host) -> 403 DeniedDns.
+        struct ExcludedCnameDns;
+        #[async_trait]
+        impl ProxyDnsResolver for ExcludedCnameDns {
+            async fn resolve(&self, _host: &str, _port: u16) -> std::io::Result<Vec<IpAddr>> {
+                Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+            }
+            async fn resolve_with_cnames(
+                &self,
+                _host: &str,
+                _port: u16,
+            ) -> std::io::Result<(Vec<IpAddr>, Vec<String>)> {
+                Ok((
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                    vec!["excluded-cname.example".into()],
+                ))
+            }
+        }
+        let cname_proxy = ScopeEgressProxy::start(
+            ProxyConfig {
+                program_id: "h1:cname".into(),
+                action: ScopeAction::ActiveSafe,
+                policy: ProgramPolicy::default(),
+                scope: scope.clone(),
+                rate_controller: rate_controller.clone(),
+                dns_resolver: Arc::new(ExcludedCnameDns),
+                allow_loopback_sim: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("start cname proxy");
+        assert_eq!(
+            resolve_and_pin_target(
+                &cname_proxy.state,
+                "ok.example",
+                80,
+                Some("http://ok.example/")
+            )
+            .await
+            .unwrap_err()
+            .decision,
+            ProxyAuditDecision::DeniedDns
+        );
+        cname_proxy.shutdown().await;
+
+        // 2. Plain HTTP hygiene, smuggling, oversized CL, canonicalized path & downgrade exclusions.
+        let cases: &[(&str, &str)] = &[
+            // Unparseable Host header (`[invalid`) on CONNECT -> hits `parse_host_header == None` arm
+            (
+                "CONNECT ok.example:443 HTTP/1.1\r\nHost: [invalid\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 400",
+            ),
+            // Target passing raw hygiene check then failing `Url::parse` (invalid port 99999)
+            (
+                "GET http://ok.example:99999/a HTTP/1.1\r\nHost: ok.example\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 400",
+            ),
+            // Plain HTTP port 0 / double slash / userinfo / backslash
+            (
+                "GET http://ok.example:0/a HTTP/1.1\r\nHost: ok.example:0\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 400",
+            ),
+            (
+                "GET http://ok.example//a HTTP/1.1\r\nHost: ok.example\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 400",
+            ),
+            (
+                "GET http://user:pass@ok.example/a HTTP/1.1\r\nHost: ok.example\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 400",
+            ),
+            (
+                "GET http://ok.example\\a HTTP/1.1\r\nHost: ok.example\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 400",
+            ),
+            // Duplicate Host headers, unparseable Host header (`[invalid`), & Host mismatch
+            (
+                "GET http://ok.example/a HTTP/1.1\r\nHost: ok.example\r\nHost: ok.example\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 400",
+            ),
+            (
+                "GET http://ok.example/a HTTP/1.1\r\nHost: [invalid\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 400",
+            ),
+            (
+                "GET http://ok.example/a HTTP/1.1\r\nHost: other.example\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 400",
+            ),
+            // Transfer-Encoding / non-digit CL / oversized CL
+            (
+                "POST http://ok.example/a HTTP/1.1\r\nHost: ok.example\r\nTransfer-Encoding: chunked\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 400",
+            ),
+            (
+                "POST http://ok.example/a HTTP/1.1\r\nHost: ok.example\r\nContent-Length: abc\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 400",
+            ),
+            (
+                "POST http://ok.example/a HTTP/1.1\r\nHost: ok.example\r\nContent-Length: 99999999\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 413",
+            ),
+            // Canonicalized path (matrix param / uppercase / percent-encoded) exclusion -> 403
+            (
+                "GET http://ok.example/SeCrEt;v=1 HTTP/1.1\r\nHost: ok.example\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 403",
+            ),
+            // Protocol-downgrade exclusion (`exclude https://ok.example/admin` blocks `http://ok.example/admin`) -> 403
+            (
+                "GET http://ok.example/admin HTTP/1.1\r\nHost: ok.example\r\nProxy-Authorization: AUTH\r\n\r\n",
+                "HTTP/1.1 403",
+            ),
+        ];
+        for (raw_tpl, expected_prefix) in cases {
+            let req = raw_tpl.replace("AUTH", auth.as_str());
+            let resp = send_raw_http(proxy.local_addr(), &req).await;
+            assert!(
+                resp.starts_with(expected_prefix),
+                "req={raw_tpl:?} expected `{expected_prefix}`, got `{resp}`"
+            );
+        }
+
+        // 3. Stalled request body triggers 408 Request Timeout.
+        let mut slow_body = TcpStream::connect(proxy.local_addr())
+            .await
+            .expect("connect slow body");
+        slow_body
+            .write_all(
+                format!(
+                    "POST http://ok.example:{echo_port}/upload HTTP/1.1\r\n\
+                     Host: ok.example:{echo_port}\r\n\
+                     Content-Length: 100\r\n\
+                     Proxy-Authorization: {}\r\n\r\npartial",
+                    auth.as_str()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write partial body");
+        let mut body_timeout_resp = Vec::new();
+        let _ = slow_body.read_to_end(&mut body_timeout_resp).await;
+        assert!(
+            String::from_utf8_lossy(&body_timeout_resp).starts_with("HTTP/1.1 408"),
+            "expected 408 on slow body, got {}",
+            String::from_utf8_lossy(&body_timeout_resp)
+        );
+
+        // 4. Premature EOF during body triggers 400 Bad Request.
+        let mut eof_body = TcpStream::connect(proxy.local_addr())
+            .await
+            .expect("connect eof body");
+        eof_body
+            .write_all(
+                format!(
+                    "POST http://ok.example:{echo_port}/upload HTTP/1.1\r\n\
+                     Host: ok.example:{echo_port}\r\n\
+                     Content-Length: 50\r\n\
+                     Proxy-Authorization: {}\r\n\r\nhi",
+                    auth.as_str()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write eof body");
+        let _ = eof_body.shutdown().await;
+        let mut eof_resp = Vec::new();
+        let _ = eof_body.read_to_end(&mut eof_resp).await;
+        assert!(String::from_utf8_lossy(&eof_resp).starts_with("HTTP/1.1 400"));
+
+        // 5. CONNECT pipelined body_prefix forwarded upstream cleanly.
+        let mut conn_pipe = TcpStream::connect(proxy.local_addr())
+            .await
+            .expect("connect pipelined");
+        conn_pipe
+            .write_all(
+                format!(
+                    "CONNECT ok.example:{echo_port} HTTP/1.1\r\n\
+                     Host: ok.example:{echo_port}\r\n\
+                     Proxy-Authorization: {}\r\n\r\nGET / HTTP/1.1\r\nHost: ok.example\r\n\r\n",
+                    auth.as_str()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write pipelined connect");
+        let mut pipe_resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_millis(400), conn_pipe.read_to_end(&mut pipe_resp)).await;
+        assert!(String::from_utf8_lossy(&pipe_resp).starts_with("HTTP/1.1 200 Connection Established"));
+
+        // 6. Upstream total_timeout exceeded across slow chunks triggers 504 before sent_any_bytes,
+        //    and upstream immediate drop on large POST triggers upstream write error 502.
+        let slow_tot_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind slow tot");
+        let slow_tot_port = slow_tot_listener.local_addr().expect("slow tot addr").port();
+        let slow_tot_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = slow_tot_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                });
+            }
+        });
+        let drop_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind drop");
+        let drop_port = drop_listener.local_addr().expect("drop addr").port();
+        let drop_task = tokio::spawn(async move {
+            while let Ok((sock, _)) = drop_listener.accept().await {
+                drop(sock);
+            }
+        });
+        let cfg_zero_tot = ProxyConfig {
+            program_id: "h1:zero".into(),
+            action: ScopeAction::ActiveSafe,
+            policy: ProgramPolicy::default(),
+            scope: scope.clone(),
+            rate_controller: rate_controller.clone(),
+            dns_resolver: resolver.clone(),
+            allow_loopback_sim: true,
+        };
+        let zero_opts = ProxyRuntimeOptions {
+            upstream_read_timeout: Duration::from_millis(80),
+            upstream_total_timeout: Duration::ZERO,
+            ..ProxyRuntimeOptions::default()
+        };
+        let proxy_zero =
+            ScopeEgressProxy::start_with_options(cfg_zero_tot, zero_opts, CancellationToken::new())
+                .await
+                .expect("start zero proxy");
+        let auth_zero = proxy_zero.proxy_authorization_header();
+        let r_zero = send_raw_http(
+            proxy_zero.local_addr(),
+            &format!(
+                "GET http://ok.example:{slow_tot_port}/zero HTTP/1.1\r\n\
+                 Host: ok.example:{slow_tot_port}\r\n\
+                 Proxy-Authorization: {}\r\n\r\n",
+                auth_zero.as_str()
+            ),
+        )
+        .await;
+        assert!(
+            r_zero.starts_with("HTTP/1.1 504"),
+            "expected 504 on upstream total timeout, got: {r_zero}"
+        );
+        // Large POST to immediate-RST upstream triggers upstream write failure 502.
+        let big_body = "X".repeat(256 * 1024);
+        let r_rst = send_raw_http(
+            proxy.local_addr(),
+            &format!(
+                "POST http://ok.example:{drop_port}/rst HTTP/1.1\r\n\
+                 Host: ok.example:{drop_port}\r\n\
+                 Content-Length: {}\r\n\
+                 Proxy-Authorization: {}\r\n\r\n{big_body}",
+                big_body.len(),
+                auth.as_str()
+            ),
+        )
+        .await;
+        assert!(r_rst.starts_with("HTTP/1.1 502") || r_rst.is_empty());
+        proxy_zero.shutdown().await;
+        slow_tot_task.abort();
+        drop_task.abort();
+
+        // 7. Helper coverage: `parse_host_header` IPv6, `format_host_for_header`, `status_reason`, `ProxyRuntimeOptions`.
+        assert_eq!(parse_host_header("[::1]:8443"), Some(("::1".into(), Some(8443))));
+        assert_eq!(parse_host_header("[::1]"), Some(("::1".into(), None)));
+        assert_eq!(parse_host_header(""), None);
+        assert_eq!(
+            format_host_for_header(&Url::parse("http://[::1]:8080/x").expect("v6")),
+            "[::1]"
+        );
+        assert_eq!(
+            format_host_for_header(&Url::parse("http://93.184.216.34/x").expect("v4")),
+            "93.184.216.34"
+        );
+        for code in [400, 403, 407, 408, 413, 429, 431, 502, 503, 504, 599] {
+            assert!(!status_reason(code).is_empty());
+        }
+        let custom_opts = ProxyRuntimeOptions::default()
+            .with_allowed_connect_ports([443, 0])
+            .with_path_excluded_host("Ex.Example", Some(443))
+            .with_path_restricted_host("OnlyPath.Example");
+        assert!(custom_opts.allowed_connect_ports.contains(&443));
+        assert!(!custom_opts.allowed_connect_ports.contains(&0));
+
+        proxy.shutdown().await;
+        echo_task.abort();
     }
 }

@@ -264,7 +264,7 @@ fn conformal_risk_controller_edge_cases_and_ring_wrap() {
     assert_eq!(crc_all_pos.window_len(), 32);
     assert!((crc_all_pos.split_crc_threshold() - 0.05).abs() < 1e-9);
 
-    // All-negative at score 0.99 -> split CRC fails closed at lambda_max (0.99).
+    // All-negative at score 0.99 -> split CRC emits suppress-all sentinel (> 1.0) so 0.99 & 1.0 do NOT alert!
     let mut crc_all_neg = ConformalRiskController::new(ConformalRiskConfig {
         target_alpha: 0.05,
         window_capacity: 64,
@@ -273,8 +273,10 @@ fn conformal_risk_controller_edge_cases_and_ring_wrap() {
     for _ in 0..64 {
         let _ = crc_all_neg.observe(0.99, false);
     }
-    assert!((crc_all_neg.split_crc_threshold() - 0.99).abs() < 1e-9);
-    assert!((crc_all_neg.active_threshold() - 0.99).abs() < 1e-9);
+    assert!(crc_all_neg.split_crc_threshold() > 1.0);
+    assert!(crc_all_neg.active_threshold() > 1.0);
+    assert!(!crc_all_neg.should_alert(0.99));
+    assert!(!crc_all_neg.should_alert(1.0));
 }
 
 proptest! {
@@ -296,13 +298,11 @@ proptest! {
         }
         let n = crc.window_len() as f64;
         let lam = crc.split_crc_threshold();
-        prop_assert!((0.0..=1.0).contains(&lam));
-        // If lam < 1.0, exact Split CRC finite-sample bound MUST hold!
-        if lam < 1.0 {
-            let r_hat = crc.window_risk_at(lam);
-            let rhs = (n / (n + 1.0)) * r_hat + (1.0 / (n + 1.0));
-            prop_assert!(rhs <= alpha + 1e-9, "rhs={rhs} > alpha={alpha} at lam={lam}");
-        }
+        prop_assert!((0.0..=1.0 + 1e-5).contains(&lam));
+        // Exact Split CRC finite-sample bound MUST hold for both normal thresholds and suppress-all sentinel!
+        let r_hat = crc.window_risk_at(lam);
+        let rhs = (n / (n + 1.0)) * r_hat + (1.0 / (n + 1.0));
+        prop_assert!(rhs <= alpha + 1e-9, "rhs={rhs} > alpha={alpha} at lam={lam}");
     }
 }
 
@@ -619,10 +619,11 @@ fn lejepa_predict_latent_matches_score_readonly_and_clamps_stage_idx() {
 }
 
 #[test]
-fn lejepa_infinite_lr_triggers_atomic_skip_without_mutating_weights() {
+fn lejepa_infinite_lr_is_sanitized_at_construction_and_keeps_finite_updates() {
     let cfg = LeJepaConfig {
         seed: 88,
         lr: f32::INFINITY,
+        weight_decay: f32::NAN,
         batch_size: 8,
         sigreg_slices: 4,
         min_replay_to_train: 4,
@@ -640,12 +641,10 @@ fn lejepa_infinite_lr_triggers_atomic_skip_without_mutating_weights() {
             labels: None,
         });
     }
-    let before = wm.save_bytes();
     let m = wm.online_step().expect("step");
-    assert!(m.skipped_non_finite);
-    assert_eq!(wm.train_steps(), 0);
-    assert_eq!(wm.skipped_non_finite_steps(), 1);
-    assert_eq!(wm.save_bytes(), before);
+    assert!(!m.skipped_non_finite);
+    assert!(m.total_loss.is_finite());
+    assert_eq!(wm.train_steps(), 1);
 }
 
 #[test]

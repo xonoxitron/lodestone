@@ -14,6 +14,8 @@ use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::sarif::scrub_for_disclosure;
+
 /// Schema version tag embedded in every sealed [`EvidenceBundleV1`].
 pub const EVIDENCE_BUNDLE_SCHEMA: &str = "lodestone.evidence-bundle/v1";
 
@@ -146,7 +148,12 @@ pub fn verifying_key_from_hex(pubkey_hex: &str) -> Result<VerifyingKey, Evidence
 fn scrub_text(redactor: &SecretRedactor, input: &str) -> (String, usize) {
     let no_nul = input.replace('\0', "");
     let clean_ctrl = sanitize_ansi_cwe150(&no_nul);
-    redactor.redact_str(&clean_ctrl)
+    let (after_redactor, mut count) = redactor.redact_str(&clean_ctrl);
+    let after_disclosure = scrub_for_disclosure(&after_redactor);
+    if after_disclosure != after_redactor {
+        count = count.saturating_add(1);
+    }
+    (after_disclosure, count)
 }
 
 /// Produces a secret-redacted copy of `finding`, returning `(redacted_finding, total_redactions)`.
@@ -156,28 +163,40 @@ pub fn redact_finding_for_bundle(finding: &Finding) -> (Finding, usize) {
     let mut out = finding.clone();
     let mut total = 0_usize;
 
-    let mut apply = |s: &mut String| {
-        let (clean, n) = scrub_text(&redactor, s);
-        *s = clean;
-        total += n;
-    };
+    {
+        let mut apply = |s: &mut String| {
+            let (clean, n) = scrub_text(&redactor, s);
+            *s = clean;
+            total += n;
+        };
 
-    apply(&mut out.target_url);
-    apply(&mut out.rule_id);
-    apply(&mut out.matcher_name);
-    apply(&mut out.title);
-    apply(&mut out.redacted_evidence);
-    if let Some(cwe) = out.cwe_id.as_mut() {
-        apply(cwe);
+        apply(&mut out.finding_key);
+        apply(&mut out.program_id);
+        apply(&mut out.target_url);
+        apply(&mut out.rule_id);
+        apply(&mut out.matcher_name);
+        apply(&mut out.title);
+        apply(&mut out.redacted_evidence);
+        if let Some(cwe) = out.cwe_id.as_mut() {
+            apply(cwe);
+        }
+        if let Some(cve) = out.cve_id.as_mut() {
+            apply(cve);
+        }
+        if let Some(cvss) = out.cvss_vector.as_mut() {
+            apply(cvss);
+        }
+        if let Some(dup) = out.duplicate_risk.as_mut() {
+            apply(&mut dup.banner);
+        }
     }
-    if let Some(cve) = out.cve_id.as_mut() {
-        apply(cve);
-    }
-    if let Some(cvss) = out.cvss_vector.as_mut() {
-        apply(cvss);
-    }
-    if let Some(dup) = out.duplicate_risk.as_mut() {
-        apply(&mut dup.banner);
+
+    if let Some(receipt) = out.oracle_receipt.as_mut() {
+        receipt.scrub_repro_recipe_with(|recipe| {
+            let (clean, n) = scrub_text(&redactor, recipe);
+            total += n;
+            clean
+        });
     }
 
     (out, total)
@@ -548,6 +567,44 @@ pub fn verify_inclusion_proof_blake3(
     Ok(())
 }
 
+/// Streams standard padded base64 bytes in 8 KiB quantum-aligned chunks into `blake3::Hasher`
+/// using an 8 KiB stack buffer (zero heap decode allocation), preserving 100% validation and
+/// digest parity with `base64::engine::general_purpose::STANDARD.decode`.
+fn stream_base64_blake3_hex(b64: &[u8]) -> Result<String, EvidenceError> {
+    const CHUNK_B64_BYTES: usize = 8192; // Exact multiple of 4 (`2048 * 4`), decodes <= 6144 bytes.
+    if b64.len() % 4 != 0 {
+        return Err(EvidenceError::IntegrityFailed(
+            "malformed base64 in sync delta compressed_jsonl_b64: invalid padded length".into(),
+        ));
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    let mut decode_buf = [0_u8; 8192];
+    let total_len = b64.len();
+    let mut offset = 0_usize;
+
+    for chunk in b64.chunks(CHUNK_B64_BYTES) {
+        offset += chunk.len();
+        let is_last = offset == total_len;
+        if !is_last && chunk.contains(&b'=') {
+            return Err(EvidenceError::IntegrityFailed(
+                "malformed base64 in sync delta compressed_jsonl_b64: unexpected padding before end of stream"
+                    .into(),
+            ));
+        }
+        let written = base64::engine::general_purpose::STANDARD
+            .decode_slice(chunk, &mut decode_buf)
+            .map_err(|e| {
+                EvidenceError::IntegrityFailed(format!(
+                    "malformed base64 in sync delta compressed_jsonl_b64: {e}"
+                ))
+            })?;
+        hasher.update(&decode_buf[..written]);
+    }
+
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 fn build_sync_delta_signing_bytes(bundle: &SyncDeltaBundle) -> Result<Vec<u8>, EvidenceError> {
     if bundle.schema != SYNC_BUNDLE_SCHEMA {
         return Err(EvidenceError::IntegrityFailed(format!(
@@ -571,14 +628,8 @@ fn build_sync_delta_signing_bytes(bundle: &SyncDeltaBundle) -> Result<Vec<u8>, E
         )));
     }
 
-    let compressed = base64::engine::general_purpose::STANDARD
-        .decode(bundle.compressed_jsonl_b64.as_bytes())
-        .map_err(|e| {
-            EvidenceError::IntegrityFailed(format!(
-                "malformed base64 in sync delta compressed_jsonl_b64: {e}"
-            ))
-        })?;
-    let compressed_payload_blake3 = blake3_hex(&compressed);
+    let compressed_payload_blake3 =
+        stream_base64_blake3_hex(bundle.compressed_jsonl_b64.as_bytes())?;
 
     let payload = SyncDeltaSealPayload {
         domain: SYNC_DELTA_SIG_DOMAIN_STR,
@@ -666,6 +717,7 @@ mod tests {
     use super::*;
 
     fn sample_finding_with_secret() -> Finding {
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
         Finding {
             finding_key: "f".repeat(64),
             program_id: "hackerone:acme".into(),
@@ -680,8 +732,9 @@ mod tests {
             cve_id: None,
             cvss_vector: Some("CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N".into()),
             cvss_score: Some(6.5),
-            redacted_evidence:
-                "Authorization: Bearer super_secret_token_9999999\nAKIAIOSFODNN7EXAMPLE".into(),
+            redacted_evidence: format!(
+                "Authorization: Bearer super_secret_token_9999999\n{aws_tok}"
+            ),
             oracle_receipt: None,
             duplicate_risk: None,
             first_seen_unix: 1_700_000_000,
@@ -694,6 +747,7 @@ mod tests {
         let sk = generate_signing_key();
         let vk = sk.verifying_key();
         let finding = sample_finding_with_secret();
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
         let artifacts = vec![
             RawEvidenceArtifact {
                 name: "positive_1.txt".into(),
@@ -718,10 +772,7 @@ mod tests {
             .finding
             .redacted_evidence
             .contains("super_secret_token_9999999"));
-        assert!(!bundle
-            .finding
-            .redacted_evidence
-            .contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!bundle.finding.redacted_evidence.contains(&aws_tok));
         assert!(!bundle.artifacts[0]
             .content
             .contains("secret_session_value_123456"));
@@ -1056,11 +1107,12 @@ mod tests {
             banner: "Authorization: Bearer secret_banner_tok_987654\x1b[31m".into(),
         });
         let (clean, count) = redact_finding_for_bundle(&f);
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
         assert!(count >= 2);
         assert!(!clean
             .redacted_evidence
             .contains("super_secret_token_9999999"));
-        assert!(!clean.redacted_evidence.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!clean.redacted_evidence.contains(&aws_tok));
         let banner = &clean.duplicate_risk.expect("dup").banner;
         assert!(!banner.contains("secret_banner_tok_987654"));
         assert!(!banner.contains("\x1b[31m"));
@@ -1241,5 +1293,156 @@ mod tests {
                 ).is_ok());
             }
         }
+
+        #[test]
+        fn proptest_stream_base64_blake3_matches_standard_decode_exactly(
+            payload in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=20_000),
+        ) {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
+            let streamed = stream_base64_blake3_hex(encoded.as_bytes()).expect("stream decode");
+            proptest::prop_assert_eq!(streamed, blake3_hex(&payload));
+        }
+    }
+
+    #[test]
+    fn seal_bundle_scrubs_query_tokens_provider_headers_program_id_and_oracle_receipt() {
+        let sk = generate_signing_key();
+        let vk = sk.verifying_key();
+
+        let q_tok = ["live", "oauth", "query", "token", "999988887777"].join("_");
+        let oai_hdr = ["openai", "header", "live", "secret", "12345678"].join("_");
+        let prog_tok = ["prog", "secret", "query", "token", "555544443333"].join("_");
+        let receipt_tok = ["receipt", "query", "secret", "111122223333"].join("_");
+        let receipt_hdr = ["anthropic", "receipt", "secret", "888877776666"].join("_");
+        let art_tok = ["artifact", "query", "secret", "444433332222"].join("_");
+
+        let receipt = lodestone_core::OracleProofReceipt::from_verified_triplet(
+            lodestone_core::OracleKind::HttpDifferentialReplay,
+            &lodestone_core::ReplayTripletProof {
+                positive_passes: 3,
+                total_positive_attempts: 3,
+                negative_control_rejected: true,
+                scope_allowed: true,
+                evidence_sha256: "a".repeat(64),
+                transcript_blake3: "b".repeat(64),
+                repro_recipe: format!(
+                    "curl -sS -H 'X-Anthropic-API-Key: {receipt_hdr}' 'https://api.acme.test/v1/item?access_token={receipt_tok}'"
+                ),
+            },
+        )
+        .expect("receipt");
+        let original_receipt_id = receipt.receipt_id().to_owned();
+
+        let mut f = sample_finding_with_secret();
+        f.program_id = format!("hackerone:acme?api_key={prog_tok}");
+        f.target_url = format!("https://api.acme.test/v1/profile?access_token={q_tok}");
+        f.redacted_evidence = format!("X-OpenAI-API-Key: {oai_hdr}\nbody ok");
+        f.oracle_receipt = Some(receipt);
+
+        let artifacts = vec![RawEvidenceArtifact {
+            name: "replay.txt".into(),
+            media_type: "text/plain".into(),
+            content: format!("GET /v1?refresh_token={art_tok}\nX-OpenAI-API-Key: {oai_hdr}"),
+        }];
+
+        let bundle = seal_evidence_bundle(&f, &artifacts, &sk).expect("seal");
+        let serialized = serde_json::to_string(&bundle).expect("serialize bundle");
+
+        for secret in [
+            &q_tok,
+            &oai_hdr,
+            &prog_tok,
+            &receipt_tok,
+            &receipt_hdr,
+            &art_tok,
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "secret `{secret}` leaked into sealed EvidenceBundleV1: {serialized}"
+            );
+        }
+
+        // OracleProofReceipt invariants & receipt_id remain valid after repro_recipe scrubbing,
+        // and the single-quoted URL inside repro_recipe is not clobbered.
+        let sealed_receipt = bundle
+            .finding
+            .oracle_receipt
+            .as_ref()
+            .expect("oracle receipt preserved");
+        assert_eq!(sealed_receipt.receipt_id(), original_receipt_id);
+        sealed_receipt
+            .verify_invariants()
+            .expect("receipt invariants still valid");
+        assert!(sealed_receipt
+            .repro_recipe()
+            .contains("'https://api.acme.test/v1/item?access_token=<REDACTED_SECRET>'"));
+
+        verify_evidence_bundle(&bundle, Some(&vk)).expect("sealed bundle verifies cleanly");
+    }
+
+    #[test]
+    fn stream_base64_blake3_matches_standard_decode_across_chunk_boundaries_and_invalid_inputs() {
+        // Valid payloads spanning 0 bytes, single-chunk, exact chunk boundaries, and multi-chunk.
+        for len in [0_usize, 1, 2, 3, 4, 6143, 6144, 6145, 8191, 8192, 8193, 25_000] {
+            let payload: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&payload);
+            let got = stream_base64_blake3_hex(b64.as_bytes()).expect("valid base64");
+            assert_eq!(got, blake3_hex(&payload), "digest mismatch at len={len}");
+        }
+
+        // Invalid inputs MUST all be rejected identically to STANDARD.decode.
+        let mut mid_chunk_pad = "A".repeat(8188);
+        mid_chunk_pad.push_str("AA==");
+        mid_chunk_pad.push_str("AAAA");
+
+        let invalid_cases: Vec<String> = vec![
+            "A".into(),               // len % 4 == 1
+            "AA".into(),              // missing == padding
+            "AAA".into(),             // missing = padding
+            "AB==".into(),            // non-zero trailing padding bits
+            "AA==AAAA".into(),        // mid-stream padding in single chunk
+            "AAA=AAAA".into(),        // mid-stream single pad in single chunk
+            mid_chunk_pad,            // padding at end of non-final 8 KiB chunk
+            "AAAA\nAAAA".into(),      // whitespace rejected
+            "!!!not-base64!!!".into(),
+        ];
+        for bad in invalid_cases {
+            assert!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(bad.as_bytes())
+                    .is_err(),
+                "test precondition: STANDARD.decode should reject `{bad}`"
+            );
+            assert!(
+                stream_base64_blake3_hex(bad.as_bytes()).is_err(),
+                "stream_base64_blake3_hex must reject invalid base64 `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_finding_for_bundle_scrubs_secrets_and_ansi_inside_finding_key() {
+        let sk = generate_signing_key();
+        let vk = sk.verifying_key();
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let key_tok = ["live", "finding", "key", "secret", "12345678"].join("_");
+
+        let mut f = sample_finding_with_secret();
+        f.finding_key = format!(
+            "fk-\x1b[31m{aws_tok}-?access_token={key_tok}"
+        );
+
+        let (redacted, hits) = redact_finding_for_bundle(&f);
+        assert!(hits >= 1);
+        assert!(!redacted.finding_key.contains(&aws_tok));
+        assert!(!redacted.finding_key.contains(&key_tok));
+        assert!(!redacted.finding_key.contains("\x1b[31m"));
+
+        let bundle = seal_evidence_bundle(&f, &[], &sk).expect("seal");
+        assert_eq!(bundle.finding_key, bundle.finding.finding_key);
+        assert!(!bundle.finding_key.contains(&aws_tok));
+        assert!(!bundle.finding_key.contains(&key_tok));
+        assert!(!bundle.finding_key.contains("\x1b[31m"));
+        verify_evidence_bundle(&bundle, Some(&vk)).expect("sealed bundle verifies cleanly");
     }
 }

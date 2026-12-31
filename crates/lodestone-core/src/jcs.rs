@@ -376,7 +376,14 @@ impl<'a> Serializer for JcsSerializer<'a> {
     }
 
     fn serialize_i128(self, v: i128) -> Result<(), Self::Error> {
-        let _ = write!(self.out, "{v}");
+        let Ok(v64) = i64::try_from(v) else {
+            return Err(JcsSerError(format!(
+                "i128 value {v} outside RFC 8785 / JSON idempotent i64 range ({}..={})",
+                i64::MIN,
+                i64::MAX
+            )));
+        };
+        let _ = write!(self.out, "{v64}");
         Ok(())
     }
 
@@ -401,7 +408,13 @@ impl<'a> Serializer for JcsSerializer<'a> {
     }
 
     fn serialize_u128(self, v: u128) -> Result<(), Self::Error> {
-        let _ = write!(self.out, "{v}");
+        let Ok(v64) = u64::try_from(v) else {
+            return Err(JcsSerError(format!(
+                "u128 value {v} outside RFC 8785 / JSON idempotent u64 range (0..={})",
+                u64::MAX
+            )));
+        };
+        let _ = write!(self.out, "{v64}");
         Ok(())
     }
 
@@ -685,18 +698,25 @@ struct JcsObjectSerializer<'a> {
 }
 
 impl JcsObjectSerializer<'_> {
-    fn finish_object(mut self) {
-        if self.entries.len() > 1 {
+    fn finish_object(&mut self) -> Result<(), JcsSerError> {
+        let mut entries = std::mem::take(&mut self.entries);
+        if entries.len() > 1 {
             if self.needs_utf16 {
-                self.entries
-                    .sort_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
+                entries.sort_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
             } else {
-                self.entries
-                    .sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
+                entries.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
+            }
+            for pair in entries.windows(2) {
+                if pair[0].0 == pair[1].0 {
+                    return Err(JcsSerError(format!(
+                        "duplicate JSON object key `{}` in RFC 8785 JCS",
+                        pair[0].0
+                    )));
+                }
             }
         }
         self.out.push('{');
-        for (idx, (k, v)) in self.entries.into_iter().enumerate() {
+        for (idx, (k, v)) in entries.into_iter().enumerate() {
             if idx > 0 {
                 self.out.push(',');
             }
@@ -705,6 +725,7 @@ impl JcsObjectSerializer<'_> {
             self.out.push_str(&v);
         }
         self.out.push('}');
+        Ok(())
     }
 }
 
@@ -736,9 +757,8 @@ impl SerializeMap for JcsObjectSerializer<'_> {
         Ok(())
     }
 
-    fn end(self) -> Result<(), Self::Error> {
-        self.finish_object();
-        Ok(())
+    fn end(mut self) -> Result<(), Self::Error> {
+        self.finish_object()
     }
 }
 
@@ -764,9 +784,8 @@ impl SerializeStruct for JcsObjectSerializer<'_> {
         Ok(())
     }
 
-    fn end(self) -> Result<(), Self::Error> {
-        self.finish_object();
-        Ok(())
+    fn end(mut self) -> Result<(), Self::Error> {
+        self.finish_object()
     }
 }
 
@@ -786,28 +805,9 @@ impl SerializeStructVariant for JcsStructVariantSerializer<'_> {
         SerializeStruct::serialize_field(&mut self.inner, key, value)
     }
 
-    fn end(self) -> Result<(), Self::Error> {
-        let out = self.inner.out;
-        let entries = self.inner.entries;
-        let needs_utf16 = self.inner.needs_utf16;
-        let mut sorted = entries;
-        if sorted.len() > 1 {
-            if needs_utf16 {
-                sorted.sort_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
-            } else {
-                sorted.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
-            }
-        }
-        out.push('{');
-        for (idx, (k, v)) in sorted.into_iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            write_jcs_string(&k, out);
-            out.push(':');
-            out.push_str(&v);
-        }
-        out.push_str("}}");
+    fn end(mut self) -> Result<(), Self::Error> {
+        self.inner.finish_object()?;
+        self.inner.out.push('}');
         Ok(())
     }
 }
@@ -1495,5 +1495,187 @@ mod tests {
             let parsed = parse_rfc3339_to_unix_secs(&formatted).expect("roundtrip");
             prop_assert_eq!(parsed, ts);
         }
+    }
+
+    struct RawBytes<'a>(&'a [u8]);
+    impl Serialize for RawBytes<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(self.0)
+        }
+    }
+
+    struct CustomDupKeyMap;
+    impl Serialize for CustomDupKeyMap {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut m = serializer.serialize_map(Some(2))?;
+            m.serialize_entry("dup", &1_u8)?;
+            m.serialize_entry("dup", &2_u8)?;
+            m.end()
+        }
+    }
+
+    struct CustomValueBeforeKeyMap;
+    impl Serialize for CustomValueBeforeKeyMap {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut m = serializer.serialize_map(Some(1))?;
+            m.serialize_value(&1_u8)?;
+            m.end()
+        }
+    }
+
+    struct SingleEntryMap<K: Serialize>(K);
+    impl<K: Serialize> Serialize for SingleEntryMap<K> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut m = serializer.serialize_map(Some(1))?;
+            m.serialize_entry(&self.0, &1_u8)?;
+            m.end()
+        }
+    }
+
+    #[derive(Serialize)]
+    struct UnitS;
+    #[derive(Serialize)]
+    struct NewtypeS(i16);
+    #[derive(Serialize)]
+    struct TupleS(i8, u8);
+    #[derive(Serialize)]
+    struct FlatInner {
+        a: u8,
+    }
+    #[derive(Serialize)]
+    struct FlatOuter {
+        a: u8,
+        #[serde(flatten)]
+        inner: FlatInner,
+    }
+    #[derive(Serialize)]
+    enum AllVariants {
+        Unit,
+        Newtype(u16),
+        Tuple(i32, u32),
+        Struct { z: u8, a: i64 },
+    }
+    #[derive(Serialize)]
+    struct FailingSer;
+    struct ErrOnSerialize;
+    impl Serialize for ErrOnSerialize {
+        fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(ser::Error::custom("intentional_custom_err"))
+        }
+    }
+
+    #[test]
+    fn jcs_rejects_large_128_bit_integers_and_duplicate_keys() {
+        let max_ok_u = u128::from(u64::MAX);
+        let max_ok_i = i128::from(i64::MAX);
+        let min_ok_i = i128::from(i64::MIN);
+        let s_u = to_jcs_string(&max_ok_u).expect("u64::MAX as u128 ok");
+        let s_i = to_jcs_string(&max_ok_i).expect("i64::MAX as i128 ok");
+        let s_min = to_jcs_string(&min_ok_i).expect("i64::MIN as i128 ok");
+        assert_eq!(s_u, u64::MAX.to_string());
+        assert_eq!(s_i, i64::MAX.to_string());
+        assert_eq!(s_min, i64::MIN.to_string());
+
+        // Strict idempotence with `canonicalize_json_value(serde_json::from_str(...))`.
+        for s in [&s_u, &s_i, &s_min] {
+            let parsed: Value = serde_json::from_str(s).expect("json");
+            assert_eq!(canonicalize_json_value(&parsed).expect("jcs"), *s);
+        }
+
+        // `#320 #18`: Anything outside `0..=u64::MAX` / `i64::MIN..=i64::MAX` fails closed.
+        assert!(to_jcs_string(&(u128::from(u64::MAX) + 1)).is_err());
+        assert!(to_jcs_string(&100_000_000_000_000_000_001_u128).is_err());
+        assert!(to_jcs_string(&u128::MAX).is_err());
+        assert!(to_jcs_string(&(i128::from(i64::MAX) + 1)).is_err());
+        assert!(to_jcs_string(&(i128::from(i64::MIN) - 1)).is_err());
+        assert!(to_jcs_string(&-100_000_000_000_000_000_001_i128).is_err());
+        assert!(to_jcs_string(&i128::MIN).is_err());
+
+        // Duplicate keys rejected on both maps and flattened structs.
+        assert!(to_jcs_string(&CustomDupKeyMap).is_err());
+        let flat = FlatOuter {
+            a: 1,
+            inner: FlatInner { a: 2 },
+        };
+        assert!(to_jcs_string(&flat).is_err());
+        assert!(to_jcs_string(&CustomValueBeforeKeyMap).is_err());
+    }
+
+    #[test]
+    fn jcs_covers_bytes_variants_tuples_primitives_map_keys_and_errors() {
+        let _ = FailingSer;
+        assert_eq!(to_jcs_string(&RawBytes(&[1, 2, 255])).expect("bytes"), "[1,2,255]");
+        assert_eq!(to_jcs_string(&'é').expect("char"), "\"é\"");
+        assert_eq!(to_jcs_string(&()).expect("unit"), "null");
+        assert_eq!(to_jcs_string(&UnitS).expect("unit struct"), "null");
+        assert_eq!(to_jcs_string(&NewtypeS(-7)).expect("newtype struct"), "-7");
+        assert_eq!(to_jcs_string(&TupleS(-1, 2)).expect("tuple struct"), "[-1,2]");
+        assert_eq!(to_jcs_string(&(true, false, Option::<u8>::None, Some(9_u64))).expect("tuple"), "[true,false,null,9]");
+        assert_eq!(to_jcs_string(&AllVariants::Unit).expect("unit var"), "\"Unit\"");
+        assert_eq!(to_jcs_string(&AllVariants::Newtype(42)).expect("newtype var"), "{\"Newtype\":42}");
+        assert_eq!(to_jcs_string(&AllVariants::Tuple(-3, 4)).expect("tuple var"), "{\"Tuple\":[-3,4]}");
+        assert_eq!(
+            to_jcs_string(&AllVariants::Struct { z: 1, a: -9 }).expect("struct var"),
+            "{\"Struct\":{\"a\":-9,\"z\":1}}"
+        );
+
+        // Error formatting via `ser::Error::custom`.
+        let err = to_jcs_string(&ErrOnSerialize).expect_err("custom err");
+        assert!(err.to_string().contains("intentional_custom_err"));
+        let jerr = JcsSerError("sample".into());
+        assert_eq!(format!("{jerr}"), "sample");
+
+        // All accepted JcsKeySerializer map key types.
+        assert_eq!(to_jcs_string(&SingleEntryMap(true)).expect("bool key"), "{\"true\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(false)).expect("bool key"), "{\"false\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(-1_i8)).expect("i8 key"), "{\"-1\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(-2_i16)).expect("i16 key"), "{\"-2\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(-3_i32)).expect("i32 key"), "{\"-3\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(-4_i64)).expect("i64 key"), "{\"-4\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(-5_i128)).expect("i128 key"), "{\"-5\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(1_u8)).expect("u8 key"), "{\"1\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(2_u16)).expect("u16 key"), "{\"2\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(3_u32)).expect("u32 key"), "{\"3\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(4_u64)).expect("u64 key"), "{\"4\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(5_u128)).expect("u128 key"), "{\"5\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap('k')).expect("char key"), "{\"k\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(Some("ok"))).expect("some key"), "{\"ok\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(AllVariants::Unit)).expect("enum unit key"), "{\"Unit\":1}");
+        assert_eq!(to_jcs_string(&SingleEntryMap(NewtypeS(11))).expect("newtype key"), "{\"11\":1}");
+
+        // All rejected JcsKeySerializer map key types.
+        assert!(to_jcs_string(&SingleEntryMap(1.5_f32)).is_err());
+        assert!(to_jcs_string(&SingleEntryMap(1.5_f64)).is_err());
+        assert!(to_jcs_string(&SingleEntryMap(RawBytes(b"k"))).is_err());
+        assert!(to_jcs_string(&SingleEntryMap(Option::<String>::None)).is_err());
+        assert!(to_jcs_string(&SingleEntryMap(())).is_err());
+        assert!(to_jcs_string(&SingleEntryMap(UnitS)).is_err());
+        assert!(to_jcs_string(&SingleEntryMap(AllVariants::Newtype(1))).is_err());
+        assert!(to_jcs_string(&SingleEntryMap(vec![1_u8])).is_err());
+        assert!(to_jcs_string(&SingleEntryMap((1_u8, 2_u8))).is_err());
+        assert!(to_jcs_string(&SingleEntryMap(TupleS(1, 2))).is_err());
+        assert!(to_jcs_string(&SingleEntryMap(AllVariants::Tuple(1, 2))).is_err());
+        assert!(to_jcs_string(&SingleEntryMap(BTreeMap::from([("x", 1_u8)]))).is_err());
+        assert!(to_jcs_string(&SingleEntryMap(FlatInner { a: 1 })).is_err());
+        assert!(to_jcs_string(&SingleEntryMap(AllVariants::Struct { z: 1, a: 2 })).is_err());
+
+        // Object depth limit in canonicalize_json_value + large integer/float Value handling.
+        let mut deep_obj = Value::Null;
+        for _ in 0..=MAX_JCS_DEPTH {
+            let mut m = serde_json::Map::new();
+            m.insert("k".into(), deep_obj);
+            deep_obj = Value::Object(m);
+        }
+        assert!(canonicalize_json_value(&deep_obj).is_err());
+        assert!(canonicalize_json_value(&serde_json::json!(1e25_f64)).is_ok());
+
+        // Utility helpers: now_unix_secs, blake3_prefix_u64, negative timestamps & days_in_month.
+        assert!(now_unix_secs() > 0);
+        assert_ne!(blake3_prefix_u64(b"a"), blake3_prefix_u64(b"b"));
+        assert_eq!(format_unix_rfc3339(-86_400), "1969-12-31T00:00:00Z");
+        assert!(parse_rfc3339_to_unix_secs("1969-12-31T00:00:00Z").is_ok());
+        assert!(parse_rfc3339_to_unix_secs("2026-04-31T00:00:00Z").is_err());
+        assert!(parse_rfc3339_to_unix_secs("2026-01-01T00:00:00+00:60").is_err());
+        assert!(parse_rfc3339_to_unix_secs("2026-ab-01T00:00:00Z").is_err());
     }
 }

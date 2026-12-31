@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use lodestone_core::{
     build_feed_http_client, nonce_fence_untrusted, read_http_body_bounded, ActionVector32, AiError,
-    Declassified, FeatureVector160, FeedHttpClient, VennAbersInterval,
+    CoreError, Declassified, FeatureVector160, FeedHttpClient, ScopeDenyReason, SinkDecision,
+    SinkKind, VennAbersInterval,
 };
 use parking_lot::RwLock;
-use reqwest::Method;
+use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::VennAbersCalibrator;
@@ -36,19 +37,32 @@ pub fn normalized_shannon_entropy(probs: &[f64]) -> f64 {
     if k <= 1 {
         return 0.0;
     }
-    let clean: Vec<f64> = probs
+    let max_val = probs
         .iter()
-        .map(|&p| if p.is_finite() && p > 1e-12 { p } else { 0.0 })
-        .collect();
-    let sum: f64 = clean.iter().sum();
-    if sum <= 1e-12 {
+        .copied()
+        .filter(|p| p.is_finite() && *p > 1e-12)
+        .fold(0.0_f64, f64::max);
+    if !max_val.is_finite() || max_val <= 1e-12 {
         return 1.0;
     }
+    let inv_max = max_val.recip();
+    let mut sum = 0.0_f64;
+    for &p in probs {
+        if p.is_finite() && p > 1e-12 {
+            sum += p * inv_max;
+        }
+    }
+    if !sum.is_finite() || sum <= 1e-12 {
+        return 1.0;
+    }
+    let inv_sum = sum.recip();
     let mut h = 0.0_f64;
-    for p_raw in clean {
-        let p = p_raw / sum;
-        if p > 1e-12 && p < 1.0 - 1e-15 {
-            h -= p * p.ln();
+    for &p_raw in probs {
+        if p_raw.is_finite() && p_raw > 1e-12 {
+            let p = (p_raw * inv_max) * inv_sum;
+            if p > 1e-12 && p < 1.0 - 1e-15 {
+                h -= p * p.ln();
+            }
         }
     }
     let denom = (k as f64).ln();
@@ -296,7 +310,8 @@ impl SystemOneDecider for NativeJepaLayaDecider {
             .severity_probs
             .iter()
             .map(|&p| {
-                (f64::from(w_jepa) * f64::from(p) + f64::from(1.0 - w_jepa) * 0.2).clamp(0.0, 1.0)
+                let pf = if p.is_finite() { f64::from(p) } else { 0.2 };
+                (f64::from(w_jepa) * pf + f64::from(1.0 - w_jepa) * 0.2).clamp(0.0, 1.0)
             })
             .collect();
         let expected_0_4: f64 = probs
@@ -304,9 +319,18 @@ impl SystemOneDecider for NativeJepaLayaDecider {
             .enumerate()
             .map(|(idx, &p)| idx as f64 * p)
             .sum();
-        let scaled = ((expected_0_4 / 4.0) * max_l) as f32;
+        let scaled = if expected_0_4.is_finite() {
+            ((expected_0_4 / 4.0) * max_l).clamp(0.0, max_l) as f32
+        } else {
+            0.0
+        };
         let h_norm = normalized_shannon_entropy(&probs);
-        let confidence = probs.iter().copied().fold(0.0_f64, f64::max);
+        let confidence = probs
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(0.0_f64, f64::max)
+            .clamp(0.0, 1.0);
 
         Ok(CalibratedDecision {
             value: scaled,
@@ -364,13 +388,39 @@ impl HttpLayaSystemOneDecider {
     /// Constructs a loopback-pinned Tier-1.5 Laya client for `base_url` (e.g. `"http://127.0.0.1:8085"`).
     ///
     /// # Errors
-    /// Returns [`AiError::BackendUnavailable`] if `base_url` is not a valid loopback HTTP URL.
+    /// Returns [`AiError::BackendUnavailable`] if `base_url` is not a valid loopback HTTP URL
+    /// or contains query/fragment/userinfo/control bytes.
     pub fn new(base_url: impl Into<String>, timeout: Duration) -> Result<Self, AiError> {
-        let trimmed = base_url.into().trim_end_matches('/').to_owned();
-        let endpoint_url = if trimmed.ends_with("/v1/systemone") {
-            trimmed
+        let raw = base_url.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return Err(AiError::BackendUnavailable(
+                "Laya base_url must not be empty or contain query, fragment, or control/whitespace bytes"
+                    .into(),
+            ));
+        }
+        let parsed = Url::parse(trimmed)
+            .map_err(|e| AiError::BackendUnavailable(format!("invalid Laya base_url: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || parsed.host_str().is_none()
+        {
+            return Err(AiError::BackendUnavailable(
+                "Laya base_url failed scheme/userinfo/query/fragment hygiene validation".into(),
+            ));
+        }
+        let base = trimmed.trim_end_matches('/').to_owned();
+        let endpoint_url = if base.ends_with("/v1/systemone") {
+            base
         } else {
-            format!("{trimmed}/v1/systemone")
+            format!("{base}/v1/systemone")
         };
         let client = build_feed_http_client(
             ["127.0.0.1", "localhost", "::1"],
@@ -427,13 +477,40 @@ impl HttpLayaSystemOneDecider {
                 "Laya probabilities empty or non-finite".into(),
             ));
         }
+        let sum: f64 = parsed.probabilities.iter().sum();
+        if !sum.is_finite() || sum <= 1e-12 {
+            return Err(AiError::SchemaViolation(
+                "Laya probabilities sum is non-finite or zero".into(),
+            ));
+        }
+        if parsed.score.is_some_and(|s| !s.is_finite()) {
+            return Err(AiError::SchemaViolation(
+                "Laya score must be finite when present".into(),
+            ));
+        }
         Ok(parsed)
     }
 
-    fn fenced_state(ctx: &DecisionContext) -> String {
+    fn fenced_state(ctx: &DecisionContext) -> Result<String, AiError> {
         match &ctx.declassified_text {
-            Some(decl) => nonce_fence_untrusted(decl).1,
-            None => format!("stage={} ev_pctl={:.3}", ctx.stage_idx, ctx.ev_percentile),
+            Some(decl) => {
+                if let SinkDecision::Deny { reason, .. } =
+                    decl.label().evaluate_sink(SinkKind::Tier2LlmPrompt)
+                {
+                    return Err(AiError::Core(CoreError::ScopeDenied(
+                        ScopeDenyReason::PolicyDisallowed { detail: reason },
+                    )));
+                }
+                Ok(nonce_fence_untrusted(decl).1)
+            }
+            None => {
+                let ev_pctl = if ctx.ev_percentile.is_finite() {
+                    ctx.ev_percentile.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                Ok(format!("stage={} ev_pctl={ev_pctl:.3}", ctx.stage_idx))
+            }
         }
     }
 }
@@ -448,7 +525,7 @@ impl SystemOneDecider for HttpLayaSystemOneDecider {
         let t0 = Instant::now();
         let req = LayaSystemOneRequest {
             primitive: "noul",
-            state: Self::fenced_state(ctx),
+            state: Self::fenced_state(ctx)?,
             predicate: Some(predicate.to_owned()),
             options: None,
             max_level: None,
@@ -490,7 +567,7 @@ impl SystemOneDecider for HttpLayaSystemOneDecider {
         let t0 = Instant::now();
         let req = LayaSystemOneRequest {
             primitive: "choice",
-            state: Self::fenced_state(ctx),
+            state: Self::fenced_state(ctx)?,
             predicate: None,
             options: Some(options.iter().map(|s| (*s).to_owned()).collect()),
             max_level: None,
@@ -537,7 +614,7 @@ impl SystemOneDecider for HttpLayaSystemOneDecider {
         let t0 = Instant::now();
         let req = LayaSystemOneRequest {
             primitive: "score",
-            state: Self::fenced_state(ctx),
+            state: Self::fenced_state(ctx)?,
             predicate: None,
             options: None,
             max_level: Some(max_level),
@@ -644,6 +721,29 @@ mod tests {
 
         let s = decider.decide_score(&ctx, 4).await.expect("score");
         assert!((0.0..=4.0).contains(&s.value));
+
+        // #320 #27: Non-finite FeatureVector160 inputs never leak NaN into decide_bool/choice/score!
+        let nan_ctx = DecisionContext {
+            state: FeatureVector160([f32::NAN; 160]),
+            next_state: Some(FeatureVector160([f32::INFINITY; 160])),
+            action: Some(ActionVector32([f32::NEG_INFINITY; 32])),
+            stage_idx: 4,
+            declassified_text: None,
+            ev_percentile: f64::NAN,
+        };
+        let b_nan = decider
+            .decide_bool(&nan_ctx, "is_high_value_anomaly")
+            .await
+            .expect("nan bool");
+        assert!(b_nan.confidence.is_finite() && b_nan.entropy_norm.is_finite());
+        let c_nan = decider
+            .decide_choice(&nan_ctx, &["skip", "crawl_js"])
+            .await
+            .expect("nan choice");
+        assert!(c_nan.confidence.is_finite() && c_nan.entropy_norm.is_finite());
+        let s_nan = decider.decide_score(&nan_ctx, 4).await.expect("nan score");
+        assert!(s_nan.value.is_finite() && (0.0..=4.0).contains(&s_nan.value));
+        assert!(s_nan.confidence.is_finite() && s_nan.entropy_norm.is_finite());
     }
 
     #[tokio::test]
@@ -776,6 +876,133 @@ mod tests {
         .expect("huge client");
         assert!(matches!(
             huge_dec.decide_bool(&ctx, "anom").await,
+            Err(AiError::SchemaViolation(_))
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn system_one_hardening_overflow_fides_url_query_and_degenerate_probs() {
+        use axum::{routing::post, Json, Router};
+        use lodestone_core::{Confidentiality, Untrusted};
+        use tokio::net::TcpListener;
+
+        // #273 #33: normalized_shannon_entropy must NOT overflow [1e308, 1e308] to 0.0!
+        let h_huge = normalized_shannon_entropy(&[1e308, 1e308]);
+        assert!((h_huge - 1.0).abs() < 1e-9, "got {h_huge}");
+        let h_all_zero = normalized_shannon_entropy(&[0.0, 0.0, 0.0]);
+        assert!((h_all_zero - 1.0).abs() < 1e-9);
+
+        // #273 #33: HttpLayaSystemOneDecider rejects query/fragment/userinfo URLs.
+        assert!(HttpLayaSystemOneDecider::new(
+            "http://127.0.0.1:8085?foo=bar",
+            Duration::from_secs(2)
+        )
+        .is_err());
+        assert!(HttpLayaSystemOneDecider::new(
+            "http://127.0.0.1:8085#frag",
+            Duration::from_secs(2)
+        )
+        .is_err());
+        assert!(HttpLayaSystemOneDecider::new(
+            "http://user:pass@127.0.0.1:8085",
+            Duration::from_secs(2)
+        )
+        .is_err());
+
+        // #273 #10: FIDES Confidentiality::Restricted fails closed in HttpLayaSystemOneDecider::fenced_state!
+        let restricted = Untrusted::with_confidentiality(
+            "restricted secret".to_owned(),
+            Confidentiality::Restricted,
+            "http:vault",
+            1_700_000_000,
+        )
+        .declassify_with(|s| s);
+        let ctx_restricted = DecisionContext {
+            state: FeatureVector160::default(),
+            next_state: None,
+            action: None,
+            stage_idx: 2,
+            declassified_text: Some(restricted),
+            ev_percentile: f64::NAN,
+        };
+        let laya = HttpLayaSystemOneDecider::new("http://127.0.0.1:8085", Duration::from_secs(2))
+            .expect("valid loopback url");
+        assert!(matches!(
+            laya.decide_bool(&ctx_restricted, "is_anom").await,
+            Err(AiError::Core(_))
+        ));
+        assert!(matches!(
+            laya.decide_choice(&ctx_restricted, &["a", "b"]).await,
+            Err(AiError::Core(_))
+        ));
+        assert!(matches!(
+            laya.decide_score(&ctx_restricted, 4).await,
+            Err(AiError::Core(_))
+        ));
+
+        // #273 #33: HttpLayaSystemOneDecider rejects [0.0, 0.0] and [1e308, 1e308] overflow responses.
+        let app = Router::new()
+            .route(
+                "/zeros/v1/systemone",
+                post(|| async { Json(serde_json::json!({ "probabilities": [0.0, 0.0] })) }),
+            )
+            .route(
+                "/overflow/v1/systemone",
+                post(|| async { Json(serde_json::json!({ "probabilities": [1e308, 1e308] })) }),
+            )
+            .route(
+                "/wronglen/v1/systemone",
+                post(|| async { Json(serde_json::json!({ "probabilities": [0.2, 0.3, 0.5] })) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ok_text = Untrusted::new("safe body".to_owned(), "http:ok", 1_700_000_000)
+            .declassify_with(|s| s);
+        let ctx_ok = DecisionContext {
+            state: FeatureVector160::default(),
+            next_state: None,
+            action: None,
+            stage_idx: 2,
+            declassified_text: Some(ok_text),
+            ev_percentile: 0.5,
+        };
+        let z_dec = HttpLayaSystemOneDecider::new(
+            format!("http://127.0.0.1:{}/zeros", addr.port()),
+            Duration::from_secs(2),
+        )
+        .expect("zeros");
+        assert!(matches!(
+            z_dec.decide_bool(&ctx_ok, "anom").await,
+            Err(AiError::SchemaViolation(_))
+        ));
+
+        let o_dec = HttpLayaSystemOneDecider::new(
+            format!("http://127.0.0.1:{}/overflow", addr.port()),
+            Duration::from_secs(2),
+        )
+        .expect("overflow");
+        assert!(matches!(
+            o_dec.decide_bool(&ctx_ok, "anom").await,
+            Err(AiError::SchemaViolation(_))
+        ));
+
+        let w_dec = HttpLayaSystemOneDecider::new(
+            format!("http://127.0.0.1:{}/wronglen", addr.port()),
+            Duration::from_secs(2),
+        )
+        .expect("wronglen");
+        assert!(matches!(
+            w_dec.decide_bool(&ctx_ok, "anom").await,
+            Err(AiError::SchemaViolation(_))
+        ));
+        assert!(matches!(
+            w_dec.decide_choice(&ctx_ok, &["a", "b"]).await,
             Err(AiError::SchemaViolation(_))
         ));
 

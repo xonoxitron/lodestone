@@ -29,8 +29,8 @@ Pre-validated profiles live under [`deploy/`](../deploy/). Override at runtime w
 
 | Component | Budgeted Ceiling | Measured Release Footprint |
 | :--- | :---: | :---: |
-| LODESTONE Tier 0 + Tier 1 + 6 SOTA Frontiers (`LeJEPA` + `MPC` + `Bandit` + `Whittle` + `CRC`) | `<= 50 MiB` | **`10.02 MiB` host steady RSS** (`7.64 MiB` `daemon` / `24.91 MiB` full `demo` kernel `memory.peak` in hardened `118.01 MiB` `2 GB` Docker container) |
-| SQLite WAL Writer + 2 Read-Only Connections (`cache_size=-4000`, `mmap=0`) | `<= 32 MiB` | Bounded page cache + `> 32 MiB` `TRUNCATE` |
+| LODESTONE Tier 0 + Tier 1 + 6 SOTA Frontiers (`LeJEPA` + `MPC` + `Bandit` + `Whittle` + `CRC`) | `<= 50 MiB` | **`10.06 MiB` host steady RSS** (`4.71 MiB` `doctor` / `7.71 MiB` `daemon` / `9.47 MiB` `ui+tui` / `11.42 MiB` `bench` / `12.74 MiB` full `demo` kernel `memory.peak` in hardened `120.53 MiB` `2 GB` Docker container) |
+| SQLite WAL Writer + 2 Read-Only Connections (`cache_size=-4000`, `mmap=0`, `wal_autocheckpoint=4096`) | `<= 32 MiB` | `16.09 MiB` under 4-writer storm (`55.2x` smaller than `887.50 MiB`) · `62/62` EQP clean |
 | Active Child Subprocess (`GOMEMLIMIT=700MiB`, `GOGC=50`, `1 MiB` line cap) | `<= 768 MiB` | Hard-capped by Go soft GC + watchdog |
 | In-Memory Chaos Streaming Buffer (`max_chaos_zip_bytes = 25 MiB`) | `<= 96 MiB` | Zero `.zip` disk retention |
 | Linux Page Cache + Safety Headroom (`75%`/`85%`/`92%` watchdog tiers) | `~1,100 MiB` | Preempts lowest-EV child before kernel OOM |

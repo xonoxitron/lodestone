@@ -31,13 +31,19 @@
 //! $M_{\text{whittle}} = 1 + 2 \frac{W}{W + W_{\text{scale}}} \in [1.0, 3.0]$
 //! into a bounded proactive re-monitoring urgency multiplier (`O(1)`, `< 50 ns`/asset, 0 `NaN`/`Inf`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
 use lodestone_core::AssetKind;
 
 use crate::ev::{sanitize_nonneg, sanitize_pos, sanitize_range};
+
+/// Maximum number of tracked per-asset collapsing-bandit states in [`WhittleRescanIndex`].
+pub const MAX_WHITTLE_ASSETS: usize = 16_384;
+
+/// Maximum number of tracked `(program_id, AssetKind)` transition pools in [`WhittleRescanIndex`].
+pub const MAX_WHITTLE_CLASSES: usize = 16_384;
 
 /// Coarse asset-kind discriminant matching every variant of [`lodestone_core::AssetKind`].
 ///
@@ -307,13 +313,23 @@ pub struct WhittleSnapshot {
 ///
 /// Tracks conjugate Beta drift transition counts per `(program_id, AssetKind)` and compact
 /// per-asset observation states, computing exact Mate et al. (NeurIPS 2020) Whittle indices
-/// in `O(1)` time (`< 50 ns`/asset).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// in `O(1)` time (`< 50 ns`/asset). Enforces bounded FIFO caps (`16_384`) on both maps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "WhittleSnapshot", into = "WhittleSnapshot")]
 pub struct WhittleRescanIndex {
     config: WhittleConfig,
     classes: BTreeMap<WhittleArmClassKey, BetaTransitionCounts>,
     assets: BTreeMap<String, WhittleAssetState>,
+    class_order: VecDeque<WhittleArmClassKey>,
+    asset_order: VecDeque<String>,
+}
+
+impl PartialEq for WhittleRescanIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config
+            && self.classes == other.classes
+            && self.assets == other.assets
+    }
 }
 
 impl Default for WhittleRescanIndex {
@@ -342,13 +358,59 @@ impl WhittleRescanIndex {
             config,
             classes: BTreeMap::new(),
             assets: BTreeMap::new(),
+            class_order: VecDeque::new(),
+            asset_order: VecDeque::new(),
         }
+    }
+
+    fn ensure_class_capacity(&mut self, key: &WhittleArmClassKey) {
+        if self.classes.contains_key(key) {
+            return;
+        }
+        while self.classes.len() >= MAX_WHITTLE_CLASSES {
+            if let Some(old) = self.class_order.pop_front() {
+                self.classes.remove(&old);
+            } else if let Some(first) = self.classes.keys().next().cloned() {
+                self.classes.remove(&first);
+            } else {
+                break;
+            }
+        }
+        self.class_order.push_back(key.clone());
+    }
+
+    fn insert_new_asset(&mut self, asset_id: String, state: WhittleAssetState) {
+        if !self.assets.contains_key(&asset_id) {
+            while self.assets.len() >= MAX_WHITTLE_ASSETS {
+                if let Some(old) = self.asset_order.pop_front() {
+                    self.assets.remove(&old);
+                } else if let Some(first) = self.assets.keys().next().cloned() {
+                    self.assets.remove(&first);
+                } else {
+                    break;
+                }
+            }
+            self.asset_order.push_back(asset_id.clone());
+        }
+        self.assets.insert(asset_id, state);
     }
 
     /// Returns a shared reference to the active [`WhittleConfig`].
     #[must_use]
     pub const fn config(&self) -> &WhittleConfig {
         &self.config
+    }
+
+    /// Returns the number of tracked per-asset states.
+    #[must_use]
+    pub fn tracked_asset_count(&self) -> usize {
+        self.assets.len()
+    }
+
+    /// Returns the number of tracked `(program_id, AssetKind)` transition classes.
+    #[must_use]
+    pub fn tracked_class_count(&self) -> usize {
+        self.classes.len()
     }
 
     /// Returns the learned conjugate Beta transition counts for `key`, or the configured prior.
@@ -373,6 +435,7 @@ impl WhittleRescanIndex {
         prev_drifted: bool,
         now_drifted: bool,
     ) {
+        self.ensure_class_capacity(class_key);
         let counts = self
             .classes
             .entry(class_key.clone())
@@ -392,24 +455,30 @@ impl WhittleRescanIndex {
         let window_secs = sanitize_pos(self.config.window_secs, 3600.0).clamp(1.0, 86_400.0 * 30.0);
 
         if let Some(prev) = self.assets.get_mut(asset_id) {
-            if now_unix >= prev.last_probed_unix {
+            let transition_update = if now_unix >= prev.last_probed_unix {
                 let dt_secs = now_unix.saturating_sub(prev.last_probed_unix) as f64;
                 let dt_windows = (dt_secs / window_secs).max(1.0);
                 let prev_drifted = prev.last_belief >= 0.5;
+                prev.last_probed_unix = now_unix;
+                prev.last_belief = if drifted { 1.0 } else { 0.0 };
+                Some((prev_drifted, dt_windows))
+            } else {
+                None
+            };
+            prev.observations = prev.observations.saturating_add(1);
+            if drifted {
+                prev.drift_events = prev.drift_events.saturating_add(1);
+            }
+            if let Some((prev_drifted, dt_windows)) = transition_update {
+                self.ensure_class_capacity(class_key);
                 let counts = self
                     .classes
                     .entry(class_key.clone())
                     .or_insert(self.config.default_prior);
                 counts.update_multi_window(prev_drifted, drifted, dt_windows);
-                prev.last_probed_unix = now_unix;
-            }
-            prev.last_belief = if drifted { 1.0 } else { 0.0 };
-            prev.observations = prev.observations.saturating_add(1);
-            if drifted {
-                prev.drift_events = prev.drift_events.saturating_add(1);
             }
         } else {
-            self.assets.insert(
+            self.insert_new_asset(
                 asset_id.to_string(),
                 WhittleAssetState::new(drifted, now_unix),
             );
@@ -425,7 +494,7 @@ impl WhittleRescanIndex {
                 state.last_probed_unix = now_unix;
             }
         } else {
-            self.assets.insert(
+            self.insert_new_asset(
                 asset_id.to_string(),
                 WhittleAssetState::new(false, now_unix),
             );
@@ -516,7 +585,7 @@ impl WhittleRescanIndex {
                 let w = if dt <= 1.0 {
                     b
                 } else if dt > 100_000.0 {
-                    (stationary_belief / (1.0 - beta * delta)).max(0.0)
+                    whittle_closed_form_for_l_real(b, stationary_belief, delta, beta, dt.ceil())
                 } else {
                     let l_u32 = (dt.ceil() as u32).max(2);
                     whittle_closed_form_for_l(b, stationary_belief, delta, beta, l_u32)
@@ -591,14 +660,28 @@ impl WhittleRescanIndex {
         cfg.default_prior.sanitize_in_place();
 
         let mut classes = BTreeMap::new();
+        let mut class_order = VecDeque::new();
         for mut entry in snap.classes {
             entry.counts.sanitize_in_place();
+            if !classes.contains_key(&entry.key) {
+                if classes.len() >= MAX_WHITTLE_CLASSES {
+                    continue;
+                }
+                class_order.push_back(entry.key.clone());
+            }
             classes.insert(entry.key, entry.counts);
         }
 
         let mut assets = BTreeMap::new();
+        let mut asset_order = VecDeque::new();
         for mut entry in snap.assets {
             entry.state.last_belief = sanitize_range(entry.state.last_belief, 0.0, 1.0, 0.0);
+            if !assets.contains_key(&entry.asset_id) {
+                if assets.len() >= MAX_WHITTLE_ASSETS {
+                    continue;
+                }
+                asset_order.push_back(entry.asset_id.clone());
+            }
             assets.insert(entry.asset_id, entry.state);
         }
 
@@ -606,6 +689,8 @@ impl WhittleRescanIndex {
             config: cfg,
             classes,
             assets,
+            class_order,
+            asset_order,
         }
     }
 }
@@ -666,12 +751,17 @@ pub fn evolve_passive_belief(b0: f64, p01: f64, p11: f64, delta_windows: f64) ->
         // Anti-persistent arm (p11 < p01): safe real-valued continuation without NaN from negative base.
         let mag = fast_pos_pow(delta.abs(), dt);
         let rounded = dt.round();
-        if (dt - rounded).abs() < 1e-9 && rounded <= (u64::MAX as f64) {
-            let parity = (rounded as u64) & 1;
-            if parity == 0 {
-                mag
+        if (dt - rounded).abs() < 1e-9 {
+            if rounded < ((1_u64 << 53) as f64) {
+                let parity = (rounded as u64) & 1;
+                if parity == 0 {
+                    mag
+                } else {
+                    -mag
+                }
             } else {
-                -mag
+                // Every IEEE-754 f64 >= 2^53 has ULP >= 2.0 and is an exact even integer.
+                mag
             }
         } else {
             mag * (std::f64::consts::PI * dt).cos()
@@ -713,15 +803,27 @@ fn powu_pair_fast(mut a: f64, mut b: f64, mut exp: u32) -> (f64, f64) {
 
 #[inline]
 fn fast_pos_pow(base: f64, exp: f64) -> f64 {
+    if exp <= 0.0 {
+        return 1.0;
+    }
+    if base <= 0.0 {
+        return 0.0;
+    }
+    if base >= 1.0 {
+        return 1.0;
+    }
     if exp <= 100_000.0 {
         let trunc = exp as u32;
         if (exp - f64::from(trunc)).abs() < 1e-12 {
             return powu_fast(base, trunc);
         }
-    } else if base < 1.0 - 1e-12 {
-        return 0.0;
     }
-    (exp * base.ln()).exp()
+    let arg = exp * base.ln();
+    if arg < -700.0 || !arg.is_finite() {
+        0.0
+    } else {
+        arg.exp()
+    }
 }
 
 #[inline]
@@ -755,6 +857,38 @@ fn whittle_from_powers(
 fn whittle_closed_form_for_l(b: f64, pi_inf: f64, delta: f64, beta: f64, l_u32: u32) -> f64 {
     let lm1 = l_u32.saturating_sub(1).max(1);
     let (beta_lm1, bd_lm1) = powu_pair_fast(beta, beta * delta, lm1);
+    whittle_from_powers(b, pi_inf, delta, beta, beta_lm1, bd_lm1)
+}
+
+#[inline]
+fn whittle_closed_form_for_l_real(
+    b: f64,
+    pi_inf: f64,
+    delta: f64,
+    beta: f64,
+    l_real: f64,
+) -> f64 {
+    if !l_real.is_finite() {
+        return whittle_from_powers(b, pi_inf, delta, beta, 0.0, 0.0);
+    }
+    let lm1 = (l_real - 1.0).max(1.0);
+    let beta_arg = lm1 * beta.ln();
+    let beta_lm1 = if beta_arg < -700.0 || !beta_arg.is_finite() {
+        0.0
+    } else {
+        beta_arg.exp()
+    };
+    let bd = beta * delta;
+    let bd_arg = if bd > 0.0 {
+        lm1 * bd.ln()
+    } else {
+        f64::NEG_INFINITY
+    };
+    let bd_lm1 = if bd_arg < -700.0 || !bd_arg.is_finite() {
+        0.0
+    } else {
+        bd_arg.exp()
+    };
     whittle_from_powers(b, pi_inf, delta, beta, beta_lm1, bd_lm1)
 }
 
@@ -809,7 +943,7 @@ pub fn compute_whittle_index(belief: f64, p01: f64, p11: f64, discount_beta: f64
 
     let l_real = (one_minus_ratio.ln() / ln_delta).ceil();
     if !l_real.is_finite() || l_real > 100_000.0 {
-        return (pi_inf * inv_one_minus_bd).max(0.0);
+        return whittle_closed_form_for_l_real(b, pi_inf, delta, beta, l_real);
     }
 
     let l_u32 = (l_real as u32).max(2);
@@ -1213,13 +1347,15 @@ mod tests {
         assert!((u0 - 1.0).abs() < 1e-12);
         assert!(u24 > u0 && u24 <= 3.0);
 
-        // Observe at t=2000, then out-of-order older t=1000 must not panic or corrupt counts
+        // Observe at t=2000, then out-of-order older t=1000 must not panic, corrupt counts,
+        // or overwrite `last_belief` with stale drift state (#273 #33).
         idx.observe_rescan(&key, "a.example", false, 2_000);
         let before_counts = idx.class_counts(&key);
         idx.observe_rescan(&key, "a.example", true, 1_000);
         assert_eq!(idx.class_counts(&key), before_counts);
         let st = idx.asset_state("a.example").expect("state exists");
         assert_eq!(st.last_probed_unix, 2_000);
+        assert_eq!(st.last_belief, 0.0, "stale rescan must not overwrite last_belief");
         assert_eq!(st.observations, 2);
 
         // Tiny sub-1e-12 `dt` must stay continuous near 0.0 (never jump to full 1-window drift!).
@@ -1228,6 +1364,71 @@ mod tests {
             tiny.belief < 1e-9 && tiny.whittle_index < 1e-9,
             "tiny dt jumped discontinuously: {tiny:?}"
         );
+    }
+
+    #[test]
+    fn whittle_continuous_across_100k_horizon_and_antipersistent_large_dt_parity() {
+        // #273 #33: continuity across L = 100_000 / dt = 100_000 when delta is near 1.0
+        // (previously jumped 5x-11x from ~0.90 to ~5.0 at L = 100_001).
+        let idx = WhittleRescanIndex::default();
+        let p01 = 1e-6;
+        let p11 = 1.0 - 1e-6;
+        let beta = 0.90;
+
+        let e_100k = idx.evaluate_raw(0.0, p01, p11, 100_000.0);
+        let e_100k_1 = idx.evaluate_raw(0.0, p01, p11, 100_001.0);
+        let rel_b = (e_100k_1.belief - e_100k.belief).abs() / e_100k.belief.max(1e-12);
+        let rel_w = (e_100k_1.whittle_index - e_100k.whittle_index).abs()
+            / e_100k.whittle_index.max(1e-12);
+        assert!(
+            rel_b < 1e-4 && rel_w < 1e-4,
+            "discontinuity at dt=100_000 -> 100_001: {e_100k:?} vs {e_100k_1:?}"
+        );
+
+        let w_direct_100k = compute_whittle_index(e_100k.belief, p01, p11, beta);
+        let w_direct_100k_1 = compute_whittle_index(e_100k_1.belief, p01, p11, beta);
+        let rel_direct =
+            (w_direct_100k_1 - w_direct_100k).abs() / w_direct_100k.max(1e-12);
+        assert!(
+            rel_direct < 1e-4,
+            "compute_whittle_index jump at L=100_000 -> 100_001: {w_direct_100k} vs {w_direct_100k_1}"
+        );
+
+        // #273 #33: anti-persistent arm (delta = -1.0) at dt = 2^64 (even float) must not
+        // saturate `as u64` to odd `u64::MAX` and flip sign.
+        let dt_2pow64 = 18_446_744_073_709_551_616.0_f64;
+        let b_even = evolve_passive_belief(0.0, 1.0, 0.0, dt_2pow64);
+        assert!(
+            b_even.is_finite() && b_even < 1e-9,
+            "2^64 is even so (-1)^(2^64) = +1 => b(2^64) == 0.0, got {b_even}"
+        );
+        // Verify odd/even parity below 2^53 works accurately.
+        let b_odd = evolve_passive_belief(0.0, 1.0, 0.0, 3.0);
+        assert!((b_odd - 1.0).abs() < 1e-12, "got {b_odd}");
+        let b_ev2 = evolve_passive_belief(0.0, 1.0, 0.0, 4.0);
+        assert!(b_ev2.abs() < 1e-12, "got {b_ev2}");
+    }
+
+    #[test]
+    fn whittle_enforces_bounded_16384_caps_on_assets_and_classes() {
+        let mut idx = WhittleRescanIndex::default();
+        let key = WhittleArmClassKey::from_bucket("h1:cap", AssetKindBucket::ApexDomain);
+        let now = 1_700_000_000_i64;
+        for i in 0..(MAX_WHITTLE_ASSETS + 40) {
+            idx.observe_rescan(&key, &format!("asset-{i}"), false, now + (i as i64));
+        }
+        assert_eq!(idx.tracked_asset_count(), MAX_WHITTLE_ASSETS);
+        assert!(idx.asset_state("asset-0").is_none());
+        assert!(idx
+            .asset_state(&format!("asset-{}", MAX_WHITTLE_ASSETS + 39))
+            .is_some());
+
+        for i in 0..(MAX_WHITTLE_CLASSES + 40) {
+            let ck =
+                WhittleArmClassKey::from_bucket(format!("h1:prog-{i}"), AssetKindBucket::UrlPrefix);
+            idx.observe_transition(&ck, false, true);
+        }
+        assert_eq!(idx.tracked_class_count(), MAX_WHITTLE_CLASSES);
     }
 
     proptest! {

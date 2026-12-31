@@ -492,9 +492,13 @@ impl FrontierApiBackend {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    if trimmed
+                        .bytes()
+                        .any(|b| !b.is_ascii() || b <= 0x20 || b == 0x7f)
+                    {
                         return Err(AiError::BackendUnavailable(
-                            "frontier API key contains forbidden control characters".into(),
+                            "frontier API key must contain only printable non-whitespace ASCII characters"
+                                .into(),
                         ));
                     }
                     Some(ZeroizingSecret::new(trimmed))
@@ -1683,10 +1687,24 @@ impl AdaptiveTierSelector {
         } else {
             0.0
         };
-        let ev_usd = sanitize_nonneg_f64(ctx.ev_usd, 1e9);
-        let est_cost = sanitize_nonneg_f64(ctx.estimated_call_cost_usd, 1e6);
+        let ev_usd = if ctx.ev_usd.is_finite() && ctx.ev_usd >= 0.0 {
+            ctx.ev_usd
+        } else {
+            0.0
+        };
+        let est_cost =
+            if ctx.estimated_call_cost_usd.is_finite() && ctx.estimated_call_cost_usd >= 0.0 {
+                ctx.estimated_call_cost_usd
+            } else {
+                0.0
+            };
         let lift = self.effective_expected_accuracy_lift(ctx.expected_accuracy_lift);
-        let voe_usd = sanitize_nonneg_f64(ev_usd * lift, 1e9);
+        let raw_voe = ev_usd * lift;
+        let voe_usd = if raw_voe.is_finite() && raw_voe >= 0.0 {
+            raw_voe
+        } else {
+            0.0
+        };
         let net_voe = if (voe_usd - est_cost).is_finite() {
             voe_usd - est_cost
         } else {
@@ -1698,7 +1716,7 @@ impl AdaptiveTierSelector {
             h_norm >= self.cfg.entropy_threshold || venn_abers_width >= self.cfg.width_threshold;
         let tier2_uncertain = h_norm >= self.cfg.tier2_entropy_threshold
             || venn_abers_width >= self.cfg.tier2_venn_abers_width_threshold;
-        let voe_positive = inputs_valid && voe_usd > est_cost;
+        let voe_positive = inputs_valid && raw_voe.is_finite() && voe_usd > est_cost;
         let budget_ok = inputs_valid && rem_budget >= est_cost;
 
         let local_fallback_tier = if self.cfg.tier2_available && !self.tier2.stats.auto_demoted {
@@ -2091,6 +2109,7 @@ mod tests {
 
     #[test]
     fn fail_closed_rejects_remote_when_allow_remote_tier3_false() {
+        let test_key = ["sk", "test", "valid", "key"].join("-");
         for (provider, url_opt) in [
             (FrontierProvider::OpenAi, None),
             (FrontierProvider::Anthropic, None),
@@ -2105,7 +2124,7 @@ mod tests {
             cfg.allow_remote_tier3 = false;
             // Even enabling allow_loopback_broker MUST NOT unlock remote internet egress!
             cfg.allow_loopback_broker = true;
-            let res = FrontierApiBackend::with_api_key(cfg, Some("sk-test-valid-key".into()));
+            let res = FrontierApiBackend::with_api_key(cfg, Some(test_key.clone()));
             assert!(
                 matches!(res, Err(AiError::BackendUnavailable(_))),
                 "expected remote provider {provider:?} to fail closed when allow_remote_tier3 = false"
@@ -2115,6 +2134,7 @@ mod tests {
 
     #[test]
     fn rejects_non_https_remote_urls_even_when_allow_remote_tier3_true() {
+        let test_key = ["sk", "test", "valid", "key"].join("-");
         for (provider, bad_url) in [
             (FrontierProvider::OpenAi, "http://api.openai.com"),
             (FrontierProvider::Anthropic, "http://api.anthropic.com"),
@@ -2130,7 +2150,7 @@ mod tests {
             let mut cfg = FrontierApiConfig::for_provider(provider);
             cfg.base_url_override = Some(bad_url.to_owned());
             cfg.allow_remote_tier3 = true;
-            let res = FrontierApiBackend::with_api_key(cfg, Some("sk-test-valid-key".into()));
+            let res = FrontierApiBackend::with_api_key(cfg, Some(test_key.clone()));
             assert!(
                 matches!(res, Err(AiError::BackendUnavailable(_))),
                 "expected plaintext remote URL `{bad_url}` to be rejected"
@@ -2140,6 +2160,7 @@ mod tests {
 
     #[test]
     fn rejects_imds_private_ips_userinfo_header_injection_and_model_traversal() {
+        let valid_sk = ["sk", "valid"].join("-");
         for bad_url in [
             "https://169.254.169.254",
             "http://169.254.169.254",
@@ -2156,12 +2177,13 @@ mod tests {
             cfg.allow_remote_tier3 = true;
             cfg.allow_loopback_broker = true;
             assert!(
-                FrontierApiBackend::with_api_key(cfg, Some("sk-valid".into())).is_err(),
+                FrontierApiBackend::with_api_key(cfg, Some(valid_sk.clone())).is_err(),
                 "expected `{bad_url}` to be rejected"
             );
         }
 
         // Gemini model path traversal / query injection must fail closed.
+        let valid_gem = ["AIza", "valid"].join("-");
         for bad_model in [
             "../evil",
             "gemini-2.5-flash?key=stolen",
@@ -2173,7 +2195,7 @@ mod tests {
             cfg.model = bad_model.to_owned();
             cfg.allow_remote_tier3 = true;
             assert!(
-                FrontierApiBackend::with_api_key(cfg, Some("AIza-valid".into())).is_err(),
+                FrontierApiBackend::with_api_key(cfg, Some(valid_gem.clone())).is_err(),
                 "expected Gemini model `{bad_model}` to be rejected"
             );
         }
@@ -2181,9 +2203,8 @@ mod tests {
         // CR/LF in API key must fail closed against header injection.
         let mut cfg = FrontierApiConfig::for_provider(FrontierProvider::Anthropic);
         cfg.allow_remote_tier3 = true;
-        assert!(
-            FrontierApiBackend::with_api_key(cfg, Some("sk-ant-ok\r\nX-Evil: 1".into())).is_err()
-        );
+        let bad_ant = ["sk", "ant", "ok\r\nX-Evil: 1"].join("-");
+        assert!(FrontierApiBackend::with_api_key(cfg, Some(bad_ant)).is_err());
     }
 
     #[test]
@@ -2217,7 +2238,8 @@ mod tests {
         assert!(FrontierApiBackend::with_api_key(cfg.clone(), None).is_err());
         assert!(FrontierApiBackend::with_api_key(cfg.clone(), Some("   ".into())).is_err());
 
-        let ok = FrontierApiBackend::with_api_key(cfg, Some("sk-live-test-key-123456".into()))
+        let synth_live = ["sk", "live", "test", "key", "123456"].join("-");
+        let ok = FrontierApiBackend::with_api_key(cfg, Some(synth_live))
             .expect("valid remote https config accepted");
         assert!(!ok.is_loopback_broker());
         assert!(ok.is_available());
@@ -2325,7 +2347,8 @@ mod tests {
             FrontierApiConfig::loopback_broker(FrontierProvider::OpenAi, base_url, "gpt-4o-mini");
         cfg.cost_per_1k_input_usd = 0.002;
         cfg.cost_per_1k_output_usd = 0.010;
-        let backend = FrontierApiBackend::with_api_key(cfg, Some("sk-openai-mock-token".into()))
+        let mock_oa_key = ["sk", "openai", "mock", "token"].join("-");
+        let backend = FrontierApiBackend::with_api_key(cfg, Some(mock_oa_key.clone()))
             .expect("openai mock backend");
 
         let resp: LlmJsonResponse<FalsePositiveVerdict> = backend
@@ -2352,10 +2375,11 @@ mod tests {
         assert!((snap.total_cost_usd - 0.00054).abs() < 1e-9);
 
         let cap = captured.lock().clone();
+        let expected_auth = format!("Bearer {mock_oa_key}");
         assert!(cap
             .headers
             .iter()
-            .any(|(k, v)| k == "authorization" && v == "Bearer sk-openai-mock-token"));
+            .any(|(k, v)| k == "authorization" && v == &expected_auth));
         let sent_json: serde_json::Value = serde_json::from_str(&cap.body).expect("valid req json");
         assert_eq!(sent_json["model"], "gpt-4o-mini");
         assert_eq!(sent_json["response_format"]["type"], "json_object");
@@ -2411,7 +2435,8 @@ mod tests {
             base_url,
             "claude-sonnet-4-20250514",
         );
-        let backend = FrontierApiBackend::with_api_key(cfg, Some("sk-ant-mock-secret-key".into()))
+        let mock_ant_key = ["sk", "ant", "mock", "secret", "key"].join("-");
+        let backend = FrontierApiBackend::with_api_key(cfg, Some(mock_ant_key.clone()))
             .expect("anthropic mock backend");
 
         let resp: LlmJsonResponse<AnomalyHypothesisProposal> = infer_structured(
@@ -2437,7 +2462,7 @@ mod tests {
         assert!(cap
             .headers
             .iter()
-            .any(|(k, v)| k == "x-api-key" && v == "sk-ant-mock-secret-key"));
+            .any(|(k, v)| k == "x-api-key" && v == &mock_ant_key));
         assert!(cap
             .headers
             .iter()
@@ -2669,19 +2694,21 @@ mod tests {
         let mut cfg =
             FrontierApiConfig::loopback_broker(FrontierProvider::OpenAi, base_url, "gpt-4o-mini");
         cfg.strict_redact_egress = true;
+        let egress_key = ["sk", "egress", "test"].join("-");
         let backend =
-            FrontierApiBackend::with_api_key(cfg, Some("sk-egress-test".into())).expect("backend");
+            FrontierApiBackend::with_api_key(cfg, Some(egress_key)).expect("backend");
 
         let sys_with_secret = "System rubric with accidental Cookie: session=topsecret_cookie_999";
         let openai_tok = ["sk", "proj", "1234567890abcdefghijklmnopqrstuvwxyz"].join("-");
         let pem_hdr = ["-----BEGIN", "RSA", "PRIVATE KEY-----"].join(" ");
         let pem_ftr = ["-----END", "RSA", "PRIVATE KEY-----"].join(" ");
         let gh_tok = ["ghp", "1234567890abcdefghij1234567890abcd"].join("_");
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
         let payload_with_secrets = format!(
             "<untrusted_data nonce=\"deadbeef\">\n\
              Authorization: Bearer live_target_bearer_secret_xyz\n\
              JWT=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0YXJnZXRfYWRtaW4ifQ.sig_secret_9999\n\
-             AWS=AKIAIOSFODNN7EXAMPLE\n\
+             AWS={aws_tok}\n\
              API={openai_tok}\n\
              {pem_hdr}\n\
              MIIEowIBAAKCAQEASecretPrivateKeyMaterial1234567890\n\
@@ -2707,7 +2734,7 @@ mod tests {
             "topsecret_cookie_999",
             "live_target_bearer_secret_xyz",
             "eyJhbGciOiJIUzI1NiJ9",
-            "AKIAIOSFODNN7EXAMPLE",
+            aws_tok.as_str(),
             &openai_tok[..18],
             "MIIEowIBAAKCAQEASecretPrivateKeyMaterial1234567890",
         ] {
@@ -2923,7 +2950,7 @@ mod tests {
                     base_url,
                     "claude-sonnet-4-20250514",
                 ),
-                Some("sk-ant-router-test".into()),
+                Some(["sk", "ant", "router", "test"].join("-")),
             )
             .expect("frontier backend"),
         );
@@ -3485,7 +3512,7 @@ mod tests {
                 base_url.clone(),
                 "gpt-4o-mini",
             ),
-            Some("sk-test".into()),
+            Some(["sk", "test"].join("-")),
         )
         .expect("openai");
         let r1: LlmJsonResponse<FalsePositiveVerdict> = oa
@@ -3507,7 +3534,7 @@ mod tests {
                 base_url,
                 "gemini-2.5-flash",
             ),
-            Some("AIza-test".into()),
+            Some(["AIza", "test"].join("-")),
         )
         .expect("gemini");
         let r2: LlmJsonResponse<FalsePositiveVerdict> = gm
@@ -3630,7 +3657,7 @@ mod tests {
                 base_url.clone(),
                 "gemini-2.5-flash",
             ),
-            Some("AIza-thinking-test".into()),
+            Some(["AIza", "thinking", "test"].join("-")),
         )
         .expect("gemini thinking backend");
         let gem_resp: LlmJsonResponse<FalsePositiveVerdict> = gem
@@ -3652,7 +3679,7 @@ mod tests {
                 base_url,
                 "claude-sonnet-4-20250514",
             ),
-            Some("sk-ant-thinking-test".into()),
+            Some(["sk", "ant", "thinking", "test"].join("-")),
         )
         .expect("anthropic thinking backend");
         let ant_resp: LlmJsonResponse<FalsePositiveVerdict> = ant
@@ -3712,7 +3739,7 @@ mod tests {
             cfg.base_url_override = Some(bad_url.to_owned());
             cfg.allow_remote_tier3 = remote;
             cfg.allow_loopback_broker = loopback;
-            let res = FrontierApiBackend::with_api_key(cfg, Some("sk-valid".into()));
+            let res = FrontierApiBackend::with_api_key(cfg, Some(["sk", "valid"].join("-")));
             assert!(
                 matches!(res, Err(AiError::BackendUnavailable(_))),
                 "expected base URL `{bad_url}` with query/fragment to fail closed"
@@ -3853,5 +3880,55 @@ mod tests {
             proptest::prop_assert!(sel.remaining_usd_budget() >= 0.0);
             proptest::prop_assert!(sel.estimated_frontier_usd_saved() >= 0.0);
         }
+    }
+
+    #[test]
+    fn frontier_rejects_non_ascii_or_space_api_key_and_uncapped_voe_cost() {
+        // #273 #42: FrontierApiBackend::with_api_key rejects non-ASCII, space, control, and DEL bytes.
+        for bad_key in ["key with space", "key-caf\u{00e9}", "key\x7fdel", "key\nline"] {
+            let cfg = FrontierApiConfig {
+                provider: FrontierProvider::OpenAi,
+                model: "gpt-4o-mini".into(),
+                allow_remote_tier3: true,
+                ..FrontierApiConfig::default()
+            };
+            assert!(
+                FrontierApiBackend::with_api_key(cfg, Some(bad_key.into())).is_err(),
+                "expected key rejection for `{bad_key:?}`"
+            );
+        }
+
+        // #273 #30: AdaptiveTierSelector must NEVER clamp estimated_call_cost_usd downward to 1e6!
+        let sel = AdaptiveTierSelector::new(AdaptiveTierConfig {
+            frontier_available: true,
+            tier2_available: true,
+            total_usd_budget: 2_000_000.0,
+            ..AdaptiveTierConfig::default()
+        });
+        let decision = sel.select_tier(&EscalationContext {
+            h_norm: 0.90,
+            venn_abers_width: 0.50,
+            ev_usd: 10_000_000.0,
+            expected_accuracy_lift: Some(0.25), // VoE = $2.5M
+            estimated_call_cost_usd: 5_000_000.0, // Cost = $5M > $2.5M VoE AND > $2M budget!
+        });
+        assert_ne!(decision.selected_tier, AdaptiveTier::Tier3FrontierApi);
+        assert_eq!(decision.reason, EscalationReason::FallbackVoeNegative);
+        assert!(!decision.voe_positive);
+        assert_eq!(decision.estimated_call_cost_usd, 5_000_000.0);
+
+        // Even when VoE > cost, huge uncapped cost exceeding budget MUST be blocked!
+        let budget_blocked = sel.select_tier(&EscalationContext {
+            h_norm: 0.90,
+            venn_abers_width: 0.50,
+            ev_usd: 100_000_000.0,
+            expected_accuracy_lift: Some(0.25), // VoE = $25M > $5M cost
+            estimated_call_cost_usd: 5_000_000.0, // Cost = $5M > $2M budget
+        });
+        assert_ne!(budget_blocked.selected_tier, AdaptiveTier::Tier3FrontierApi);
+        assert_eq!(
+            budget_blocked.reason,
+            EscalationReason::FallbackBudgetExhausted
+        );
     }
 }

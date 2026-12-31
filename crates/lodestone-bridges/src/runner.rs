@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,39 @@ use lodestone_core::{BridgeError, SecretRedactor};
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use zeroize::Zeroize;
+
+/// Minimal parent environment allowlist forwarded to bridge child processes after `.env_clear()`.
+const SAFE_BRIDGE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+fn apply_sanitized_parent_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for key in SAFE_BRIDGE_ENV_ALLOWLIST {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn resolve_kill_binary() -> Option<&'static Path> {
+    for candidate in ["/bin/kill", "/usr/bin/kill"] {
+        let p = Path::new(candidate);
+        if is_executable_file(p) {
+            return Some(p);
+        }
+    }
+    None
+}
 
 /// Default wall-clock timeout for short sibling CLI invocations (seconds).
 pub const DEFAULT_BRIDGE_TIMEOUT_SECS: u64 = 30;
@@ -35,7 +69,11 @@ pub const DEFAULT_MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_MAX_STDERR_BYTES: usize = 256 * 1024;
 
 /// Explicit subprocess invocation specification executed by [`BridgeCommandRunner`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Implements a custom redacting [`fmt::Debug`] so secret values stored in [`Self::env`]
+/// (e.g. `CAPLOCK_LLM_API_KEY`, `LAZARUS_SCOPE_KEY`) are never printed in logs, and
+/// zeroizes every `env` value on [`Drop`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct BridgeInvocation {
     /// Executable path or program name.
     pub program: PathBuf,
@@ -51,6 +89,33 @@ pub struct BridgeInvocation {
     pub max_stdout_bytes: usize,
     /// Maximum captured `stderr` bytes.
     pub max_stderr_bytes: usize,
+}
+
+impl fmt::Debug for BridgeInvocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_env: BTreeMap<&str, &str> = self
+            .env
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("BridgeInvocation")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &redacted_env)
+            .field("cwd", &self.cwd)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_stdout_bytes", &self.max_stdout_bytes)
+            .field("max_stderr_bytes", &self.max_stderr_bytes)
+            .finish()
+    }
+}
+
+impl Drop for BridgeInvocation {
+    fn drop(&mut self) {
+        for value in self.env.values_mut() {
+            value.zeroize();
+        }
+    }
 }
 
 impl BridgeInvocation {
@@ -153,6 +218,7 @@ impl BridgeCommandRunner for TokioBridgeRunner {
     async fn run(&self, invocation: &BridgeInvocation) -> Result<BridgeOutput, BridgeError> {
         let start = Instant::now();
         let mut cmd = Command::new(&invocation.program);
+        apply_sanitized_parent_env(&mut cmd);
         cmd.args(&invocation.args)
             .envs(&invocation.env)
             .stdin(Stdio::null())
@@ -287,8 +353,12 @@ async fn kill_process_group_safe(pgid: u32) {
         if pgid == 0 {
             return;
         }
+        let Some(kill_bin) = resolve_kill_binary() else {
+            return;
+        };
         let target = format!("-{pgid}");
-        if let Ok(mut cmd) = Command::new("kill")
+        if let Ok(mut cmd) = Command::new(kill_bin)
+            .env_clear()
             .args(["-KILL", "--", &target])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -747,5 +817,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bridge_invocation_debug_redacts_secret_env_values() {
+        let synthetic_secret = ["sk", "live", "secret_env_value_9999"].join("_");
+        let inv = BridgeInvocation::new("/usr/bin/env", vec![])
+            .with_env("CAPLOCK_LLM_API_KEY", &synthetic_secret)
+            .with_env("LAZARUS_SCOPE_KEY", "hmac_key_material_12345");
+        let rendered = format!("{inv:?}");
+        assert!(rendered.contains("CAPLOCK_LLM_API_KEY"));
+        assert!(rendered.contains("LAZARUS_SCOPE_KEY"));
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains(&synthetic_secret));
+        assert!(!rendered.contains("hmac_key_material_12345"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tokio_bridge_runner_clears_parent_env_and_passes_explicit_env() {
+        let runner = TokioBridgeRunner;
+        let inv = BridgeInvocation::new(
+            "/bin/sh",
+            vec![
+                "-c".into(),
+                "printf 'EXPLICIT=%s|CARGO_PKG=%s|HAS_PATH=%s' \"$BRIDGE_EXPLICIT_VAR\" \"$CARGO_PKG_NAME\" \"$([ -n \"$PATH\" ] && echo yes || echo no)\"".into(),
+            ],
+        )
+        .with_env("BRIDGE_EXPLICIT_VAR", "ok_val");
+        let out = runner.run(&inv).await.expect("run sh");
+        assert!(out.success());
+        assert_eq!(out.stdout, "EXPLICIT=ok_val|CARGO_PKG=|HAS_PATH=yes");
     }
 }

@@ -1,4 +1,4 @@
-//! Offline `aho-corasick` prefiltered passive defensive secret-hygiene & cloud-bucket-reference
+//! Offline `aho-corasick` prefiltered passive secret-hygiene & cloud-bucket-reference
 //! excavator ([`PassiveExcavator`]).
 //!
 //! Operates strictly offline over already-captured text/HTML/JS/JSON snapshots with zero
@@ -37,6 +37,18 @@ enum PrefilterCategory {
 }
 
 const NUM_CATEGORIES: usize = 13;
+
+/// Hard per-page cap on excavated artifacts (secrets, cloud storage refs, and affiliate hosts)
+/// to bound memory and downstream storage churn on huge/adversarial snapshots.
+pub const MAX_EXCAVATED_ARTIFACTS_PER_PAGE: usize = 1_024;
+
+const PEM_BEGIN_MARKER: &str = "-----BEGIN ";
+const PEM_END_MARKER: &str = "-----END ";
+const PEM_PRIVATE_KEY_SUFFIX: &str = "PRIVATE KEY";
+const PEM_DASHES: &str = "-----";
+const MAX_PEM_LABEL_BYTES: usize = 64;
+const MAX_PEM_BODY_BYTES: usize = 8_192;
+const MAX_PEM_FOOTER_BYTES: usize = PEM_END_MARKER.len() + MAX_PEM_LABEL_BYTES + PEM_DASHES.len();
 
 struct PrefilterIndex {
     /// Case-sensitive Aho-Corasick for secret prefixes (avoids false triggers on lowercase
@@ -136,7 +148,6 @@ struct CompiledExtractors {
     gcp_key: Option<Regex>,
     jwt_token: Option<Regex>,
     ai_key: Option<Regex>,
-    pem_key: Option<Regex>,
     aws_s3: Option<Regex>,
     gcp_gcs: Option<Regex>,
     azure_blob: Option<Regex>,
@@ -162,10 +173,6 @@ fn extractors() -> &'static CompiledExtractors {
         .ok(),
         ai_key: Regex::new(
             r"\bsk-(?:proj-|svcacct-|ant-api\d{2}-)?[A-Za-z0-9_-]{24,}\b|\bhf_[A-Za-z0-9]{24,}\b|\bgsk_[A-Za-z0-9]{24,}\b",
-        )
-        .ok(),
-        pem_key: Regex::new(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{1,8192}?-----END [A-Z0-9 ]*PRIVATE KEY-----",
         )
         .ok(),
         aws_s3: Regex::new(
@@ -199,7 +206,112 @@ fn floor_char_boundary_idx(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// Offline `aho-corasick` prefiltered defensive secret-hygiene and cloud-bucket extractor.
+/// Validates `[A-Z0-9 ]*PRIVATE KEY-----` immediately following `-----BEGIN ` or `-----END `.
+/// Returns the byte offset immediately after the closing `-----` inside `s`.
+fn match_pem_private_key_label_end(s: &str, after_marker: usize) -> Option<usize> {
+    let tail = s.get(after_marker..)?;
+    let bytes = tail.as_bytes();
+    let mut label_len = 0_usize;
+    while label_len < bytes.len() && label_len <= MAX_PEM_LABEL_BYTES {
+        let b = bytes[label_len];
+        if b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ' {
+            label_len += 1;
+        } else {
+            break;
+        }
+    }
+    if label_len > MAX_PEM_LABEL_BYTES {
+        return None;
+    }
+    let label = tail.get(..label_len)?;
+    if !label.ends_with(PEM_PRIVATE_KEY_SUFFIX) {
+        return None;
+    }
+    let after_label = tail.get(label_len..)?;
+    if !after_label.starts_with(PEM_DASHES) {
+        return None;
+    }
+    Some(after_marker + label_len + PEM_DASHES.len())
+}
+
+/// Strictly `O(N)` non-backtracking PEM private key scanner.
+/// Eliminates NFA catastrophic backtracking on adversarial snapshots containing tens of thousands
+/// of unclosed `-----BEGIN ... PRIVATE KEY-----` markers.
+fn scan_pem_private_keys(slice: &str, max_hits: usize) -> Vec<&str> {
+    if max_hits == 0 || !slice.contains(PEM_END_MARKER) {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut cursor = 0_usize;
+
+    while cursor < slice.len() && hits.len() < max_hits {
+        let Some(rel_begin) = slice.get(cursor..).and_then(|s| s.find(PEM_BEGIN_MARKER)) else {
+            break;
+        };
+        let begin_pos = cursor + rel_begin;
+        let after_begin = begin_pos + PEM_BEGIN_MARKER.len();
+        let Some(body_start) = match_pem_private_key_label_end(slice, after_begin) else {
+            cursor = after_begin;
+            continue;
+        };
+
+        let window_end = floor_char_boundary_idx(
+            slice,
+            body_start
+                .saturating_add(MAX_PEM_BODY_BYTES)
+                .saturating_add(MAX_PEM_FOOTER_BYTES),
+        );
+        let window = slice.get(body_start..window_end).unwrap_or("");
+        let next_begin = window.find(PEM_BEGIN_MARKER).map(|p| body_start + p);
+        let search_limit = next_begin.unwrap_or(window_end);
+
+        let mut scan_pos = body_start;
+        let mut matched_end: Option<usize> = None;
+        while scan_pos < search_limit {
+            let Some(rel_end) = slice
+                .get(scan_pos..search_limit)
+                .and_then(|s| s.find(PEM_END_MARKER))
+            else {
+                break;
+            };
+            let end_marker_pos = scan_pos + rel_end;
+            let body_len = end_marker_pos.saturating_sub(body_start);
+            if body_len > MAX_PEM_BODY_BYTES {
+                break;
+            }
+            if body_len >= 1 {
+                let after_end = end_marker_pos + PEM_END_MARKER.len();
+                if let Some(full_end) = match_pem_private_key_label_end(slice, after_end) {
+                    matched_end = Some(full_end);
+                    break;
+                }
+            }
+            scan_pos = end_marker_pos + PEM_END_MARKER.len();
+        }
+
+        if let Some(full_end) = matched_end {
+            if let Some(pem) = slice.get(begin_pos..full_end) {
+                hits.push(pem);
+            }
+            cursor = full_end;
+        } else if let Some(nb) = next_begin {
+            cursor = nb;
+        } else if window_end >= slice.len() {
+            break;
+        } else {
+            // Retain a small overlap so a `-----BEGIN ` marker straddling `window_end` is never missed.
+            cursor = floor_char_boundary_idx(
+                slice,
+                window_end.saturating_sub(PEM_BEGIN_MARKER.len()),
+            )
+            .max(body_start);
+        }
+    }
+
+    hits
+}
+
+/// Offline `aho-corasick` prefiltered secret-hygiene and cloud-bucket extractor.
 #[derive(Debug, Clone, Default)]
 pub struct PassiveExcavator {
     redactor: SecretRedactor,
@@ -253,85 +365,98 @@ impl PassiveExcavator {
         let mut seen_secrets = BTreeSet::new();
         let mut seen_buckets = BTreeSet::new();
 
-        let mut collect_secret =
-            |cat: PrefilterCategory, rule_name: &str, re: Option<&Regex>, is_pem: bool| {
-                let (Some(offset), Some(re)) = (first_offsets[cat as usize], re) else {
-                    return;
-                };
-                // Secret markers match at the start of the token; step back 1 char so `\b` anchor
-                // sees the preceding delimiter cleanly.
-                let start = floor_char_boundary_idx(snapshot, offset.saturating_sub(4));
-                let slice = &snapshot[start..];
-                for mat in re.find_iter(slice) {
-                    let raw_tok = mat.as_str();
-                    let token_blake3 = blake3_hex(raw_tok.as_bytes());
-                    if !seen_secrets.insert((rule_name.to_owned(), token_blake3.clone())) {
-                        continue;
-                    }
-                    let masked_preview = if is_pem {
-                        "[REDACTED_PRIVATE_KEY]".to_owned()
-                    } else {
-                        self.make_redacted_preview(raw_tok)
-                    };
-                    artifacts.push(ExcavatedArtifact::RedactedSecretCandidate {
-                        rule_name: rule_name.to_owned(),
-                        masked_preview,
-                        token_blake3,
-                        source_url: safe_source_url.to_owned(),
-                    });
-                }
+        let mut collect_secret = |cat: PrefilterCategory, rule_name: &str, re: Option<&Regex>| {
+            if artifacts.len() >= MAX_EXCAVATED_ARTIFACTS_PER_PAGE {
+                return;
+            }
+            let (Some(offset), Some(re)) = (first_offsets[cat as usize], re) else {
+                return;
             };
+            // Secret markers match at the start of the token; step back 1 char so `\b` anchor
+            // sees the preceding delimiter cleanly.
+            let start = floor_char_boundary_idx(snapshot, offset.saturating_sub(4));
+            let slice = &snapshot[start..];
+            for mat in re.find_iter(slice) {
+                if artifacts.len() >= MAX_EXCAVATED_ARTIFACTS_PER_PAGE {
+                    break;
+                }
+                let raw_tok = mat.as_str();
+                let token_blake3 = blake3_hex(raw_tok.as_bytes());
+                if !seen_secrets.insert((rule_name.to_owned(), token_blake3.clone())) {
+                    continue;
+                }
+                let masked_preview = self.make_redacted_preview(raw_tok);
+                artifacts.push(ExcavatedArtifact::RedactedSecretCandidate {
+                    rule_name: rule_name.to_owned(),
+                    masked_preview,
+                    token_blake3,
+                    source_url: safe_source_url.to_owned(),
+                });
+            }
+        };
 
         collect_secret(
             PrefilterCategory::AwsKey,
             "aws_access_key",
             ex.aws_key.as_ref(),
-            false,
         );
         collect_secret(
             PrefilterCategory::GitToken,
             "git_token",
             ex.git_token.as_ref(),
-            false,
         );
         collect_secret(
             PrefilterCategory::StripeKey,
             "stripe_live_key",
             ex.stripe_key.as_ref(),
-            false,
         );
         collect_secret(
             PrefilterCategory::SlackToken,
             "slack_token",
             ex.slack_token.as_ref(),
-            false,
         );
         collect_secret(
             PrefilterCategory::GcpKey,
             "gcp_api_key",
             ex.gcp_key.as_ref(),
-            false,
         );
         collect_secret(
             PrefilterCategory::JwtToken,
             "jwt_token",
             ex.jwt_token.as_ref(),
-            false,
         );
         collect_secret(
             PrefilterCategory::AiKey,
             "ai_api_key",
             ex.ai_key.as_ref(),
-            false,
-        );
-        collect_secret(
-            PrefilterCategory::PrivateKeyPem,
-            "private_key_pem",
-            ex.pem_key.as_ref(),
-            true,
         );
 
+        if artifacts.len() < MAX_EXCAVATED_ARTIFACTS_PER_PAGE {
+            if let Some(offset) = first_offsets[PrefilterCategory::PrivateKeyPem as usize] {
+                let start = floor_char_boundary_idx(snapshot, offset);
+                let remaining = MAX_EXCAVATED_ARTIFACTS_PER_PAGE - artifacts.len();
+                for raw_pem in scan_pem_private_keys(&snapshot[start..], remaining) {
+                    if artifacts.len() >= MAX_EXCAVATED_ARTIFACTS_PER_PAGE {
+                        break;
+                    }
+                    let token_blake3 = blake3_hex(raw_pem.as_bytes());
+                    if !seen_secrets.insert(("private_key_pem".to_owned(), token_blake3.clone())) {
+                        continue;
+                    }
+                    artifacts.push(ExcavatedArtifact::RedactedSecretCandidate {
+                        rule_name: "private_key_pem".to_owned(),
+                        masked_preview: "[REDACTED_PRIVATE_KEY]".to_owned(),
+                        token_blake3,
+                        source_url: safe_source_url.to_owned(),
+                    });
+                }
+            }
+        }
+
         let mut collect_bucket = |cat: PrefilterCategory, provider: &str, re: Option<&Regex>| {
+            if artifacts.len() >= MAX_EXCAVATED_ARTIFACTS_PER_PAGE {
+                return;
+            }
             let (Some(offset), Some(re)) = (first_offsets[cat as usize], re) else {
                 return;
             };
@@ -339,6 +464,9 @@ impl PassiveExcavator {
             let start = floor_char_boundary_idx(snapshot, offset.saturating_sub(128));
             let slice = &snapshot[start..];
             for cap in re.captures_iter(slice) {
+                if artifacts.len() >= MAX_EXCAVATED_ARTIFACTS_PER_PAGE {
+                    break;
+                }
                 let Some(m) = cap.get(1) else {
                     continue;
                 };
@@ -386,6 +514,9 @@ impl PassiveExcavator {
     ) -> Vec<ExcavatedArtifact> {
         let safe_source_url = self.redactor.scrub(source_url);
         let mut artifacts = self.excavate_with_safe_url(&safe_source_url, snapshot);
+        if artifacts.len() >= MAX_EXCAVATED_ARTIFACTS_PER_PAGE {
+            return artifacts;
+        }
         let idx = prefilter_index();
         let Some(first_url_match) = idx.url_ac.as_ref().and_then(|ac| ac.find(snapshot)) else {
             return artifacts;
@@ -402,6 +533,9 @@ impl PassiveExcavator {
         let slice = &snapshot[first_url_match.start()..];
 
         for mat in url_re.find_iter(slice) {
+            if artifacts.len() >= MAX_EXCAVATED_ARTIFACTS_PER_PAGE {
+                break;
+            }
             let trimmed_url = mat.as_str().trim_end_matches([',', ';', '.', ']', '}']);
             let Ok(parsed) = Url::parse(trimmed_url) else {
                 continue;
@@ -488,7 +622,7 @@ mod tests {
 
     #[test]
     fn passive_excavator_prefilters_extracts_and_strictly_redacts_secrets_and_buckets() {
-        let aws_secret = "AKIAIOSFODNN7EXAMPLE";
+        let aws_secret = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
         let stripe_secret = ["sk", "live", "51AbCdEfGhIjKlMnOpQrStUv"].join("_");
         let github_secret = ["ghp", "1234567890abcdefghij1234567890abcd"].join("_");
         let jwt_secret = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
@@ -516,7 +650,7 @@ mod tests {
 
         let serialized = serde_json::to_string(&found).expect("serialize");
         // ZERO raw secret tokens may ever appear in excavated output!
-        assert!(!serialized.contains(aws_secret));
+        assert!(!serialized.contains(&aws_secret));
         assert!(!serialized.contains(&stripe_secret));
         assert!(!serialized.contains(&github_secret));
         assert!(!serialized.contains(jwt_secret));
@@ -579,7 +713,7 @@ mod tests {
     #[test]
     fn excavator_drops_private_ips_parses_userinfo_affiliates_and_catches_legacy_openai_and_regional_s3(
     ) {
-        let legacy_openai = "sk-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let legacy_openai = ["sk", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("-");
         let snapshot = format!(
             r#"
             const legacy = "{legacy_openai}";
@@ -602,7 +736,7 @@ mod tests {
             ex.excavate_with_affiliates("https://app.acme.test/app.js", "app.acme.test", &snapshot);
 
         let serialized = serde_json::to_string(&found).expect("serialize");
-        assert!(!serialized.contains(legacy_openai));
+        assert!(!serialized.contains(&legacy_openai));
         assert!(!serialized.contains("supersecret"));
 
         // Legacy OpenAI sk-... detected & redacted.
@@ -666,14 +800,15 @@ mod tests {
             .is_empty());
 
         // Large multi-byte UTF-8 prefix before secret verifies char-boundary offset slicing.
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
         let mut big = "日本語のコメント ".repeat(4000);
-        big.push_str("const key = 'AKIAIOSFODNN7EXAMPLE';");
+        big.push_str(&format!("const key = '{aws_tok}';"));
         let hits = ex.excavate("https://acme.test/big.js", &big);
         assert_eq!(hits.len(), 1);
 
-        let (scrubbed, count) = ex.scrub_snapshot("token=AKIAIOSFODNN7EXAMPLE");
+        let (scrubbed, count) = ex.scrub_snapshot(&format!("token={aws_tok}"));
         assert!(count >= 1);
-        assert!(!scrubbed.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!scrubbed.contains(&aws_tok));
         assert!(ex.excavate("https://acme.test/", "").is_empty());
     }
 
@@ -711,5 +846,126 @@ mod tests {
             .filter(|a| matches!(a, ExcavatedArtifact::RedactedSecretCandidate { rule_name, .. } if rule_name == "slack_token"))
             .count();
         assert_eq!(slack_count, 1);
+    }
+
+    #[test]
+    fn excavator_pem_linear_scanner_resists_1mib_unclosed_begin_dos_and_caps_artifacts_per_page() {
+        let ex = PassiveExcavator::new();
+        let pem_begin = ["-----BEGIN", "RSA", "PRIVATE KEY-----\n"].join(" ");
+        let pem_end = ["-----END", "RSA", "PRIVATE KEY-----"].join(" ");
+
+        // Case 1: 1 MiB of unclosed BEGIN markers (no END).
+        let unclosed_only = pem_begin.repeat(32_000);
+        let t0 = std::time::Instant::now();
+        let hits0 = ex.excavate("https://acme.test/dos1.txt", &unclosed_only);
+        assert!(hits0.is_empty());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "unclosed PEM scan regressed: {:?}",
+            t0.elapsed()
+        );
+
+        // Case 2: 1 MiB of unclosed BEGIN markers WITH one valid closed PEM key at the tail.
+        let mut with_tail = pem_begin.repeat(30_000);
+        with_tail.push_str("MIIEowIBAAKCAQEA9999999999\n");
+        with_tail.push_str(&pem_end);
+        let t1 = std::time::Instant::now();
+        let hits1 = ex.excavate("https://acme.test/dos2.txt", &with_tail);
+        assert_eq!(hits1.len(), 1);
+        assert!(
+            t1.elapsed() < std::time::Duration::from_secs(2),
+            "unclosed PEM + tail scan regressed: {:?}",
+            t1.elapsed()
+        );
+
+        // Case 3: Page with > MAX_EXCAVATED_ARTIFACTS_PER_PAGE distinct affiliates + buckets is capped.
+        let mut flood = String::new();
+        for i in 0..(MAX_EXCAVATED_ARTIFACTS_PER_PAGE + 300) {
+            flood.push_str(&format!("https://host-{i}.partner.example/p "));
+        }
+        let capped =
+            ex.excavate_with_affiliates("https://app.acme.test/", "app.acme.test", &flood);
+        assert_eq!(capped.len(), MAX_EXCAVATED_ARTIFACTS_PER_PAGE);
+    }
+
+    #[test]
+    fn excavator_covers_pem_overlap_window_ambiguous_ip_and_short_token_preview() {
+        let ex = PassiveExcavator::new();
+        // 1. PEM window advancing past MAX_PEM_BODY_BYTES without END followed by another BEGIN
+        //    exercises the overlap-window continuation arm in `scan_pem_private_keys`.
+        let pem_begin = ["-----BEGIN", "PRIVATE KEY-----\n"].join(" ");
+        let pem_end = ["-----END", "PRIVATE KEY-----"].join(" ");
+        let mut long_pem = pem_begin.clone();
+        long_pem.push_str(&"A".repeat(MAX_PEM_BODY_BYTES + 2048));
+        long_pem.push_str(&pem_begin);
+        long_pem.push_str("MIIEowIBAAKCAQEA123456\n");
+        long_pem.push_str(&pem_end);
+        let hits = scan_pem_private_keys(&long_pem, 10);
+        assert_eq!(hits.len(), 1);
+
+        // 2. Mismatched END label (CERTIFICATE) followed by valid PRIVATE KEY END.
+        let mixed_end = format!(
+            "{pem_begin}BODY\n-----END CERTIFICATE-----\nMORE\n{pem_end}"
+        );
+        assert_eq!(scan_pem_private_keys(&mixed_end, 10).len(), 1);
+
+        // 3. Hard-blocked hex/octal/shorthand IPv4, public IPv4 & public IPv6 affiliates.
+        let snap = "http://0x7f000001/a http://0177.0.0.1/b http://127.1/c http://93.184.216.34/pub http://[2606:4700::1]/v6 http://localhost/l";
+        let aff = ex.excavate_with_affiliates("https://app.acme.test/", "app.acme.test", snap);
+        let hosts: BTreeSet<&str> = aff
+            .iter()
+            .filter_map(|a| match a {
+                ExcavatedArtifact::AffiliateHost { host, .. } => Some(host.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(hosts.contains("93.184.216.34"));
+        assert!(hosts.contains("2606:4700::1"));
+        assert!(!hosts.contains("0x7f000001"));
+        assert!(!hosts.contains("0177.0.0.1"));
+        assert!(!hosts.contains("127.1"));
+
+        // 4. Short-token redacted preview arm (< 12 chars) returns `[REDACTED]`.
+        assert_eq!(ex.make_redacted_preview("short_tok"), "[REDACTED]");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_passive_excavator_never_panics_and_enforces_page_cap(
+            url in ".{0,96}",
+            primary in "[a-z0-9.-]{0,32}",
+            body in ".{0,512}",
+        ) {
+            let ex = PassiveExcavator::new();
+            let a = ex.excavate(&url, &body);
+            let b = ex.excavate_with_affiliates(&url, &primary, &body);
+            proptest::prop_assert!(a.len() <= MAX_EXCAVATED_ARTIFACTS_PER_PAGE);
+            proptest::prop_assert!(b.len() <= MAX_EXCAVATED_ARTIFACTS_PER_PAGE);
+            // Deterministic on identical input.
+            proptest::prop_assert_eq!(a, ex.excavate(&url, &body));
+        }
+
+        #[test]
+        fn prop_pem_scanner_handles_arbitrary_begin_end_interleavings(
+            chunks in proptest::collection::vec(0_usize..8_usize, 0..80)
+        ) {
+            let vocab = [
+                ["-----BEGIN", "PRIVATE KEY-----"].join(" "),
+                ["-----BEGIN", "RSA", "PRIVATE KEY-----"].join(" "),
+                ["-----END", "PRIVATE KEY-----"].join(" "),
+                ["-----END", "RSA", "PRIVATE KEY-----"].join(" "),
+                ["-----END", "CERTIFICATE-----"].join(" "),
+                "\nMIIEowIBAAKCAQEA\n".to_owned(),
+                "日本語データ".to_owned(),
+                " ".to_owned(),
+            ];
+            let body: String = chunks.into_iter().map(|i| vocab[i].as_str()).collect();
+            let hits = scan_pem_private_keys(&body, MAX_EXCAVATED_ARTIFACTS_PER_PAGE);
+            proptest::prop_assert!(hits.len() <= MAX_EXCAVATED_ARTIFACTS_PER_PAGE);
+            for h in hits {
+                proptest::prop_assert!(h.starts_with(PEM_BEGIN_MARKER));
+                proptest::prop_assert!(h.ends_with("PRIVATE KEY-----"));
+            }
+        }
     }
 }

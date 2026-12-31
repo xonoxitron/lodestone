@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -22,6 +22,7 @@ use lodestone_core::{
     sanitize_ansi_cwe150, AdapterStatus, CommandExecutor, CommandResult, CommandSpec, PodBudget,
     SecretRedactor, StageError, Trusted,
 };
+use regex::Regex;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
@@ -37,6 +38,152 @@ pub const DEFAULT_MAX_TOTAL_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_STDERR_BYTES: usize = 64 * 1024;
 
 const MAX_VERSION_PROBE_BYTES: u64 = 8 * 1024;
+
+/// Minimal parent environment variables forwarded to isolated child subprocesses after
+/// `.env_clear()`, preventing parent secrets (`LODESTONE_UI_CSRF`, LLM keys, cloud creds)
+/// from leaking into external binaries.
+const SAFE_SUBPROCESS_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+fn apply_sanitized_parent_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for key in SAFE_SUBPROCESS_ENV_ALLOWLIST {
+        if let Some(val) = env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn resolve_kill_binary() -> Option<&'static Path> {
+    for candidate in ["/bin/kill", "/usr/bin/kill"] {
+        let p = Path::new(candidate);
+        if is_executable_file(p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn is_projectdiscovery_binary(name: &str) -> bool {
+    matches!(
+        name,
+        "subfinder"
+            | "chaos"
+            | "dnsx"
+            | "asnmap"
+            | "tlsx"
+            | "httpx"
+            | "katana"
+            | "nuclei"
+            | "cdncheck"
+            | "naabu"
+            | "interactsh-client"
+            | "mapcidr"
+            | "shuffledns"
+            | "alterx"
+            | "uncover"
+            | "cvemap"
+            | "notify"
+            | "pdtm"
+            | "urlfinder"
+            | "cloudlist"
+            | "proxify"
+    )
+}
+
+struct VersionProbeRegexes {
+    labeled: Option<Regex>,
+    v_semver: Option<Regex>,
+    bare_semver: Option<Regex>,
+}
+
+fn version_probe_regexes() -> &'static VersionProbeRegexes {
+    static RE: OnceLock<VersionProbeRegexes> = OnceLock::new();
+    RE.get_or_init(|| VersionProbeRegexes {
+        labeled: Regex::new(
+            r"(?i)(?:current|engine)\s+version\s*:\s*v?\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z._-]+)?",
+        )
+        .ok(),
+        v_semver: Regex::new(r"(?i)\bv\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z._-]+)?\b").ok(),
+        bare_semver: Regex::new(r"\b\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z._-]+)?\b").ok(),
+    })
+}
+
+fn is_noise_or_banner_line(line: &str) -> bool {
+    let upper = line.to_ascii_uppercase();
+    if upper.starts_with("WARNING")
+        || upper.starts_with("WARN:")
+        || upper.starts_with("[WRN]")
+        || upper.starts_with("ERROR")
+        || upper.starts_with("ERR:")
+        || upper.starts_with("FATAL")
+        || upper.starts_with("FAILED ")
+        || upper.starts_with("USAGE:")
+    {
+        return true;
+    }
+    let non_ws: usize = line.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws == 0 {
+        return true;
+    }
+    let alnum: usize = line.chars().filter(char::is_ascii_alphanumeric).count();
+    // Reject ASCII-art banners (`__`, `_____ _    _____  __`, `/ __/__ ...`) with low alnum density.
+    alnum < 2 || alnum * 10 < non_ws * 4
+}
+
+fn extract_clean_version_line(clean: &str) -> Option<String> {
+    let re = version_probe_regexes();
+    let lines: Vec<&str> = clean
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    // Pass 1: explicit labeled version lines (`Current Version: v...`, `Engine Version: v...`).
+    if let Some(labeled) = &re.labeled {
+        for &line in &lines {
+            if labeled.is_match(line) {
+                return Some(line.chars().take(128).collect());
+            }
+        }
+    }
+
+    // Pass 2: non-warning, non-banner line containing an explicit `vX.Y(.Z)` version token.
+    if let Some(v_semver) = &re.v_semver {
+        for &line in &lines {
+            if !is_noise_or_banner_line(line) && v_semver.is_match(line) {
+                return Some(line.chars().take(128).collect());
+            }
+        }
+    }
+
+    // Pass 3: non-warning, non-banner line containing a numeric `X.Y(.Z)` version token.
+    if let Some(bare) = &re.bare_semver {
+        for &line in &lines {
+            if !is_noise_or_banner_line(line) && bare.is_match(line) {
+                return Some(line.chars().take(128).collect());
+            }
+        }
+    }
+
+    // Pass 4: safe fallback to the first non-noise, non-banner text line.
+    for &line in &lines {
+        if !is_noise_or_banner_line(line) {
+            return Some(line.chars().take(128).collect());
+        }
+    }
+
+    None
+}
 
 /// Default passive inventory and diagnostic binaries tracked by [`BinaryRegistry`].
 pub const KNOWN_PASSIVE_BINARIES: &[&str] = &[
@@ -394,14 +541,34 @@ fn current_effective_unix_ids() -> Option<(u32, u32, Vec<u32>)> {
     Some((euid?, egid?, groups))
 }
 
-/// Non-destructively probes a binary's version via `-version` (ProjectDiscovery convention)
-/// with fallback to `--version`, enforcing bounded output reads, ANSI sanitization, and
-/// [`SecretRedactor`] scrubbing.
+/// Non-destructively probes a binary's version via `-silent -version` (for ProjectDiscovery
+/// binaries), `-version`, and `--version`, requiring a successful exit status, sanitized child
+/// environment, bounded output reads, ANSI sanitization, [`SecretRedactor`] scrubbing, and
+/// structured version-token extraction (ignoring ASCII banners and warning/error lines).
 pub async fn probe_binary_version(path: &Path, timeout: Duration) -> Option<String> {
+    let bin_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    // `massdns` has no `-version` or `--version` flag; invoking it treats `-version` as a
+    // domain filename and prints an error on stderr.
+    if bin_name == "massdns" {
+        return None;
+    }
+
+    let flag_sets: &[&[&str]] = if is_projectdiscovery_binary(&bin_name) {
+        &[&["-silent", "-version"], &["-version"], &["--version"]]
+    } else {
+        &[&["-version"], &["--version"]]
+    };
+
     let redactor = SecretRedactor::new();
-    for flag in ["-version", "--version"] {
+    for flags in flag_sets {
         let mut cmd = Command::new(path);
-        cmd.arg(flag)
+        apply_sanitized_parent_env(&mut cmd);
+        cmd.args(*flags)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -414,11 +581,19 @@ pub async fn probe_binary_version(path: &Path, timeout: Duration) -> Option<Stri
         };
         let pgid = child.id();
         let Some(stdout) = child.stdout.take() else {
+            if let Some(pid) = pgid {
+                kill_process_group_safe(pid).await;
+            }
             let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
             continue;
         };
         let Some(stderr) = child.stderr.take() else {
+            if let Some(pid) = pgid {
+                kill_process_group_safe(pid).await;
+            }
             let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
             continue;
         };
 
@@ -447,18 +622,23 @@ pub async fn probe_binary_version(path: &Path, timeout: Duration) -> Option<Stri
                 drop(reader);
                 buf
             };
-            let (out_buf, err_buf, _) = tokio::join!(out_task, err_task, child.wait());
-            (out_buf, err_buf)
+            let (out_buf, err_buf, status) = tokio::join!(out_task, err_task, child.wait());
+            (out_buf, err_buf, status)
         };
 
-        let Ok((out_buf, err_buf)) = tokio::time::timeout(timeout, out_fut).await else {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        let Ok((out_buf, err_buf, status)) = tokio::time::timeout(timeout, out_fut).await else {
+            // Signal the process group BEFORE killing/reaping the leader to avoid PID reuse.
             if let Some(pid) = pgid {
                 kill_process_group_safe(pid).await;
             }
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
             continue;
         };
+
+        if !status.is_ok_and(|s| s.success()) {
+            continue;
+        }
 
         let combined = format!(
             "{}\n{}",
@@ -466,11 +646,8 @@ pub async fn probe_binary_version(path: &Path, timeout: Duration) -> Option<Stri
             String::from_utf8_lossy(&err_buf)
         );
         let clean = redactor.scrub(&sanitize_ansi_cwe150(&combined));
-        for line in clean.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.chars().take(128).collect());
-            }
+        if let Some(version) = extract_clean_version_line(&clean) {
+            return Some(version);
         }
     }
     None
@@ -482,8 +659,12 @@ async fn kill_process_group_safe(pgid: u32) {
         if pgid == 0 {
             return;
         }
+        let Some(kill_bin) = resolve_kill_binary() else {
+            return;
+        };
         let target = format!("-{pgid}");
-        if let Ok(mut cmd) = Command::new("kill")
+        if let Ok(mut cmd) = Command::new(kill_bin)
+            .env_clear()
             .args(["-KILL", "--", &target])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -628,6 +809,7 @@ impl CommandExecutor for TokioCommandExecutor {
         };
 
         let mut cmd = Command::new(&spec.program);
+        apply_sanitized_parent_env(&mut cmd);
         cmd.args(&spec.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -749,11 +931,13 @@ impl CommandExecutor for TokioCommandExecutor {
             Err(err) => {
                 stdout_task.abort();
                 stderr_task.abort();
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                // Signal `-pgid` BEFORE killing/reaping the leader to prevent PID-reuse races,
+                // and bound `child.wait()` so an unkillable child cannot stall shutdown forever.
                 if let Some(pid) = pgid {
                     kill_process_group_safe(pid).await;
                 }
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
                 return Err(err);
             }
         };
@@ -1086,10 +1270,13 @@ printf '{"ok":2}\n'
             "#!/bin/sh\nawk 'BEGIN { for (i=0; i<300; i++) printf(\"line_%04d_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n\", i) }'\n",
         )
         .expect("write");
+        let aws_tok = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
         let secret_ver = dir.path().join("secret_ver");
         std::fs::write(
             &secret_ver,
-            "#!/bin/sh\nprintf '\\033[31mtool v9.9 AKIAIOSFODNN7EXAMPLE\\033[0m\\n'\nhead -c 32768 /dev/zero | tr '\\0' 'Z'\n",
+            format!(
+                "#!/bin/sh\nprintf '\\033[31mtool v9.9 {aws_tok}\\033[0m\\n'\nhead -c 32768 /dev/zero | tr '\\0' 'Z'\n"
+            ),
         )
         .expect("write");
         #[cfg(unix)]
@@ -1121,7 +1308,7 @@ printf '{"ok":2}\n'
         let ver = probe_binary_version(&secret_ver, Duration::from_secs(3))
             .await
             .expect("version");
-        assert!(!ver.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!ver.contains(&aws_tok));
         assert!(!ver.contains('\u{1b}'));
         assert!(ver.contains("tool v9.9"));
     }
@@ -1274,5 +1461,213 @@ printf '{"ok":2}\n'
             elapsed < Duration::from_secs(2),
             "probe_binary_version must not stall on pipe buffer; took {elapsed:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_binary_version_skips_ascii_banners_warnings_nonzero_and_massdns() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+
+        // 1. ProjectDiscovery-style tool with `-silent -version` AND ASCII banner fallback.
+        let httpx_bin = dir.path().join("httpx");
+        std::fs::write(
+            &httpx_bin,
+            "#!/bin/sh\n\
+            if [ \"$1\" = \"-silent\" ] && [ \"$2\" = \"-version\" ]; then\n\
+                echo '[INF] Current Version: v1.6.10'\n\
+                exit 0\n\
+            fi\n\
+            echo '__'\n\
+            echo '_____ _    _____  __'\n\
+            echo '[INF] Current Version: v1.6.10'\n\
+            exit 0\n",
+        )
+        .expect("write httpx");
+        std::fs::set_permissions(&httpx_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        let httpx_ver = probe_binary_version(&httpx_bin, Duration::from_secs(3)).await;
+        assert_eq!(httpx_ver.as_deref(), Some("[INF] Current Version: v1.6.10"));
+
+        // 2. Nuclei-style warning banner before Engine Version line.
+        let nuclei_bin = dir.path().join("nuclei");
+        std::fs::write(
+            &nuclei_bin,
+            "#!/bin/sh\n\
+            echo 'WARNING: sonic/ast only supports go1.17~go1.23' >&2\n\
+            echo '__'\n\
+            echo '[INF] Nuclei Engine Version: v3.3.5'\n\
+            exit 0\n",
+        )
+        .expect("write nuclei");
+        std::fs::set_permissions(&nuclei_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        let nuclei_ver = probe_binary_version(&nuclei_bin, Duration::from_secs(3)).await;
+        assert_eq!(
+            nuclei_ver.as_deref(),
+            Some("[INF] Nuclei Engine Version: v3.3.5")
+        );
+
+        // 3. massdns has no `-version` flag -> returns None without error string.
+        let massdns_bin = dir.path().join("massdns");
+        std::fs::write(
+            &massdns_bin,
+            "#!/bin/sh\necho 'Failed to open domain file \"-version\".' >&2\nexit 1\n",
+        )
+        .expect("write massdns");
+        std::fs::set_permissions(&massdns_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        assert_eq!(
+            probe_binary_version(&massdns_bin, Duration::from_secs(3)).await,
+            None
+        );
+
+        // 4. Non-zero exit binary must return None (never error text).
+        let failing_bin = dir.path().join("badtool");
+        std::fs::write(&failing_bin, "#!/bin/sh\necho 'unknown flag -version' >&2\nexit 2\n")
+            .expect("write badtool");
+        std::fs::set_permissions(&failing_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        assert_eq!(
+            probe_binary_version(&failing_bin, Duration::from_secs(3)).await,
+            None
+        );
+
+        // 5. Pure ASCII banner without version line returns None.
+        let banner_only = dir.path().join("bannertool");
+        std::fs::write(&banner_only, "#!/bin/sh\necho '__'\necho '_____ _    _____  __'\nexit 0\n")
+            .expect("write bannertool");
+        std::fs::set_permissions(&banner_only, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        assert_eq!(
+            probe_binary_version(&banner_only, Duration::from_secs(3)).await,
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tokio_executor_clears_parent_env_and_forwards_only_allowlist_and_spec_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let dump_env = dir.path().join("dump_env.sh");
+        std::fs::write(
+            &dump_env,
+            "#!/bin/sh\nprintf 'EXPLICIT=%s|CARGO_PKG=%s|HAS_PATH=%s\\n' \"$LODESTONE_EXPLICIT_TEST\" \"$CARGO_PKG_NAME\" \"$([ -n \"$PATH\" ] && echo yes || echo no)\"\n",
+        )
+        .expect("write dump_env");
+        std::fs::set_permissions(&dump_env, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let exec = TokioCommandExecutor::new(PodProfile::Small2Gb.budget());
+        let mut extra = BTreeMap::new();
+        extra.insert("LODESTONE_EXPLICIT_TEST".into(), "allowed_val".into());
+        let spec = build_budgeted_command_spec(
+            PathBuf::from("/bin/sh"),
+            vec![dump_env.display().to_string()],
+            extra,
+            5,
+            PodProfile::Small2Gb.budget(),
+        );
+        let res = exec
+            .run(Trusted::new(spec), CancellationToken::new())
+            .await
+            .expect("run dump_env");
+        assert_eq!(res.exit_code, Some(0));
+        // `CARGO_PKG_NAME` is ALWAYS set in parent during `cargo test`, so verifying it is
+        // empty in the child proves `.env_clear()` stripped non-allowlisted parent variables
+        // without mutating process-wide env.
+        assert_eq!(
+            res.stdout_lines.first().map(String::as_str),
+            Some("EXPLICIT=allowed_val|CARGO_PKG=|HAS_PATH=yes")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_version_timeout_kills_process_group_and_registry_accessors_work() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let slow_bin = dir.path().join("slowtool");
+        std::fs::write(&slow_bin, "#!/bin/sh\nsleep 10\n").expect("write slowtool");
+        std::fs::set_permissions(&slow_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let started = std::time::Instant::now();
+        let ver = probe_binary_version(&slow_bin, Duration::from_millis(80)).await;
+        assert_eq!(ver, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timed-out version probe must kill pgid promptly"
+        );
+
+        // Exercise TokioCommandExecutor timeout & cancellation pgid cleanup branches.
+        let exec = TokioCommandExecutor::new(PodProfile::Small2Gb.budget());
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_clone.cancel();
+        });
+        let spec_cancel = build_budgeted_command_spec(
+            slow_bin.clone(),
+            Vec::new(),
+            BTreeMap::new(),
+            10,
+            PodProfile::Small2Gb.budget(),
+        );
+        assert!(matches!(
+            exec.run(Trusted::new(spec_cancel), cancel).await,
+            Err(StageError::CancelledOrTimeout(_))
+        ));
+
+        let spec_timeout = build_budgeted_command_spec(
+            slow_bin,
+            Vec::new(),
+            BTreeMap::new(),
+            1,
+            PodProfile::Small2Gb.budget(),
+        );
+        assert!(matches!(
+            exec.run(Trusted::new(spec_timeout), CancellationToken::new())
+                .await,
+            Err(StageError::CancelledOrTimeout(_))
+        ));
+
+        // Exercise BinaryRegistry accessors (`search_dirs`, `all`, `adapter_status`, `resolve` on-demand).
+        let reg = BinaryRegistry::discover_in_dirs(vec![dir.path().to_path_buf()], &[]);
+        assert_eq!(reg.search_dirs(), &[dir.path().to_path_buf()]);
+        assert!(reg.all().is_empty());
+        assert!(matches!(
+            reg.adapter_status("slowtool"),
+            AdapterStatus::Ready { .. }
+        ));
+        assert!(matches!(
+            reg.adapter_status("definitely_missing_bin"),
+            AdapterStatus::Unavailable { .. }
+        ));
+        assert!(reg.resolve("../escape").is_none());
+        assert!(reg.resolve("").is_none());
+        kill_process_group_safe(0).await;
+
+        // Exercise read_line_capped invalid UTF-8 (with newline and at EOF) & oversized-at-EOF.
+        let mut r1 = tokio::io::BufReader::new(std::io::Cursor::new(b"\xff\xfe\n".as_slice()));
+        assert!(matches!(
+            read_line_capped(&mut r1, 64).await.expect("r1"),
+            CappedLine::InvalidUtf8 { .. }
+        ));
+        let mut r2 = tokio::io::BufReader::new(std::io::Cursor::new(b"\xff\xfe".as_slice()));
+        assert!(matches!(
+            read_line_capped(&mut r2, 64).await.expect("r2"),
+            CappedLine::InvalidUtf8 { .. }
+        ));
+        let mut r3 = tokio::io::BufReader::new(std::io::Cursor::new(b"0123456789".as_slice()));
+        assert!(matches!(
+            read_line_capped(&mut r3, 4).await.expect("r3"),
+            CappedLine::Oversized { .. }
+        ));
     }
 }

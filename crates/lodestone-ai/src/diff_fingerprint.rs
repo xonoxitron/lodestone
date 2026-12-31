@@ -23,6 +23,8 @@ use crate::lejepa::{LatentWorldModel, LeJepaWorldModel, LATENT_DIM};
 const SIGMA_BASE_FLOOR: f32 = 0.05;
 const MAX_JSON_KEY_DEPTH: usize = 8;
 const MAX_JSON_KEYS: usize = 512;
+const MAX_JSON_KEY_SEGMENT_BYTES: usize = 64;
+const MAX_JSON_KEY_TOTAL_BYTES: usize = 32 * 1024;
 
 /// Normalized HTTP observation snapshot fed into [`DiffFingerprintEngine`].
 #[derive(Debug, Clone)]
@@ -113,31 +115,74 @@ pub struct MutationAnomalyVerdict {
 }
 
 /// Extracts bounded canonical JSON key paths (e.g. `"user.email"`, `"items[].id"`) from `body`.
+///
+/// Enforces depth, cardinality, per-segment UTF-8 byte cap (`64 B`), and aggregate byte cap
+/// (`32 KiB`) to prevent quadratic memory amplification from nested long-key JSON payloads.
 #[must_use]
 pub fn extract_json_key_paths(body: &str) -> Option<BTreeSet<String>> {
     let val: Value = serde_json::from_str(body).ok()?;
     let mut keys = BTreeSet::new();
-    collect_keys(&val, String::new(), 0, &mut keys);
+    let mut total_bytes = 0_usize;
+    collect_keys(&val, "", 0, &mut keys, &mut total_bytes);
     Some(keys)
 }
 
-fn collect_keys(val: &Value, prefix: String, depth: usize, out: &mut BTreeSet<String>) {
-    if depth >= MAX_JSON_KEY_DEPTH || out.len() >= MAX_JSON_KEYS {
+#[inline]
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn collect_keys(
+    val: &Value,
+    prefix: &str,
+    depth: usize,
+    out: &mut BTreeSet<String>,
+    total_bytes: &mut usize,
+) {
+    if depth >= MAX_JSON_KEY_DEPTH
+        || out.len() >= MAX_JSON_KEYS
+        || *total_bytes >= MAX_JSON_KEY_TOTAL_BYTES
+    {
         return;
     }
     match val {
         Value::Object(map) => {
             for (k, v) in map {
-                if out.len() >= MAX_JSON_KEYS {
+                if out.len() >= MAX_JSON_KEYS || *total_bytes >= MAX_JSON_KEY_TOTAL_BYTES {
                     break;
                 }
+                let seg = truncate_utf8_bytes(k, MAX_JSON_KEY_SEGMENT_BYTES);
                 let path = if prefix.is_empty() {
-                    k.clone()
+                    seg.to_owned()
                 } else {
-                    format!("{prefix}.{k}")
+                    let mut p = String::with_capacity(prefix.len() + 1 + seg.len());
+                    p.push_str(prefix);
+                    p.push('.');
+                    p.push_str(seg);
+                    p
                 };
-                out.insert(path.clone());
-                collect_keys(v, path, depth + 1, out);
+                if total_bytes.saturating_add(path.len()) > MAX_JSON_KEY_TOTAL_BYTES {
+                    break;
+                }
+                let should_recurse = matches!(v, Value::Object(_) | Value::Array(_));
+                if should_recurse {
+                    if out.insert(path.clone()) {
+                        *total_bytes = total_bytes.saturating_add(path.len());
+                    }
+                    collect_keys(v, &path, depth + 1, out, total_bytes);
+                } else {
+                    let path_len = path.len();
+                    if out.insert(path) {
+                        *total_bytes = total_bytes.saturating_add(path_len);
+                    }
+                }
             }
         }
         Value::Array(arr) => {
@@ -145,9 +190,12 @@ fn collect_keys(val: &Value, prefix: String, depth: usize, out: &mut BTreeSet<St
                 let path = if prefix.is_empty() {
                     "[]".to_owned()
                 } else {
-                    format!("{prefix}[]")
+                    let mut p = String::with_capacity(prefix.len() + 2);
+                    p.push_str(prefix);
+                    p.push_str("[]");
+                    p
                 };
-                collect_keys(first, path, depth + 1, out);
+                collect_keys(first, &path, depth + 1, out, total_bytes);
             }
         }
         _ => {}
@@ -183,7 +231,7 @@ fn l2_dist(a: &[f32; LATENT_DIM], b: &[f32; LATENT_DIM]) -> f32 {
 }
 
 /// Stateless latent differential fingerprinting engine backed by [`LeJepaWorldModel`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DiffFingerprintEngine {
     /// Minimum leak similarity ratio `R_leak` required for BOLA/IDOR flagging (default `2.5`).
     pub min_leak_ratio: f32,
@@ -191,6 +239,12 @@ pub struct DiffFingerprintEngine {
     pub min_schema_jaccard: f32,
     /// Minimum normalized latent shift `Delta_z` for mutation anomalies (default `3.5`).
     pub min_mutation_shift: f32,
+}
+
+impl Default for DiffFingerprintEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DiffFingerprintEngine {
@@ -496,5 +550,48 @@ mod tests {
         assert!(extract_json_key_paths("not-json").is_none());
         assert_eq!(json_schema_jaccard("not-json", owner_body), 0.0);
         assert!(engine.measure_jitter(&wm, &ctrl1, &ctrl2) >= SIGMA_BASE_FLOOR);
+    }
+
+    #[test]
+    fn diff_fingerprint_default_thresholds_and_memory_amplification_cap() {
+        // #273 #17: Default must delegate to new() with calibrated non-zero thresholds!
+        let def = DiffFingerprintEngine::default();
+        let new = DiffFingerprintEngine::new();
+        assert_eq!(def.min_leak_ratio, new.min_leak_ratio);
+        assert_eq!(def.min_schema_jaccard, new.min_schema_jaccard);
+        assert_eq!(def.min_mutation_shift, new.min_mutation_shift);
+        assert!(def.min_leak_ratio >= 2.0);
+        assert!(def.min_schema_jaccard >= 0.5);
+        assert!(def.min_mutation_shift >= 3.0);
+
+        // #273 #32: Nested 140 KiB multi-byte UTF-8 keys + 505 leaf keys stay tightly bounded!
+        let big_seg = "é".repeat(50_000); // 100 KiB multi-byte UTF-8 key
+        let mut leaves = String::from("{");
+        for i in 0..505 {
+            if i > 0 {
+                leaves.push(',');
+            }
+            leaves.push_str(&format!("\"leaf_{i}_{big_seg}\":1"));
+        }
+        leaves.push('}');
+        let mut nested = leaves;
+        for depth in 0..6 {
+            nested = format!("{{\"d{depth}_{big_seg}\":{nested}}}");
+        }
+        let keys = extract_json_key_paths(&nested).expect("bounded json keys");
+        let total_bytes: usize = keys.iter().map(String::len).sum();
+        assert!(
+            total_bytes <= MAX_JSON_KEY_TOTAL_BYTES,
+            "aggregate key bytes {total_bytes} exceeded cap {MAX_JSON_KEY_TOTAL_BYTES}"
+        );
+        for key in &keys {
+            for seg in key.split('.') {
+                assert!(
+                    seg.len() <= MAX_JSON_KEY_SEGMENT_BYTES,
+                    "segment len {} exceeded cap {MAX_JSON_KEY_SEGMENT_BYTES}",
+                    seg.len()
+                );
+            }
+        }
     }
 }

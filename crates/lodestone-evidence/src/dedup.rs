@@ -16,6 +16,9 @@ pub const DEFAULT_MAX_FINDINGS_PER_HOST: usize = 50;
 /// Default maximum unique findings accepted per `(program_id, rule_id)` before storm suppression (`#14 §6`).
 pub const DEFAULT_MAX_FINDINGS_PER_PROGRAM_PER_RULE: usize = 25;
 
+/// Default global cross-host cap on retained deduplication records inside [`FindingStormBreaker`].
+pub const DEFAULT_MAX_TOTAL_RECORDS: usize = 50_000;
+
 /// Configuration for [`FindingStormBreaker`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StormBreakerConfig {
@@ -166,12 +169,11 @@ pub fn canonicalize_url_no_query(raw: &str) -> String {
                 (_, Some(p)) => format!(":{p}"),
             };
             let raw_path = parsed.path();
-            let norm_path = if raw_path.len() > 1 {
-                raw_path.trim_end_matches('/')
-            } else if raw_path.is_empty() {
+            let trimmed_path = raw_path.trim_end_matches('/');
+            let norm_path = if trimmed_path.is_empty() {
                 "/"
             } else {
-                raw_path
+                trimmed_path
             };
             return format!("{scheme}://{host}{port_suffix}{norm_path}");
         }
@@ -181,7 +183,12 @@ pub fn canonicalize_url_no_query(raw: &str) -> String {
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
     let norm = without_query.trim().to_ascii_lowercase();
     if norm.len() > 1 {
-        norm.trim_end_matches('/').to_owned()
+        let trimmed_path = norm.trim_end_matches('/');
+        if trimmed_path.is_empty() {
+            "/".to_owned()
+        } else {
+            trimmed_path.to_owned()
+        }
     } else {
         norm
     }
@@ -198,6 +205,17 @@ fn normalize_host_str(host: &str) -> String {
     unbracketed.trim_end_matches('.').to_ascii_lowercase()
 }
 
+fn strip_http_scheme_ascii_case_insensitive(s: &str) -> Option<&str> {
+    for prefix in ["https://", "http://"] {
+        if let Some(head) = s.get(..prefix.len()) {
+            if head.eq_ignore_ascii_case(prefix) {
+                return s.get(prefix.len()..);
+            }
+        }
+    }
+    None
+}
+
 /// Extracts the canonical host key used for per-host storm accounting.
 ///
 /// IPv6 addresses (whether bracketed in a URL, bracketed with a port, or bare) are normalized
@@ -211,10 +229,7 @@ pub fn canonical_host_key(raw: &str) -> String {
             return normalize_host_str(host);
         }
     }
-    let without_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
+    let without_scheme = strip_http_scheme_ascii_case_insensitive(trimmed).unwrap_or(trimmed);
     let authority = without_scheme
         .split(['/', '?', '#'])
         .next()
@@ -270,12 +285,23 @@ const fn status_rank(status: FindingStatus) -> u8 {
     }
 }
 
-/// Deterministic anti-storm finding deduplicator enforcing per-host (`50`) and
-/// per-`(program, rule)` (`25`) caps alongside cross-rescan resolution/reopen tracking.
+#[derive(Debug, Clone)]
+struct IndexedDedupeEntry {
+    record: DedupeRecord,
+    seq: u64,
+}
+
+/// Deterministic anti-storm finding deduplicator enforcing per-host (`50`),
+/// per-`(program, rule)` (`25`), and global cross-host (`50_000` default) caps alongside
+/// cross-rescan resolution/reopen tracking.
 #[derive(Debug, Clone)]
 pub struct FindingStormBreaker {
     config: StormBreakerConfig,
-    records: BTreeMap<String, DedupeRecord>,
+    max_total_records: usize,
+    next_seq: u64,
+    records: BTreeMap<String, IndexedDedupeEntry>,
+    active_lru: BTreeSet<(u64, String)>,
+    inactive_lru: BTreeSet<(u64, String)>,
     host_counts: BTreeMap<String, usize>,
     program_rule_counts: BTreeMap<(String, String), usize>,
     stats: StormBreakerStats,
@@ -288,22 +314,43 @@ impl Default for FindingStormBreaker {
 }
 
 impl FindingStormBreaker {
-    /// Creates a new [`FindingStormBreaker`] with default caps (`50` per host, `25` per program/rule).
+    /// Creates a new [`FindingStormBreaker`] with default caps (`50` per host, `25` per program/rule,
+    /// `50_000` global retained records).
     #[must_use]
     pub fn new() -> Self {
         Self::with_config(StormBreakerConfig::default())
     }
 
-    /// Creates a new [`FindingStormBreaker`] with explicit cap configuration.
+    /// Creates a new [`FindingStormBreaker`] with explicit cap configuration and the default
+    /// global cross-host record cap ([`DEFAULT_MAX_TOTAL_RECORDS`]).
     #[must_use]
     pub fn with_config(config: StormBreakerConfig) -> Self {
         Self {
             config,
+            max_total_records: DEFAULT_MAX_TOTAL_RECORDS,
+            next_seq: 0,
             records: BTreeMap::new(),
+            active_lru: BTreeSet::new(),
+            inactive_lru: BTreeSet::new(),
             host_counts: BTreeMap::new(),
             program_rule_counts: BTreeMap::new(),
             stats: StormBreakerStats::default(),
         }
+    }
+
+    /// Sets the global cross-host retained record cap (clamped to `>= 1`), evicting oldest
+    /// resolved/inactive records first and oldest active records if still above the new cap.
+    #[must_use]
+    pub fn with_max_total_records(mut self, max_total_records: usize) -> Self {
+        self.max_total_records = max_total_records.max(1);
+        self.evict_excess_to(self.max_total_records);
+        self
+    }
+
+    /// Returns the active global cross-host retained record ceiling.
+    #[must_use]
+    pub const fn max_total_records(&self) -> usize {
+        self.max_total_records
     }
 
     /// Returns the active cap configuration.
@@ -321,13 +368,14 @@ impl FindingStormBreaker {
     /// Looks up a deduplication record by canonical `finding_key`.
     #[must_use]
     pub fn record(&self, finding_key: &str) -> Option<&DedupeRecord> {
-        self.records.get(finding_key)
+        self.records.get(finding_key).map(|e| &e.record)
     }
 
     /// Returns the total number of retained deduplication records in memory.
     ///
-    /// Bounded strictly by accepted findings; newly storm-suppressed keys are never inserted into
-    /// the map so URL-storm honeypots cannot exhaust pod memory.
+    /// Bounded strictly by both per-host/per-rule storm caps and `max_total_records`; newly
+    /// storm-suppressed keys are never inserted into the map so URL-storm honeypots cannot
+    /// exhaust pod memory.
     #[must_use]
     pub fn record_count(&self) -> usize {
         self.records.len()
@@ -350,9 +398,39 @@ impl FindingStormBreaker {
         self.program_rule_counts.get(&key).copied().unwrap_or(0)
     }
 
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        seq
+    }
+
+    fn evict_excess_to(&mut self, target_len: usize) {
+        while self.records.len() > target_len {
+            if let Some((_, key)) = self.inactive_lru.pop_first() {
+                let _ = self.records.remove(&key);
+            } else if let Some((_, key)) = self.active_lru.pop_first() {
+                if let Some(entry) = self.records.remove(&key) {
+                    if matches!(
+                        entry.record.rescan_state,
+                        RescanFindingState::Active | RescanFindingState::Reopened
+                    ) {
+                        self.decrement_caps(
+                            &entry.record.host,
+                            &entry.record.program_id,
+                            &entry.record.rule_id,
+                        );
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Ingests a candidate or verified [`Finding`], writing its canonical `finding_key` back
     /// onto `finding.finding_key`, collapsing duplicates, reopening regressions, and enforcing
-    /// both hard storm caps (`max_findings_per_host` and `max_findings_per_program_per_rule`).
+    /// both hard storm caps (`max_findings_per_host` and `max_findings_per_program_per_rule`)
+    /// plus the global `max_total_records` retention bound.
     pub fn ingest(&mut self, finding: &mut Finding) -> DedupeOutcome {
         let key = compute_finding_key_for_finding(finding);
         finding.finding_key = key.clone();
@@ -362,39 +440,59 @@ impl FindingStormBreaker {
         let norm_rule = finding.rule_id.trim().to_ascii_lowercase();
         let observed_at = finding.last_seen_unix.max(finding.first_seen_unix);
 
-        match self.records.entry(key.clone()) {
-            Entry::Occupied(mut occ) => match occ.get().rescan_state {
+        let existing_state = self.records.get(&key).map(|e| (e.record.rescan_state, e.seq));
+
+        if let Some((state, old_seq)) = existing_state {
+            match state {
                 RescanFindingState::Active | RescanFindingState::Reopened => {
-                    let rec = occ.get_mut();
-                    rec.seen_count = rec.seen_count.saturating_add(1);
-                    rec.last_seen_unix = rec.last_seen_unix.max(observed_at);
-                    if status_rank(finding.status) > status_rank(rec.status) {
-                        rec.status = finding.status;
-                    }
-                    finding.first_seen_unix = rec.first_seen_unix;
-                    finding.last_seen_unix = rec.last_seen_unix;
+                    let new_seq = self.alloc_seq();
+                    self.active_lru.remove(&(old_seq, key.clone()));
+                    self.active_lru.insert((new_seq, key.clone()));
+                    let seen_count = if let Some(entry) = self.records.get_mut(&key) {
+                        entry.seq = new_seq;
+                        let rec = &mut entry.record;
+                        rec.seen_count = rec.seen_count.saturating_add(1);
+                        rec.last_seen_unix = rec.last_seen_unix.max(observed_at);
+                        if status_rank(finding.status) > status_rank(rec.status) {
+                            rec.status = finding.status;
+                        }
+                        finding.first_seen_unix = rec.first_seen_unix;
+                        finding.last_seen_unix = rec.last_seen_unix;
+                        rec.seen_count
+                    } else {
+                        1
+                    };
                     self.stats.duplicates_collapsed =
                         self.stats.duplicates_collapsed.saturating_add(1);
-                    DedupeOutcome::Duplicate {
+                    return DedupeOutcome::Duplicate {
                         finding_key: key,
-                        seen_count: rec.seen_count,
+                        seen_count,
                         suppressed: false,
-                    }
+                    };
                 }
                 RescanFindingState::Suppressed => {
-                    let rec = occ.get_mut();
-                    rec.seen_count = rec.seen_count.saturating_add(1);
-                    rec.last_seen_unix = rec.last_seen_unix.max(observed_at);
-                    finding.status = FindingStatus::SuppressedNoise;
-                    finding.first_seen_unix = rec.first_seen_unix;
-                    finding.last_seen_unix = rec.last_seen_unix;
+                    let new_seq = self.alloc_seq();
+                    self.inactive_lru.remove(&(old_seq, key.clone()));
+                    self.inactive_lru.insert((new_seq, key.clone()));
+                    let seen_count = if let Some(entry) = self.records.get_mut(&key) {
+                        entry.seq = new_seq;
+                        let rec = &mut entry.record;
+                        rec.seen_count = rec.seen_count.saturating_add(1);
+                        rec.last_seen_unix = rec.last_seen_unix.max(observed_at);
+                        finding.status = FindingStatus::SuppressedNoise;
+                        finding.first_seen_unix = rec.first_seen_unix;
+                        finding.last_seen_unix = rec.last_seen_unix;
+                        rec.seen_count
+                    } else {
+                        1
+                    };
                     self.stats.duplicates_collapsed =
                         self.stats.duplicates_collapsed.saturating_add(1);
-                    DedupeOutcome::Duplicate {
+                    return DedupeOutcome::Duplicate {
                         finding_key: key,
-                        seen_count: rec.seen_count,
+                        seen_count,
                         suppressed: true,
-                    }
+                    };
                 }
                 RescanFindingState::Resolved => {
                     if let Some(reason) = check_caps(
@@ -405,11 +503,15 @@ impl FindingStormBreaker {
                         &norm_program,
                         &norm_rule,
                     ) {
-                        let rec = occ.get_mut();
-                        rec.seen_count = rec.seen_count.saturating_add(1);
-                        rec.last_seen_unix = rec.last_seen_unix.max(observed_at);
-                        rec.rescan_state = RescanFindingState::Suppressed;
-                        rec.status = FindingStatus::SuppressedNoise;
+                        // Keep `rescan_state == RescanFindingState::Resolved` so the finding is
+                        // NOT permanently locked into `Suppressed` once storm counts subside.
+                        if let Some(entry) = self.records.get_mut(&key) {
+                            let rec = &mut entry.record;
+                            rec.seen_count = rec.seen_count.saturating_add(1);
+                            rec.last_seen_unix = rec.last_seen_unix.max(observed_at);
+                            finding.first_seen_unix = rec.first_seen_unix;
+                            finding.last_seen_unix = rec.last_seen_unix;
+                        }
                         finding.status = FindingStatus::SuppressedNoise;
                         record_storm_stat(&mut self.stats, &reason);
                         return DedupeOutcome::SuppressedStorm {
@@ -425,54 +527,73 @@ impl FindingStormBreaker {
                         &norm_program,
                         &norm_rule,
                     );
-                    let rec = occ.get_mut();
-                    let prior_resolved_unix = rec.last_resolved_unix.unwrap_or(rec.last_seen_unix);
-                    rec.rescan_state = RescanFindingState::Reopened;
-                    rec.reopen_count = rec.reopen_count.saturating_add(1);
-                    rec.seen_count = rec.seen_count.saturating_add(1);
-                    rec.last_seen_unix = rec.last_seen_unix.max(observed_at);
-                    if status_rank(finding.status) >= status_rank(FindingStatus::Candidate) {
-                        rec.status = finding.status;
-                    }
-                    finding.first_seen_unix = rec.first_seen_unix;
-                    finding.last_seen_unix = rec.last_seen_unix;
+                    let new_seq = self.alloc_seq();
+                    self.inactive_lru.remove(&(old_seq, key.clone()));
+                    self.active_lru.insert((new_seq, key.clone()));
+                    let (reopen_count, prior_resolved_unix) =
+                        if let Some(entry) = self.records.get_mut(&key) {
+                            entry.seq = new_seq;
+                            let rec = &mut entry.record;
+                            let prior = rec.last_resolved_unix.unwrap_or(rec.last_seen_unix);
+                            rec.rescan_state = RescanFindingState::Reopened;
+                            rec.reopen_count = rec.reopen_count.saturating_add(1);
+                            rec.seen_count = rec.seen_count.saturating_add(1);
+                            rec.last_seen_unix = rec.last_seen_unix.max(observed_at);
+                            if status_rank(finding.status) >= status_rank(FindingStatus::Candidate)
+                            {
+                                rec.status = finding.status;
+                            }
+                            finding.first_seen_unix = rec.first_seen_unix;
+                            finding.last_seen_unix = rec.last_seen_unix;
+                            (rec.reopen_count, prior)
+                        } else {
+                            (1, observed_at)
+                        };
                     self.stats.reopened = self.stats.reopened.saturating_add(1);
-                    DedupeOutcome::Reopened {
+                    return DedupeOutcome::Reopened {
                         finding_key: key,
-                        reopen_count: rec.reopen_count,
+                        reopen_count,
                         prior_resolved_unix,
-                    }
-                }
-            },
-            Entry::Vacant(vac) => {
-                // New finding key: enforce per-host and per-(program, rule) storm ceilings.
-                // Do NOT insert unbounded newly-suppressed keys into `self.records` so honeypot
-                // URL storms cannot exhaust pod RAM (#96 #10).
-                if let Some(reason) = check_caps(
-                    &self.config,
-                    &self.host_counts,
-                    &self.program_rule_counts,
-                    &host,
-                    &norm_program,
-                    &norm_rule,
-                ) {
-                    finding.status = FindingStatus::SuppressedNoise;
-                    record_storm_stat(&mut self.stats, &reason);
-                    return DedupeOutcome::SuppressedStorm {
-                        finding_key: key,
-                        reason,
                     };
                 }
+            }
+        }
 
-                increment_caps(
-                    &mut self.host_counts,
-                    &mut self.program_rule_counts,
-                    &host,
-                    &norm_program,
-                    &norm_rule,
-                );
-                self.stats.accepted_new = self.stats.accepted_new.saturating_add(1);
-                vac.insert(DedupeRecord {
+        // New finding key: enforce per-host and per-(program, rule) storm ceilings.
+        // Do NOT insert unbounded newly-suppressed keys into `self.records` so honeypot
+        // URL storms cannot exhaust pod RAM (#96 #10).
+        if let Some(reason) = check_caps(
+            &self.config,
+            &self.host_counts,
+            &self.program_rule_counts,
+            &host,
+            &norm_program,
+            &norm_rule,
+        ) {
+            finding.status = FindingStatus::SuppressedNoise;
+            record_storm_stat(&mut self.stats, &reason);
+            return DedupeOutcome::SuppressedStorm {
+                finding_key: key,
+                reason,
+            };
+        }
+
+        // Enforce the global cross-host entry cap cleanly before inserting a new key.
+        self.evict_excess_to(self.max_total_records.saturating_sub(1));
+
+        increment_caps(
+            &mut self.host_counts,
+            &mut self.program_rule_counts,
+            &host,
+            &norm_program,
+            &norm_rule,
+        );
+        self.stats.accepted_new = self.stats.accepted_new.saturating_add(1);
+        let seq = self.alloc_seq();
+        self.active_lru.insert((seq, key.clone()));
+        if let Entry::Vacant(vac) = self.records.entry(key.clone()) {
+            vac.insert(IndexedDedupeEntry {
+                record: DedupeRecord {
                     finding_key: key.clone(),
                     program_id: norm_program,
                     host,
@@ -484,29 +605,44 @@ impl FindingStormBreaker {
                     seen_count: 1,
                     reopen_count: 0,
                     last_resolved_unix: None,
-                });
-                DedupeOutcome::AcceptedNew { finding_key: key }
-            }
+                },
+                seq,
+            });
         }
+        DedupeOutcome::AcceptedNew { finding_key: key }
     }
 
     /// Marks an active or reopened finding as `Resolved` (e.g., remediated on a subsequent rescan),
     /// freeing its active storm-cap slot while keeping its history so a regression cleanly reopens.
     pub fn mark_resolved(&mut self, finding_key: &str, resolved_at_unix: i64) -> bool {
-        let Some(rec) = self.records.get_mut(finding_key) else {
+        let Some((old_seq, host, prog, rule)) = self.records.get(finding_key).and_then(|entry| {
+            if matches!(
+                entry.record.rescan_state,
+                RescanFindingState::Active | RescanFindingState::Reopened
+            ) {
+                Some((
+                    entry.seq,
+                    entry.record.host.clone(),
+                    entry.record.program_id.clone(),
+                    entry.record.rule_id.clone(),
+                ))
+            } else {
+                None
+            }
+        }) else {
             return false;
         };
-        if !matches!(
-            rec.rescan_state,
-            RescanFindingState::Active | RescanFindingState::Reopened
-        ) {
-            return false;
+
+        let new_seq = self.alloc_seq();
+        let key_owned = finding_key.to_owned();
+        self.active_lru.remove(&(old_seq, key_owned.clone()));
+        self.inactive_lru.insert((new_seq, key_owned));
+
+        if let Some(entry) = self.records.get_mut(finding_key) {
+            entry.seq = new_seq;
+            entry.record.rescan_state = RescanFindingState::Resolved;
+            entry.record.last_resolved_unix = Some(resolved_at_unix);
         }
-        let host = rec.host.clone();
-        let prog = rec.program_id.clone();
-        let rule = rec.rule_id.clone();
-        rec.rescan_state = RescanFindingState::Resolved;
-        rec.last_resolved_unix = Some(resolved_at_unix);
         self.decrement_caps(&host, &prog, &rule);
         true
     }
@@ -525,15 +661,15 @@ impl FindingStormBreaker {
         let to_resolve: Vec<String> = self
             .records
             .values()
-            .filter(|rec| {
-                rec.program_id == norm_program
+            .filter(|entry| {
+                entry.record.program_id == norm_program
                     && matches!(
-                        rec.rescan_state,
+                        entry.record.rescan_state,
                         RescanFindingState::Active | RescanFindingState::Reopened
                     )
-                    && !observed_keys.contains(&rec.finding_key)
+                    && !observed_keys.contains(&entry.record.finding_key)
             })
-            .map(|rec| rec.finding_key.clone())
+            .map(|entry| entry.record.finding_key.clone())
             .collect();
 
         for key in &to_resolve {
@@ -545,12 +681,16 @@ impl FindingStormBreaker {
     fn decrement_caps(&mut self, host: &str, program_id: &str, rule_id: &str) {
         if let Some(c) = self.host_counts.get_mut(host) {
             *c = c.saturating_sub(1);
+            if *c == 0 {
+                self.host_counts.remove(host);
+            }
         }
-        if let Some(c) = self
-            .program_rule_counts
-            .get_mut(&(program_id.to_owned(), rule_id.to_owned()))
-        {
+        let pr_key = (program_id.to_owned(), rule_id.to_owned());
+        if let Some(c) = self.program_rule_counts.get_mut(&pr_key) {
             *c = c.saturating_sub(1);
+            if *c == 0 {
+                self.program_rule_counts.remove(&pr_key);
+            }
         }
     }
 }
@@ -863,7 +1003,8 @@ mod tests {
             DedupeOutcome::AcceptedNew { .. }
         ));
 
-        // Trying to reopen k1 while host is at cap -> SuppressedStorm, and subsequent sighting is Duplicate(suppressed=true).
+        // Trying to reopen k1 while host is at cap -> SuppressedStorm, while keeping k1
+        // in `Resolved` state (never permanently locked into `Suppressed`).
         let mut f1_again = sample_finding(
             "hackerone:acme",
             "https://api.acme.test/v1/a",
@@ -879,15 +1020,120 @@ mod tests {
             }
         ));
         assert_eq!(f1_again.status, FindingStatus::SuppressedNoise);
+        assert_eq!(
+            sb.record(&k1).expect("rec").rescan_state,
+            RescanFindingState::Resolved
+        );
+        // Repeated sighting while still at cap continues to return SuppressedStorm.
         assert!(matches!(
             sb.ingest(&mut f1_again),
-            DedupeOutcome::Duplicate {
-                suppressed: true,
+            DedupeOutcome::SuppressedStorm {
+                reason: StormCapReason::HostLimitExceeded { limit: 1, .. },
                 ..
             }
         ));
-        // Resolving a suppressed record returns false.
+        // Resolving an already-resolved record returns false.
         assert!(!sb.mark_resolved(&k1, 1_700_000_500));
+
+        // Once the active finding on the host resolves (freeing capacity), k1 cleanly reopens!
+        assert!(sb.mark_resolved(&f2.finding_key, 1_700_000_550));
+        assert_eq!(sb.active_count_for_host("api.acme.test"), 0);
+        let mut f1_reopen = sample_finding(
+            "hackerone:acme",
+            "https://api.acme.test/v1/a",
+            "r1",
+            "m1",
+            1_700_000_600,
+        );
+        assert!(matches!(
+            sb.ingest(&mut f1_reopen),
+            DedupeOutcome::Reopened {
+                reopen_count: 1,
+                prior_resolved_unix: 1_700_000_200,
+                ..
+            }
+        ));
+        assert_eq!(
+            sb.record(&k1).expect("rec").rescan_state,
+            RescanFindingState::Reopened
+        );
+    }
+
+    #[test]
+    fn canonicalize_url_no_query_normalizes_multi_slash_roots_consistently() {
+        assert_eq!(
+            canonicalize_url_no_query("https://example.com//"),
+            "https://example.com/"
+        );
+        assert_eq!(
+            canonicalize_url_no_query("https://example.com///?a=1#frag"),
+            "https://example.com/"
+        );
+        assert_eq!(
+            canonicalize_url_no_query("https://example.com/"),
+            "https://example.com/"
+        );
+        assert_eq!(canonicalize_url_no_query("///"), "/");
+        assert_eq!(
+            compute_finding_key("h1:acme", "https://example.com//", "r1", "m1"),
+            compute_finding_key("h1:acme", "https://example.com/", "r1", "m1"),
+        );
+    }
+
+    #[test]
+    fn storm_breaker_enforces_global_cross_host_cap_preferring_resolved_eviction() {
+        let mut sb = FindingStormBreaker::new().with_max_total_records(4);
+        assert_eq!(sb.max_total_records(), 4);
+
+        let mut keys = Vec::new();
+        for i in 0..4 {
+            let mut f = sample_finding(
+                "hackerone:acme",
+                &format!("https://host-{i}.acme.test/ep"),
+                &format!("rule-{i}"),
+                "m1",
+                1_700_000_000 + i as i64,
+            );
+            let k = match sb.ingest(&mut f) {
+                DedupeOutcome::AcceptedNew { finding_key } => finding_key,
+                other => panic!("expected AcceptedNew, got {other:?}"),
+            };
+            keys.push(k);
+        }
+        assert_eq!(sb.record_count(), 4);
+
+        // Mark host-2 resolved so eviction should evict the resolved entry before active entries.
+        assert!(sb.mark_resolved(&keys[2], 1_700_000_100));
+        assert_eq!(sb.active_count_for_host("host-2.acme.test"), 0);
+
+        let mut f4 = sample_finding(
+            "hackerone:acme",
+            "https://host-4.acme.test/ep",
+            "rule-4",
+            "m1",
+            1_700_000_200,
+        );
+        assert!(matches!(sb.ingest(&mut f4), DedupeOutcome::AcceptedNew { .. }));
+        assert_eq!(sb.record_count(), 4);
+        assert!(sb.record(&keys[2]).is_none(), "resolved record must evict first");
+        assert!(sb.record(&keys[0]).is_some());
+        assert!(sb.record(&keys[1]).is_some());
+        assert!(sb.record(&keys[3]).is_some());
+
+        // With all 4 active, inserting host-5 evicts oldest active (host-0) and decrements its caps.
+        let mut f5 = sample_finding(
+            "hackerone:acme",
+            "https://host-5.acme.test/ep",
+            "rule-5",
+            "m1",
+            1_700_000_300,
+        );
+        assert!(matches!(sb.ingest(&mut f5), DedupeOutcome::AcceptedNew { .. }));
+        assert_eq!(sb.record_count(), 4);
+        assert!(sb.record(&keys[0]).is_none(), "oldest active record must evict");
+        assert_eq!(sb.active_count_for_host("host-0.acme.test"), 0);
+        assert_eq!(sb.active_count_for_program_rule("hackerone:acme", "rule-0"), 0);
+        assert_eq!(sb.active_count_for_host("host-5.acme.test"), 1);
     }
 
     #[test]
@@ -972,6 +1218,187 @@ mod tests {
             sb.record(&k_b).expect("beta rec").rescan_state,
             RescanFindingState::Active
         );
+    }
+
+    #[test]
+    fn uppercase_scheme_fallback_status_ranks_reopen_suppressed_and_shrink_eviction() {
+        // #320 #38: ASCII case-insensitive https:// and http:// fallback when Url::parse fails.
+        assert_eq!(
+            canonical_host_key("HTTPS://api.{env}.test:8443/v1/users"),
+            "api.{env}.test"
+        );
+        assert_eq!(
+            canonical_host_key("HTTP://user:pass@API.ACME.TEST:99999/v1"),
+            "api.acme.test"
+        );
+        assert_eq!(
+            canonical_host_key("HtTpS://[2001:0DB8::1]:99999/health"),
+            "2001:db8::1"
+        );
+        assert_eq!(canonical_host_key("€€€host.test:8080/x"), "€€€host.test");
+        assert_eq!(canonicalize_url_no_query("/"), "/");
+        assert_eq!(
+            canonicalize_url_no_query("ftp://FILES.ACME.TEST/pub/"),
+            "ftp://files.acme.test/pub"
+        );
+
+        // Cover all 6 `status_rank` arms monotonically from SuppressedNoise -> PendingHumanReview.
+        let mut sb = FindingStormBreaker::default();
+        let statuses = [
+            FindingStatus::SuppressedNoise,
+            FindingStatus::TransientOrFalsePositive,
+            FindingStatus::Candidate,
+            FindingStatus::DisputedNeedsHumanReview,
+            FindingStatus::Corroborated,
+            FindingStatus::PendingHumanReview,
+        ];
+        let mut key = String::new();
+        for (i, &st) in statuses.iter().enumerate() {
+            let mut f = sample_finding(
+                "hackerone:ranks",
+                "https://ranks.acme.test/ep",
+                "rule-rank",
+                "m1",
+                1_700_000_000 + i as i64,
+            );
+            f.status = st;
+            let out = sb.ingest(&mut f);
+            if i == 0 {
+                key = match out {
+                    DedupeOutcome::AcceptedNew { finding_key } => finding_key,
+                    other => panic!("expected AcceptedNew, got {other:?}"),
+                };
+            } else {
+                assert!(matches!(out, DedupeOutcome::Duplicate { .. }));
+            }
+            assert_eq!(sb.record(&key).expect("rec").status, st);
+        }
+
+        // Resolve and reopen with a low status (below Candidate) -> keeps prior status.
+        assert!(sb.mark_resolved(&key, 1_700_000_500));
+        let mut f_low_reopen = sample_finding(
+            "hackerone:ranks",
+            "https://ranks.acme.test/ep",
+            "rule-rank",
+            "m1",
+            1_700_000_600,
+        );
+        f_low_reopen.status = FindingStatus::TransientOrFalsePositive;
+        assert!(matches!(
+            sb.ingest(&mut f_low_reopen),
+            DedupeOutcome::Reopened {
+                reopen_count: 1,
+                prior_resolved_unix: 1_700_000_500,
+                ..
+            }
+        ));
+        assert_eq!(
+            sb.record(&key).expect("rec").status,
+            FindingStatus::PendingHumanReview
+        );
+
+        // Reconcile when finding is `Reopened` and absent -> resolves cleanly.
+        let rec_resolved =
+            sb.reconcile_completed_rescan("hackerone:ranks", &BTreeSet::new(), 1_700_000_700);
+        assert_eq!(rec_resolved, vec![key.clone()]);
+
+        // Exercise `RescanFindingState::Suppressed` branch in `ingest` (retained legacy state).
+        let sup_key = compute_finding_key(
+            "hackerone:ranks",
+            "https://sup.acme.test/ep",
+            "rule-sup",
+            "m1",
+        );
+        let sup_seq = sb.alloc_seq();
+        sb.inactive_lru.insert((sup_seq, sup_key.clone()));
+        sb.records.insert(
+            sup_key.clone(),
+            IndexedDedupeEntry {
+                record: DedupeRecord {
+                    finding_key: sup_key.clone(),
+                    program_id: "hackerone:ranks".into(),
+                    host: "sup.acme.test".into(),
+                    rule_id: "rule-sup".into(),
+                    status: FindingStatus::SuppressedNoise,
+                    rescan_state: RescanFindingState::Suppressed,
+                    first_seen_unix: 1_700_000_000,
+                    last_seen_unix: 1_700_000_010,
+                    seen_count: 1,
+                    reopen_count: 0,
+                    last_resolved_unix: None,
+                },
+                seq: sup_seq,
+            },
+        );
+        let mut f_sup = sample_finding(
+            "hackerone:ranks",
+            "https://sup.acme.test/ep",
+            "rule-sup",
+            "m1",
+            1_700_000_800,
+        );
+        assert!(matches!(
+            sb.ingest(&mut f_sup),
+            DedupeOutcome::Duplicate {
+                seen_count: 2,
+                suppressed: true,
+                ..
+            }
+        ));
+        assert_eq!(f_sup.status, FindingStatus::SuppressedNoise);
+
+        // Global cap shrink via `with_max_total_records` evicts inactive first, then active
+        // (decrementing caps both from 2->1 and 1->0 with zero-count map pruning), and clamps 0->1.
+        let mut sb2 = FindingStormBreaker::new();
+        let mut active_keys = Vec::new();
+        for i in 0..3 {
+            let mut f = sample_finding(
+                "hackerone:cap",
+                &format!("https://shared.cap.test/ep/{i}"),
+                "shared-rule",
+                "m1",
+                1_700_001_000 + i as i64,
+            );
+            let k = match sb2.ingest(&mut f) {
+                DedupeOutcome::AcceptedNew { finding_key } => finding_key,
+                other => panic!("unexpected {other:?}"),
+            };
+            active_keys.push(k);
+        }
+        assert!(sb2.mark_resolved(&active_keys[1], 1_700_001_100));
+        assert_eq!(sb2.active_count_for_host("shared.cap.test"), 2);
+        let sb2 = sb2.with_max_total_records(1);
+        assert_eq!(sb2.record_count(), 1);
+        assert!(sb2.record(&active_keys[1]).is_none());
+        assert!(sb2.record(&active_keys[0]).is_none());
+        assert!(sb2.record(&active_keys[2]).is_some());
+        assert_eq!(sb2.active_count_for_host("shared.cap.test"), 1);
+        assert_eq!(
+            sb2.active_count_for_program_rule("hackerone:cap", "shared-rule"),
+            1
+        );
+
+        // Clamping 0 -> 1 still keeps 1 record; inserting a new host evicts last shared.cap.test
+        // and prunes zero counts cleanly.
+        let mut sb3 = sb2.with_max_total_records(0);
+        assert_eq!(sb3.max_total_records(), 1);
+        let mut f_new = sample_finding(
+            "hackerone:cap",
+            "https://other.cap.test/ep/0",
+            "other-rule",
+            "m1",
+            1_700_001_500,
+        );
+        assert!(matches!(
+            sb3.ingest(&mut f_new),
+            DedupeOutcome::AcceptedNew { .. }
+        ));
+        assert_eq!(sb3.active_count_for_host("shared.cap.test"), 0);
+        assert_eq!(
+            sb3.active_count_for_program_rule("hackerone:cap", "shared-rule"),
+            0
+        );
+        assert_eq!(sb3.active_count_for_host("other.cap.test"), 1);
     }
 
     proptest::proptest! {

@@ -44,9 +44,9 @@ use crate::migrations::{open_reader_connection, open_writer_connection};
 use crate::models::{
     clamp_query_limit, decode_seen_hashes_zblob, encode_seen_hashes_zblob, ArtifactSnapshot,
     AssetRecord, AssetSnapshot, AuditLogEntry, BanditShardContribution, BanditShardDelta,
-    BanditStateRecord, CalibrationSample, ChaosProgramState, HypothesisEdge, JepaCheckpointRecord,
-    LatentPrototype, LeaseReclaimStats, ScopeSnapshotRecord, ScopeSwapResult, StackCwePrior,
-    StageWatermark, StoreConfig, StoreMetrics, SyncCursorRecord, WalCheckpointMode,
+    BanditStateRecord, CalibrationSample, ChaosProgramState, ChaosProgramSummary, HypothesisEdge,
+    JepaCheckpointRecord, LatentPrototype, LeaseReclaimStats, ScopeSnapshotRecord, ScopeSwapResult,
+    StackCwePrior, StageWatermark, StoreConfig, StoreMetrics, SyncCursorRecord, WalCheckpointMode,
     WalCheckpointStats,
 };
 use crate::sync::{DeltaImportReport, SyncDeltaRecord};
@@ -332,13 +332,25 @@ enum ImmediateOp {
         asset: AssetRecord,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    UpsertAssets {
+        assets: Vec<AssetRecord>,
+        reply: oneshot::Sender<Result<u64, StoreError>>,
+    },
     UpsertGraphNode {
         node: GraphNode,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    UpsertGraphNodes {
+        nodes: Vec<GraphNode>,
+        reply: oneshot::Sender<Result<u64, StoreError>>,
+    },
     UpsertGraphEdge {
         edge: GraphEdge,
         reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    UpsertGraphEdges {
+        edges: Vec<GraphEdge>,
+        reply: oneshot::Sender<Result<u64, StoreError>>,
     },
     UpsertStackCwePrior {
         prior: StackCwePrior,
@@ -1046,7 +1058,7 @@ impl LodestoneStore {
                             attempt_count, max_attempts, leased_by, lease_expires_at, \
                             resume_at_unix, checkpoint_json, created_at_unix, updated_at_unix \
                      FROM work_units WHERE program_id = ?1 AND status = ?2 \
-                     ORDER BY priority_score DESC, created_at_unix ASC LIMIT ?3",
+                     ORDER BY priority_score DESC, created_at_unix ASC, work_id ASC LIMIT ?3",
                     params![p, s, lim],
                     read_work_unit_tuple,
                 )?,
@@ -1056,7 +1068,7 @@ impl LodestoneStore {
                             attempt_count, max_attempts, leased_by, lease_expires_at, \
                             resume_at_unix, checkpoint_json, created_at_unix, updated_at_unix \
                      FROM work_units WHERE program_id = ?1 \
-                     ORDER BY priority_score DESC, created_at_unix ASC LIMIT ?2",
+                     ORDER BY priority_score DESC, created_at_unix ASC, work_id ASC LIMIT ?2",
                     params![p, lim],
                     read_work_unit_tuple,
                 )?,
@@ -1066,7 +1078,7 @@ impl LodestoneStore {
                             attempt_count, max_attempts, leased_by, lease_expires_at, \
                             resume_at_unix, checkpoint_json, created_at_unix, updated_at_unix \
                      FROM work_units WHERE status = ?1 \
-                     ORDER BY priority_score DESC, created_at_unix ASC LIMIT ?2",
+                     ORDER BY priority_score DESC, created_at_unix ASC, work_id ASC LIMIT ?2",
                     params![s, lim],
                     read_work_unit_tuple,
                 )?,
@@ -1076,7 +1088,7 @@ impl LodestoneStore {
                             attempt_count, max_attempts, leased_by, lease_expires_at, \
                             resume_at_unix, checkpoint_json, created_at_unix, updated_at_unix \
                      FROM work_units \
-                     ORDER BY priority_score DESC, created_at_unix ASC LIMIT ?1",
+                     ORDER BY priority_score DESC, created_at_unix ASC, work_id ASC LIMIT ?1",
                     params![lim],
                     read_work_unit_tuple,
                 )?,
@@ -1096,6 +1108,19 @@ impl LodestoneStore {
     /// Returns [`StoreError`] on transaction failure.
     pub async fn upsert_asset(&self, asset: AssetRecord) -> Result<(), StoreError> {
         self.call_immediate(|reply| ImmediateOp::UpsertAsset { asset, reply })
+            .await
+    }
+
+    /// Immediately upserts a batch of [`AssetRecord`]s inside a single `BEGIN IMMEDIATE`
+    /// transaction honoring `UNIQUE(program_id, canonical_value)`, returning the upserted count.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on transaction failure.
+    pub async fn upsert_assets(&self, assets: Vec<AssetRecord>) -> Result<u64, StoreError> {
+        if assets.is_empty() {
+            return Ok(0);
+        }
+        self.call_immediate(|reply| ImmediateOp::UpsertAssets { assets, reply })
             .await
     }
 
@@ -1546,12 +1571,15 @@ impl LodestoneStore {
     ) -> Result<Vec<HypothesisEdge>, StoreError> {
         let hid = hypothesis_id.to_owned();
         self.read(move |conn| {
-            query_all(
+            let mut edges = query_all(
                 conn,
                 "SELECT parent_hypothesis_id, child_hypothesis_id, relation, created_at, updated_at \
                  FROM hypothesis_edges \
-                 WHERE parent_hypothesis_id = ?1 OR child_hypothesis_id = ?1 \
-                 ORDER BY created_at ASC, parent_hypothesis_id ASC, child_hypothesis_id ASC",
+                 WHERE parent_hypothesis_id = ?1 \
+                 UNION ALL \
+                 SELECT parent_hypothesis_id, child_hypothesis_id, relation, created_at, updated_at \
+                 FROM hypothesis_edges \
+                 WHERE child_hypothesis_id = ?1 AND parent_hypothesis_id != ?1",
                 params![hid],
                 |row| {
                     Ok(HypothesisEdge {
@@ -1562,7 +1590,20 @@ impl LodestoneStore {
                         updated_at: row.get(4)?,
                     })
                 },
-            )
+            )?;
+            edges.sort_unstable_by(|a, b| {
+                (
+                    a.created_at,
+                    a.parent_hypothesis_id.as_str(),
+                    a.child_hypothesis_id.as_str(),
+                )
+                    .cmp(&(
+                        b.created_at,
+                        b.parent_hypothesis_id.as_str(),
+                        b.child_hypothesis_id.as_str(),
+                    ))
+            });
+            Ok(edges)
         })
         .await
     }
@@ -1580,6 +1621,23 @@ impl LodestoneStore {
             .await
     }
 
+    /// Immediately upserts a batch of OAM-Lite [`GraphNode`]s inside a single `BEGIN IMMEDIATE`
+    /// transaction, returning the number of upserted nodes.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on transaction failure.
+    pub async fn upsert_graph_nodes(&self, nodes: &[GraphNode]) -> Result<u64, StoreError> {
+        if nodes.is_empty() {
+            return Ok(0);
+        }
+        let owned = nodes.to_vec();
+        self.call_immediate(|reply| ImmediateOp::UpsertGraphNodes {
+            nodes: owned,
+            reply,
+        })
+        .await
+    }
+
     /// Immediately upserts an OAM-Lite [`GraphEdge`] (`BEGIN IMMEDIATE`).
     ///
     /// # Errors
@@ -1587,6 +1645,23 @@ impl LodestoneStore {
     pub async fn upsert_graph_edge(&self, edge: GraphEdge) -> Result<(), StoreError> {
         self.call_immediate(|reply| ImmediateOp::UpsertGraphEdge { edge, reply })
             .await
+    }
+
+    /// Immediately upserts a batch of OAM-Lite [`GraphEdge`]s inside a single `BEGIN IMMEDIATE`
+    /// transaction, returning the number of upserted edges.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on transaction failure.
+    pub async fn upsert_graph_edges(&self, edges: &[GraphEdge]) -> Result<u64, StoreError> {
+        if edges.is_empty() {
+            return Ok(0);
+        }
+        let owned = edges.to_vec();
+        self.call_immediate(|reply| ImmediateOp::UpsertGraphEdges {
+            edges: owned,
+            reply,
+        })
+        .await
     }
 
     /// Enqueues an OAM-Lite [`GraphNode`] onto the batched write queue.
@@ -1654,8 +1729,9 @@ impl LodestoneStore {
                 conn,
                 "SELECT e.src_node_id, e.dst_node_id, e.relation, e.weight_millis \
                  FROM graph_edges e \
-                 INNER JOIN graph_nodes n ON n.node_id = e.src_node_id \
-                 WHERE n.program_id = ?1 \
+                 WHERE e.src_node_id IN ( \
+                     SELECT n.node_id FROM graph_nodes n WHERE n.program_id = ?1 \
+                 ) \
                  ORDER BY e.src_node_id ASC, e.dst_node_id ASC, e.relation ASC",
                 params![pid],
                 read_graph_edge_row,
@@ -1718,6 +1794,38 @@ impl LodestoneStore {
                  FROM chaos_program_state ORDER BY program_id ASC",
                 [],
                 read_chaos_state_row,
+            )
+        })
+        .await
+    }
+
+    /// Lists lightweight blob-less [`ChaosProgramSummary`] metadata for all tracked Chaos
+    /// programs without loading `seen_hashes_zblob` from SQLite.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on query failure.
+    pub async fn list_chaos_program_summaries(
+        &self,
+    ) -> Result<Vec<ChaosProgramSummary>, StoreError> {
+        self.read(move |conn| {
+            query_all(
+                conn,
+                "SELECT program_id, chaos_name, chaos_url, etag, last_modified, \
+                        last_updated, last_count, updated_at \
+                 FROM chaos_program_state ORDER BY program_id ASC",
+                [],
+                |row| {
+                    Ok(ChaosProgramSummary {
+                        program_id: row.get(0)?,
+                        chaos_name: row.get(1)?,
+                        chaos_url: row.get(2)?,
+                        etag: row.get(3)?,
+                        last_modified: row.get(4)?,
+                        last_updated: row.get(5)?,
+                        last_count: row.get::<_, i64>(6)?.max(0) as u64,
+                        updated_at: row.get(7)?,
+                    })
+                },
             )
         })
         .await
@@ -2399,6 +2507,10 @@ fn writer_thread_loop(
     let mut seq_gen = SyncSeqGen::load(&conn);
     let mut batch_deadline: Option<Instant> = None;
     let mut next_checkpoint_at = Instant::now() + config.checkpoint_interval;
+    let mut commits_since_wal_check: u64 = 0;
+    let mut wal_size_checkpoint_due = false;
+    let wal_soft_trigger_bytes = (config.wal_truncate_threshold_bytes / 2).max(1);
+    const WAL_CHECKPOINT_COMMIT_INTERVAL: u64 = 256;
     let wal_path = wal_path_for(&config.db_path);
 
     loop {
@@ -2414,11 +2526,20 @@ fn writer_thread_loop(
             let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
 
             loop {
+                let now = Instant::now();
+                // Service periodic / WAL-size checkpoints BEFORE popping immediate or batched
+                // writes so sustained write storms can never starve WAL checkpointing.
+                if !guard.shutdown && (wal_size_checkpoint_due || now >= next_checkpoint_at) {
+                    wal_size_checkpoint_due = false;
+                    next_checkpoint_at = now + config.checkpoint_interval;
+                    commits_since_wal_check = 0;
+                    break NextWork::PeriodicCheckpoint;
+                }
+
                 if let Some(imm) = guard.immediate.pop_front() {
                     break NextWork::Immediate(Box::new(imm));
                 }
 
-                let now = Instant::now();
                 if !guard.batched.is_empty() && batch_deadline.is_none() {
                     batch_deadline = Some(now + config.batch_flush_interval);
                 }
@@ -2443,11 +2564,6 @@ fn writer_thread_loop(
                     break NextWork::Shutdown;
                 }
 
-                if now >= next_checkpoint_at {
-                    next_checkpoint_at = now + config.checkpoint_interval;
-                    break NextWork::PeriodicCheckpoint;
-                }
-
                 let next_wake = match batch_deadline {
                     Some(dl) => dl.min(next_checkpoint_at),
                     None => next_checkpoint_at,
@@ -2464,6 +2580,10 @@ fn writer_thread_loop(
 
         match action {
             NextWork::Immediate(op) => {
+                let is_manual_checkpoint = matches!(
+                    *op,
+                    ImmediateOp::CheckpointPassive { .. } | ImmediateOp::ForceWalTruncate { .. }
+                );
                 // Before causal/revocation barrier operations, drain all queued batched writes
                 // in a bounded stabilization loop so buffered asset upserts or telemetry cannot
                 // slip behind a scope swap/cancel or delta import/truncate.
@@ -2500,9 +2620,16 @@ fn writer_thread_loop(
                             flush_res = Err(err);
                             break;
                         }
+                        commits_since_wal_check = commits_since_wal_check.saturating_add(1);
                     }
                     if let ImmediateOp::FlushBatched { reply } = *op {
                         let _ = reply.send(flush_res.map(|()| drained_count));
+                        if commits_since_wal_check >= WAL_CHECKPOINT_COMMIT_INTERVAL {
+                            commits_since_wal_check = 0;
+                            if file_len_or_zero(&wal_path) >= wal_soft_trigger_bytes {
+                                wal_size_checkpoint_due = true;
+                            }
+                        }
                         continue;
                     }
                     if let Err(err) = flush_res {
@@ -2533,6 +2660,19 @@ fn writer_thread_loop(
                     *op,
                     &metrics,
                 );
+                if is_manual_checkpoint {
+                    commits_since_wal_check = 0;
+                    wal_size_checkpoint_due = false;
+                    next_checkpoint_at = Instant::now() + config.checkpoint_interval;
+                } else {
+                    commits_since_wal_check = commits_since_wal_check.saturating_add(1);
+                    if commits_since_wal_check >= WAL_CHECKPOINT_COMMIT_INTERVAL {
+                        commits_since_wal_check = 0;
+                        if file_len_or_zero(&wal_path) >= wal_soft_trigger_bytes {
+                            wal_size_checkpoint_due = true;
+                        }
+                    }
+                }
             }
             NextWork::Batch(items) => {
                 let (ops, permits): (Vec<BatchedOp>, Vec<OwnedSemaphorePermit>) =
@@ -2543,6 +2683,13 @@ fn writer_thread_loop(
                     warn!(error = %err, "batched SQLite flush encountered error");
                 }
                 drop(permits);
+                commits_since_wal_check = commits_since_wal_check.saturating_add(1);
+                if commits_since_wal_check >= WAL_CHECKPOINT_COMMIT_INTERVAL {
+                    commits_since_wal_check = 0;
+                    if file_len_or_zero(&wal_path) >= wal_soft_trigger_bytes {
+                        wal_size_checkpoint_due = true;
+                    }
+                }
             }
             NextWork::PeriodicCheckpoint => {
                 run_periodic_checkpoint(&conn, &wal_path, &config, &metrics);
@@ -2860,15 +3007,45 @@ fn handle_immediate_op(
             });
             let _ = reply.send(res);
         }
+        ImmediateOp::UpsertAssets { assets, reply } => {
+            let res = run_immediate_tx(conn, seq_gen, metrics, |tx, seq| {
+                tx_upsert_assets(tx, seq, &assets)
+            });
+            let _ = reply.send(res);
+        }
         ImmediateOp::UpsertGraphNode { node, reply } => {
             let res = run_immediate_tx(conn, seq_gen, metrics, |tx, seq| {
                 tx_upsert_graph_node(tx, seq, &node, now_unix_secs())
             });
             let _ = reply.send(res);
         }
+        ImmediateOp::UpsertGraphNodes { nodes, reply } => {
+            let res = run_immediate_tx(conn, seq_gen, metrics, |tx, seq| {
+                let now = now_unix_secs();
+                let mut count = 0_u64;
+                for node in &nodes {
+                    tx_upsert_graph_node(tx, seq, node, now)?;
+                    count += 1;
+                }
+                Ok(count)
+            });
+            let _ = reply.send(res);
+        }
         ImmediateOp::UpsertGraphEdge { edge, reply } => {
             let res = run_immediate_tx(conn, seq_gen, metrics, |tx, seq| {
                 tx_upsert_graph_edge(tx, seq, &edge, now_unix_secs())
+            });
+            let _ = reply.send(res);
+        }
+        ImmediateOp::UpsertGraphEdges { edges, reply } => {
+            let res = run_immediate_tx(conn, seq_gen, metrics, |tx, seq| {
+                let now = now_unix_secs();
+                let mut count = 0_u64;
+                for edge in &edges {
+                    tx_upsert_graph_edge(tx, seq, edge, now)?;
+                    count += 1;
+                }
+                Ok(count)
             });
             let _ = reply.send(res);
         }
@@ -2961,6 +3138,31 @@ where
     Ok(val)
 }
 
+fn apply_single_batched_op(
+    tx: &Connection,
+    shard_id: &str,
+    seq_gen: &mut SyncSeqGen,
+    op: &BatchedOp,
+    dirty_bandit_keys: &mut BTreeSet<String>,
+) -> Result<(), StoreError> {
+    match op {
+        BatchedOp::AssetUpsert(asset) => tx_upsert_asset(tx, seq_gen, asset),
+        BatchedOp::AssetSnapshot(snap) => tx_upsert_asset_snapshot(tx, seq_gen, snap),
+        BatchedOp::ArtifactSnapshot(snap) => tx_upsert_artifact_snapshot(tx, seq_gen, snap),
+        BatchedOp::StageWatermark(wm) => tx_upsert_stage_watermark(tx, seq_gen, wm),
+        BatchedOp::GraphNodeUpsert(node) => tx_upsert_graph_node(tx, seq_gen, node, now_unix_secs()),
+        BatchedOp::GraphEdgeUpsert(edge) => tx_upsert_graph_edge(tx, seq_gen, edge, now_unix_secs()),
+        BatchedOp::CalibrationSample(sample) => tx_upsert_calibration_sample(tx, seq_gen, sample),
+        BatchedOp::BanditUpdate(delta) => {
+            tx_apply_local_bandit_delta_shard_only(tx, seq_gen, shard_id, delta)?;
+            dirty_bandit_keys.insert(delta.bandit_key.clone());
+            Ok(())
+        }
+        BatchedOp::JepaCheckpoint(cp) => tx_upsert_jepa_checkpoint(tx, seq_gen, cp),
+        BatchedOp::AuditLog(entry) => tx_insert_audit_log(tx, entry),
+    }
+}
+
 fn execute_batched_ops(
     conn: &mut Connection,
     shard_id: &str,
@@ -2971,12 +3173,46 @@ fn execute_batched_ops(
     if ops.is_empty() {
         return Ok(());
     }
+
+    // Fast path: execute the entire batch directly inside one `BEGIN IMMEDIATE` transaction
+    // without per-op `SAVEPOINT` overhead and coalesce `tx_recompute_bandit_state` once per
+    // dirty `bandit_key` at the end of the batch. If any single op fails, roll back and replay
+    // with per-op savepoints to isolate the failing op while committing all valid ops.
+    let fast_res: Result<u64, StoreError> = (|| {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| track_and_map_err(e, metrics))?;
+        let mut dirty_bandit_keys: BTreeSet<String> = BTreeSet::new();
+        for op in &ops {
+            apply_single_batched_op(&tx, shard_id, seq_gen, op, &mut dirty_bandit_keys)?;
+        }
+        for bkey in &dirty_bandit_keys {
+            let seq = seq_gen.next();
+            tx_recompute_bandit_state(&tx, bkey, seq)?;
+        }
+        seq_gen.flush_in_tx(&tx)?;
+        tx.commit().map_err(|e| track_and_map_err(e, metrics))?;
+        Ok(ops.len() as u64)
+    })();
+
+    if let Ok(committed_ops) = fast_res {
+        seq_gen.mark_committed();
+        metrics
+            .batched_ops_committed
+            .fetch_add(committed_ops, Ordering::Relaxed);
+        metrics.batch_flushes.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
+
+    // Slow fault-isolation fallback: roll back sequence state and replay with per-op savepoints.
+    seq_gen.rollback_to_persisted();
     let mut tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| track_and_map_err(e, metrics))?;
 
     let mut committed_ops = 0_u64;
-    for op in ops {
+    let mut dirty_bandit_keys: BTreeSet<String> = BTreeSet::new();
+    for op in &ops {
         let sp_saved_seq = seq_gen.current;
         let mut sp = match tx.savepoint() {
             Ok(sp) => sp,
@@ -2985,32 +3221,15 @@ fn execute_batched_ops(
                 return Err(track_and_map_err(e, metrics));
             }
         };
-        let res = match op {
-            BatchedOp::AssetUpsert(asset) => tx_upsert_asset(&sp, seq_gen, &asset),
-            BatchedOp::AssetSnapshot(snap) => tx_upsert_asset_snapshot(&sp, seq_gen, &snap),
-            BatchedOp::ArtifactSnapshot(snap) => tx_upsert_artifact_snapshot(&sp, seq_gen, &snap),
-            BatchedOp::StageWatermark(wm) => tx_upsert_stage_watermark(&sp, seq_gen, &wm),
-            BatchedOp::GraphNodeUpsert(node) => {
-                tx_upsert_graph_node(&sp, seq_gen, &node, now_unix_secs())
-            }
-            BatchedOp::GraphEdgeUpsert(edge) => {
-                tx_upsert_graph_edge(&sp, seq_gen, &edge, now_unix_secs())
-            }
-            BatchedOp::CalibrationSample(sample) => {
-                tx_upsert_calibration_sample(&sp, seq_gen, &sample)
-            }
-            BatchedOp::BanditUpdate(delta) => {
-                tx_apply_local_bandit_delta(&sp, seq_gen, shard_id, &delta)
-            }
-            BatchedOp::JepaCheckpoint(cp) => tx_upsert_jepa_checkpoint(&sp, seq_gen, &cp),
-            BatchedOp::AuditLog(entry) => tx_insert_audit_log(&sp, &entry),
-        };
+        let mut op_dirty = BTreeSet::new();
+        let res = apply_single_batched_op(&sp, shard_id, seq_gen, op, &mut op_dirty);
         match res {
             Ok(()) => {
                 if let Err(e) = sp.commit() {
                     seq_gen.current = sp_saved_seq;
                     warn!(error = %e, "batched SQLite op savepoint commit failed");
                 } else {
+                    dirty_bandit_keys.extend(op_dirty);
                     committed_ops += 1;
                 }
             }
@@ -3018,6 +3237,31 @@ fn execute_batched_ops(
                 seq_gen.current = sp_saved_seq;
                 let _ = sp.rollback();
                 warn!(error = %err, "individual batched SQLite op failed inside flush");
+            }
+        }
+    }
+
+    for bkey in &dirty_bandit_keys {
+        let sp_saved_seq = seq_gen.current;
+        let mut sp = match tx.savepoint() {
+            Ok(sp) => sp,
+            Err(e) => {
+                seq_gen.rollback_to_persisted();
+                return Err(track_and_map_err(e, metrics));
+            }
+        };
+        let seq = seq_gen.next();
+        match tx_recompute_bandit_state(&sp, bkey, seq) {
+            Ok(()) => {
+                if let Err(e) = sp.commit() {
+                    seq_gen.current = sp_saved_seq;
+                    warn!(error = %e, "bandit state recompute savepoint commit failed");
+                }
+            }
+            Err(err) => {
+                seq_gen.current = sp_saved_seq;
+                let _ = sp.rollback();
+                warn!(error = %err, "bandit state recompute failed inside flush");
             }
         }
     }
@@ -3109,29 +3353,41 @@ fn tx_apply_scope_revocations(
         )
         .collect();
 
+    // Pre-compile all scope rules and revocation keys ONCE outside the DB row loops so
+    // `tx_apply_scope_revocations` avoids repeated allocations under `BEGIN IMMEDIATE` and
+    // enforces scheme-agnostic, case-insensitive normalized paths, root-URL bare-host matching,
+    // and fallback wildcard-URL / host-glob exclusions.
+    let compiled_excludes: Vec<CompiledRevocationRule> = program
+        .excludes
+        .iter()
+        .map(|r| CompiledRevocationRule::from_rule(r, true))
+        .collect();
+    let compiled_explicit_keys: Vec<CompiledRevocationKey> = explicit_revoked_keys
+        .iter()
+        .filter_map(|k| CompiledRevocationKey::parse(k))
+        .collect();
+    let compiled_revoked_includes: Vec<CompiledRevocationRule> = revoked_includes
+        .iter()
+        .map(|r| CompiledRevocationRule::from_rule(r, true))
+        .collect();
+    let compiled_active_includes: Vec<CompiledRevocationRule> = active_includes
+        .iter()
+        .map(|r| CompiledRevocationRule::from_rule(r, false))
+        .collect();
+
     let is_target_revoked = |target: &str| -> bool {
         if !program.active {
             return true;
         }
-        if program
-            .excludes
-            .iter()
-            .any(|r| target_matches_rule(target, r))
-        {
+        let parsed = ParsedTarget::parse(target);
+        if compiled_excludes.iter().any(|r| r.matches(&parsed)) {
             return true;
         }
-        if explicit_revoked_keys
-            .iter()
-            .any(|k| target_matches_key(target, k))
-        {
+        if compiled_explicit_keys.iter().any(|k| k.matches(&parsed)) {
             return true;
         }
-        if revoked_includes
-            .iter()
-            .any(|r| target_matches_rule(target, r))
-            && !active_includes
-                .iter()
-                .any(|r| target_matches_rule(target, r))
+        if compiled_revoked_includes.iter().any(|r| r.matches(&parsed))
+            && !compiled_active_includes.iter().any(|r| r.matches(&parsed))
         {
             return true;
         }
@@ -3852,6 +4108,9 @@ fn tx_cancel_scope_work(
     now_unix: i64,
 ) -> Result<u64, StoreError> {
     if let Some(key) = canonical_key {
+        let Some(compiled_key) = CompiledRevocationKey::parse(key) else {
+            return Ok(0);
+        };
         let active: Vec<(String, String, Option<String>)> = query_all(
             tx,
             "SELECT w.work_id, w.asset_id, a.canonical_value \
@@ -3882,11 +4141,12 @@ fn tx_cancel_scope_work(
                 )
                 .map_err(map_sql_err)?;
             for (work_id, asset_id, canonical_value) in active {
-                if target_matches_key(&asset_id, key)
-                    || canonical_value
+                let id_matches = compiled_key.matches(&ParsedTarget::parse(&asset_id));
+                let cv_matches = !id_matches
+                    && canonical_value
                         .as_deref()
-                        .is_some_and(|cv| target_matches_key(cv, key))
-                {
+                        .is_some_and(|cv| compiled_key.matches(&ParsedTarget::parse(cv)));
+                if id_matches || cv_matches {
                     let n = stmt
                         .execute(params![now_unix, work_id])
                         .map_err(map_sql_err)?;
@@ -3978,12 +4238,21 @@ fn merge_finding_records(
         (Some(a), None) => Some(a.clone()),
         (None, Some(b)) => Some(b.clone()),
         (Some(a), Some(b)) => {
-            let ka = (a.positive_passes(), a.issued_at_unix(), jcs_blake3(a)?);
-            let kb = (b.positive_passes(), b.issued_at_unix(), jcs_blake3(b)?);
-            if kb > ka {
-                Some(b.clone())
-            } else {
+            if a == b {
                 Some(a.clone())
+            } else {
+                let ord = (b.positive_passes(), b.issued_at_unix())
+                    .cmp(&(a.positive_passes(), a.issued_at_unix()));
+                let b_wins = match ord {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => jcs_blake3(b)? > jcs_blake3(a)?,
+                };
+                if b_wins {
+                    Some(b.clone())
+                } else {
+                    Some(a.clone())
+                }
             }
         }
     };
@@ -3993,7 +4262,9 @@ fn merge_finding_records(
         (Some(a), None) => Some(a.clone()),
         (None, Some(b)) => Some(b.clone()),
         (Some(a), Some(b)) => {
-            if jcs_blake3(b)? > jcs_blake3(a)? {
+            if a == b {
+                Some(a.clone())
+            } else if jcs_blake3(b)? > jcs_blake3(a)? {
                 Some(b.clone())
             } else {
                 Some(a.clone())
@@ -4001,9 +4272,29 @@ fn merge_finding_records(
         }
     };
 
-    let ex_desc_h = finding_descriptive_hash(&ex_clean)?;
-    let in_desc_h = finding_descriptive_hash(&in_clean)?;
-    if lww_wins(ex_ts, &ex_desc_h, incoming_ts, &in_desc_h) {
+    let incoming_desc_wins = match incoming_ts.cmp(&ex_ts) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            let desc_eq = ex_clean.target_url == in_clean.target_url
+                && ex_clean.rule_id == in_clean.rule_id
+                && ex_clean.matcher_name == in_clean.matcher_name
+                && ex_clean.title == in_clean.title
+                && ex_clean.cwe_id == in_clean.cwe_id
+                && ex_clean.cve_id == in_clean.cve_id
+                && ex_clean.cvss_vector == in_clean.cvss_vector
+                && ex_clean.cvss_score == in_clean.cvss_score
+                && ex_clean.redacted_evidence == in_clean.redacted_evidence;
+            if desc_eq {
+                false
+            } else {
+                let ex_desc_h = finding_descriptive_hash(&ex_clean)?;
+                let in_desc_h = finding_descriptive_hash(&in_clean)?;
+                in_desc_h > ex_desc_h
+            }
+        }
+    };
+    if incoming_desc_wins {
         merged.target_url = in_clean.target_url;
         merged.rule_id = in_clean.rule_id;
         merged.matcher_name = in_clean.matcher_name;
@@ -4233,37 +4524,7 @@ fn tx_swap_chaos_state(
     Ok(())
 }
 
-fn tx_upsert_asset(
-    tx: &Connection,
-    seq_gen: &mut SyncSeqGen,
-    asset: &AssetRecord,
-) -> Result<(), StoreError> {
-    let seq = seq_gen.next();
-    let mut asset_id = if asset.asset_id.is_empty() {
-        AssetRecord::deterministic_id(&asset.program_id, &asset.canonical_value)
-    } else {
-        asset.asset_id.clone()
-    };
-
-    // Guard against primary-key collision where `asset_id` already belongs to a different
-    // `(program_id, canonical_value)` pair.
-    let pk_owner: Option<(String, String)> = {
-        let mut stmt = tx
-            .prepare_cached("SELECT program_id, canonical_value FROM assets WHERE asset_id = ?1")
-            .map_err(map_sql_err)?;
-        stmt.query_row(params![asset_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
-            .map_err(map_sql_err)?
-    };
-    if let Some((owner_pid, owner_val)) = pk_owner {
-        if owner_pid != asset.program_id || owner_val != asset.canonical_value {
-            asset_id = AssetRecord::deterministic_id(&asset.program_id, &asset.canonical_value);
-        }
-    }
-
-    let mut stmt = tx
-        .prepare_cached(
-            "INSERT INTO assets (
+const ASSET_UPSERT_SQL: &str = "INSERT INTO assets (
                 asset_id, program_id, canonical_value, asset_kind, scope_distance,
                 hop_depth, active, first_seen_at, last_seen_at, metadata_json, updated_at, sync_seq
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -4276,11 +4537,23 @@ fn tx_upsert_asset(
                 last_seen_at = MAX(assets.last_seen_at, excluded.last_seen_at),
                 metadata_json = excluded.metadata_json,
                 updated_at = MAX(assets.updated_at, excluded.updated_at),
-                sync_seq = excluded.sync_seq",
-        )
-        .map_err(map_sql_err)?;
-    stmt.execute(params![
-        asset_id,
+                sync_seq = excluded.sync_seq";
+
+fn tx_upsert_asset(
+    tx: &Connection,
+    seq_gen: &mut SyncSeqGen,
+    asset: &AssetRecord,
+) -> Result<(), StoreError> {
+    let seq = seq_gen.next();
+    let initial_id = if asset.asset_id.is_empty() {
+        AssetRecord::deterministic_id(&asset.program_id, &asset.canonical_value)
+    } else {
+        asset.asset_id.clone()
+    };
+
+    let mut stmt = tx.prepare_cached(ASSET_UPSERT_SQL).map_err(map_sql_err)?;
+    let exec_res = stmt.execute(params![
+        initial_id,
         asset.program_id,
         asset.canonical_value,
         asset.asset_kind,
@@ -4292,9 +4565,91 @@ fn tx_upsert_asset(
         asset.metadata_json,
         asset.updated_at,
         seq,
-    ])
-    .map_err(map_sql_err)?;
-    Ok(())
+    ]);
+    match exec_res {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(ffi, _))
+            if ffi.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            // Rare PK collision where a caller-supplied `asset_id` already belongs to a different
+            // `(program_id, canonical_value)` pair: fall back to deterministic `asset_id`.
+            let det_id = AssetRecord::deterministic_id(&asset.program_id, &asset.canonical_value);
+            stmt.execute(params![
+                det_id,
+                asset.program_id,
+                asset.canonical_value,
+                asset.asset_kind,
+                i64::from(asset.scope_distance),
+                i64::from(asset.hop_depth),
+                i64::from(asset.active),
+                asset.first_seen_at,
+                asset.last_seen_at,
+                asset.metadata_json,
+                asset.updated_at,
+                seq,
+            ])
+            .map_err(map_sql_err)?;
+            Ok(())
+        }
+        Err(e) => Err(map_sql_err(e)),
+    }
+}
+
+fn tx_upsert_assets(
+    tx: &Transaction<'_>,
+    seq_gen: &mut SyncSeqGen,
+    assets: &[AssetRecord],
+) -> Result<u64, StoreError> {
+    let mut stmt = tx.prepare_cached(ASSET_UPSERT_SQL).map_err(map_sql_err)?;
+    let mut count = 0_u64;
+    for asset in assets {
+        let seq = seq_gen.next();
+        let initial_id = if asset.asset_id.is_empty() {
+            AssetRecord::deterministic_id(&asset.program_id, &asset.canonical_value)
+        } else {
+            asset.asset_id.clone()
+        };
+        match stmt.execute(params![
+            initial_id,
+            asset.program_id,
+            asset.canonical_value,
+            asset.asset_kind,
+            i64::from(asset.scope_distance),
+            i64::from(asset.hop_depth),
+            i64::from(asset.active),
+            asset.first_seen_at,
+            asset.last_seen_at,
+            asset.metadata_json,
+            asset.updated_at,
+            seq,
+        ]) {
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(ffi, _))
+                if ffi.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                let det_id =
+                    AssetRecord::deterministic_id(&asset.program_id, &asset.canonical_value);
+                stmt.execute(params![
+                    det_id,
+                    asset.program_id,
+                    asset.canonical_value,
+                    asset.asset_kind,
+                    i64::from(asset.scope_distance),
+                    i64::from(asset.hop_depth),
+                    i64::from(asset.active),
+                    asset.first_seen_at,
+                    asset.last_seen_at,
+                    asset.metadata_json,
+                    asset.updated_at,
+                    seq,
+                ])
+                .map_err(map_sql_err)?;
+            }
+            Err(e) => return Err(map_sql_err(e)),
+        }
+        count += 1;
+    }
+    Ok(count)
 }
 
 fn tx_upsert_asset_snapshot(
@@ -4310,6 +4665,9 @@ fn tx_upsert_asset_snapshot(
                 snapshot_json, observed_at, updated_at, sync_seq
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(snapshot_id) DO UPDATE SET
+                program_id = excluded.program_id,
+                asset_id = excluded.asset_id,
+                stage = excluded.stage,
                 content_blake3 = excluded.content_blake3,
                 snapshot_json = excluded.snapshot_json,
                 observed_at = excluded.observed_at,
@@ -4345,6 +4703,9 @@ fn tx_upsert_artifact_snapshot(
                 previous_blake3, diff_summary_json, captured_at, updated_at, sync_seq
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(snapshot_id) DO UPDATE SET
+                program_id = excluded.program_id,
+                origin = excluded.origin,
+                artifact_kind = excluded.artifact_kind,
                 content_blake3 = excluded.content_blake3,
                 previous_blake3 = excluded.previous_blake3,
                 diff_summary_json = excluded.diff_summary_json,
@@ -4632,7 +4993,7 @@ fn tx_upsert_calibration_sample(
     Ok(())
 }
 
-fn tx_apply_local_bandit_delta(
+fn tx_apply_local_bandit_delta_shard_only(
     tx: &Connection,
     seq_gen: &mut SyncSeqGen,
     source_shard: &str,
@@ -4689,40 +5050,37 @@ fn tx_apply_local_bandit_delta(
     let b_json = serde_json::to_string(&contrib.lints_b)
         .map_err(|e| StoreError::Serialization(e.to_string()))?;
 
-    {
-        let mut stmt = tx
-            .prepare_cached(
-                "INSERT INTO bandit_shard_stats (
-                    bandit_key, source_shard, alpha, beta, pulls, reward_sum,
-                    lints_a_json, lints_b_json, updated_at, sync_seq
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(bandit_key, source_shard) DO UPDATE SET
-                    alpha = excluded.alpha,
-                    beta = excluded.beta,
-                    pulls = excluded.pulls,
-                    reward_sum = excluded.reward_sum,
-                    lints_a_json = excluded.lints_a_json,
-                    lints_b_json = excluded.lints_b_json,
-                    updated_at = excluded.updated_at,
-                    sync_seq = excluded.sync_seq",
-            )
-            .map_err(map_sql_err)?;
-        stmt.execute(params![
-            contrib.bandit_key,
-            contrib.source_shard,
-            contrib.alpha,
-            contrib.beta,
-            i64::try_from(contrib.pulls).unwrap_or(i64::MAX),
-            contrib.reward_sum,
-            a_json,
-            b_json,
-            contrib.updated_at,
-            seq,
-        ])
+    let mut stmt = tx
+        .prepare_cached(
+            "INSERT INTO bandit_shard_stats (
+                bandit_key, source_shard, alpha, beta, pulls, reward_sum,
+                lints_a_json, lints_b_json, updated_at, sync_seq
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(bandit_key, source_shard) DO UPDATE SET
+                alpha = excluded.alpha,
+                beta = excluded.beta,
+                pulls = excluded.pulls,
+                reward_sum = excluded.reward_sum,
+                lints_a_json = excluded.lints_a_json,
+                lints_b_json = excluded.lints_b_json,
+                updated_at = excluded.updated_at,
+                sync_seq = excluded.sync_seq",
+        )
         .map_err(map_sql_err)?;
-    }
-
-    tx_recompute_bandit_state(tx, &contrib.bandit_key, seq)
+    stmt.execute(params![
+        contrib.bandit_key,
+        contrib.source_shard,
+        contrib.alpha,
+        contrib.beta,
+        i64::try_from(contrib.pulls).unwrap_or(i64::MAX),
+        contrib.reward_sum,
+        a_json,
+        b_json,
+        contrib.updated_at,
+        seq,
+    ])
+    .map_err(map_sql_err)?;
+    Ok(())
 }
 
 fn tx_recompute_bandit_state(
@@ -4815,6 +5173,7 @@ fn tx_upsert_jepa_checkpoint(
                 crc32 = excluded.crc32,
                 weights_zblob = excluded.weights_zblob,
                 metrics_json = excluded.metrics_json,
+                created_at = excluded.created_at,
                 updated_at = excluded.updated_at,
                 sync_seq = excluded.sync_seq",
         )
@@ -5568,13 +5927,27 @@ fn crdt_merge_program(
     };
 
     let prev_includes = if let Some((tup, existing_ts)) = existing {
-        let existing_prog = tuple_to_program_record(tup)?;
-        let existing_h = jcs_blake3(&existing_prog)?;
-        let incoming_h = jcs_blake3(program)?;
-        if !lww_wins(existing_ts, &existing_h, incoming_ts, &incoming_h) {
-            return Ok(false);
+        match incoming_ts.cmp(&existing_ts) {
+            std::cmp::Ordering::Less => return Ok(false),
+            std::cmp::Ordering::Greater => {
+                // Incoming is strictly newer: skip both JCS hashes; only decode `prev_includes`.
+                serde_json::from_str::<Vec<ScopeRule>>(&tup.9).map_err(|e| {
+                    StoreError::Serialization(format!("invalid stored includes_json: {e}"))
+                })?
+            }
+            std::cmp::Ordering::Equal => {
+                let existing_prog = tuple_to_program_record(tup)?;
+                if existing_prog == *program {
+                    return Ok(false);
+                }
+                let existing_h = jcs_blake3(&existing_prog)?;
+                let incoming_h = jcs_blake3(program)?;
+                if !lww_wins(existing_ts, &existing_h, incoming_ts, &incoming_h) {
+                    return Ok(false);
+                }
+                existing_prog.includes
+            }
         }
-        existing_prog.includes
     } else {
         Vec::new()
     };
@@ -5677,12 +6050,6 @@ fn crdt_merge_asset(
     //   scope_distance <- MIN(scope_distance)
     //   hop_depth      <- MIN(hop_depth)
     //   updated_at     <- MAX(updated_at)
-    let ex_h = jcs_blake3(&(&ex.asset_kind, ex.active, &ex.metadata_json))?;
-    let in_h = jcs_blake3(&(
-        &incoming.asset_kind,
-        incoming.active,
-        &incoming.metadata_json,
-    ))?;
     let merged_first = ex.first_seen_at.min(incoming.first_seen_at);
     let merged_last = ex.last_seen_at.max(incoming.last_seen_at);
     let merged_dist = ex.scope_distance.min(incoming.scope_distance);
@@ -5706,10 +6073,29 @@ fn crdt_merge_asset(
         ex.asset_id.as_str()
     };
 
-    let winner_is_incoming = lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h);
+    // Timestamp-before-JCS early decision: hash only on exact timestamp tie with differing fields.
+    let (winner_is_incoming, needs_lww_update) = match incoming.updated_at.cmp(&ex.updated_at) {
+        std::cmp::Ordering::Greater => (true, true),
+        std::cmp::Ordering::Less => (false, false),
+        std::cmp::Ordering::Equal => {
+            if ex.asset_kind == incoming.asset_kind
+                && ex.active == incoming.active
+                && ex.metadata_json == incoming.metadata_json
+            {
+                (false, false)
+            } else {
+                let ex_h = jcs_blake3(&(&ex.asset_kind, ex.active, &ex.metadata_json))?;
+                let in_h = jcs_blake3(&(
+                    &incoming.asset_kind,
+                    incoming.active,
+                    &incoming.metadata_json,
+                ))?;
+                let wins = in_h > ex_h;
+                (wins, wins)
+            }
+        }
+    };
     let needs_id_update = chosen_asset_id != ex.asset_id;
-    let needs_lww_update =
-        winner_is_incoming && (in_h != ex_h || incoming.updated_at > ex.updated_at);
     let needs_monotonic_update = merged_first != ex.first_seen_at
         || merged_last != ex.last_seen_at
         || merged_dist != ex.scope_distance
@@ -5788,20 +6174,29 @@ fn crdt_merge_asset_snapshot(
         updated_at,
     )) = existing
     {
-        let ex = AssetSnapshot {
-            snapshot_id,
-            program_id,
-            asset_id,
-            stage: parse_stage(&stage_s)?,
-            content_blake3,
-            snapshot_json,
-            observed_at,
-            updated_at,
-        };
-        let ex_h = jcs_blake3(&ex)?;
-        let in_h = jcs_blake3(incoming)?;
-        if !lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h) {
-            return Ok(false);
+        match incoming.updated_at.cmp(&updated_at) {
+            std::cmp::Ordering::Less => return Ok(false),
+            std::cmp::Ordering::Greater => {}
+            std::cmp::Ordering::Equal => {
+                let ex = AssetSnapshot {
+                    snapshot_id,
+                    program_id,
+                    asset_id,
+                    stage: parse_stage(&stage_s)?,
+                    content_blake3,
+                    snapshot_json,
+                    observed_at,
+                    updated_at,
+                };
+                if ex == *incoming {
+                    return Ok(false);
+                }
+                let ex_h = jcs_blake3(&ex)?;
+                let in_h = jcs_blake3(incoming)?;
+                if !lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h) {
+                    return Ok(false);
+                }
+            }
         }
     }
     tx_upsert_asset_snapshot(tx, seq_gen, incoming)?;
@@ -5839,10 +6234,19 @@ fn crdt_merge_artifact_snapshot(
     };
 
     if let Some(ex) = existing {
-        let ex_h = jcs_blake3(&ex)?;
-        let in_h = jcs_blake3(incoming)?;
-        if !lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h) {
-            return Ok(false);
+        match incoming.updated_at.cmp(&ex.updated_at) {
+            std::cmp::Ordering::Less => return Ok(false),
+            std::cmp::Ordering::Greater => {}
+            std::cmp::Ordering::Equal => {
+                if ex == *incoming {
+                    return Ok(false);
+                }
+                let ex_h = jcs_blake3(&ex)?;
+                let in_h = jcs_blake3(incoming)?;
+                if !lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h) {
+                    return Ok(false);
+                }
+            }
         }
     }
     tx_upsert_artifact_snapshot(tx, seq_gen, incoming)?;
@@ -5895,19 +6299,28 @@ fn crdt_merge_stage_watermark(
         updated_at,
     )) = existing
     {
-        let ex = StageWatermark {
-            program_id,
-            asset_id,
-            stage: parse_stage(&stage_s)?,
-            content_blake3,
-            last_completed_at,
-            metadata_json,
-            updated_at,
-        };
-        let ex_h = jcs_blake3(&ex)?;
-        let in_h = jcs_blake3(incoming)?;
-        if !lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h) {
-            return Ok(false);
+        match incoming.updated_at.cmp(&updated_at) {
+            std::cmp::Ordering::Less => return Ok(false),
+            std::cmp::Ordering::Greater => {}
+            std::cmp::Ordering::Equal => {
+                let ex = StageWatermark {
+                    program_id,
+                    asset_id,
+                    stage: parse_stage(&stage_s)?,
+                    content_blake3,
+                    last_completed_at,
+                    metadata_json,
+                    updated_at,
+                };
+                if ex == *incoming {
+                    return Ok(false);
+                }
+                let ex_h = jcs_blake3(&ex)?;
+                let in_h = jcs_blake3(incoming)?;
+                if !lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h) {
+                    return Ok(false);
+                }
+            }
         }
     }
     tx_upsert_stage_watermark(tx, seq_gen, incoming)?;
@@ -5949,9 +6362,19 @@ fn crdt_merge_graph_node(
     //   scope_distance <- MIN(scope_distance)
     //   hop_depth      <- MIN(hop_depth)
     //   updated_at     <- MAX(updated_at)
-    let ex_h = blake3_hex(ex.metadata_json.as_bytes());
-    let in_h = blake3_hex(incoming.metadata_json.as_bytes());
-    let winner_is_incoming = lww_wins(ex_ts, &ex_h, incoming_ts, &in_h);
+    let winner_is_incoming = match incoming_ts.cmp(&ex_ts) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            if incoming.metadata_json == ex.metadata_json {
+                false
+            } else {
+                let ex_h = blake3_hex(ex.metadata_json.as_bytes());
+                let in_h = blake3_hex(incoming.metadata_json.as_bytes());
+                in_h > ex_h
+            }
+        }
+    };
     let merged_dist = ex.scope_distance.min(incoming.scope_distance);
     let merged_hop = ex.hop_depth.min(incoming.hop_depth);
 
@@ -6041,10 +6464,19 @@ fn crdt_merge_graph_edge(
     };
 
     if let Some((ex, ex_ts)) = existing {
-        let ex_h = jcs_blake3(&ex)?;
-        let in_h = jcs_blake3(incoming)?;
-        if !lww_wins(ex_ts, &ex_h, incoming_ts, &in_h) {
-            return Ok(false);
+        match incoming_ts.cmp(&ex_ts) {
+            std::cmp::Ordering::Less => return Ok(false),
+            std::cmp::Ordering::Greater => {}
+            std::cmp::Ordering::Equal => {
+                if ex == *incoming {
+                    return Ok(false);
+                }
+                let ex_h = jcs_blake3(&ex)?;
+                let in_h = jcs_blake3(incoming)?;
+                if !lww_wins(ex_ts, &ex_h, incoming_ts, &in_h) {
+                    return Ok(false);
+                }
+            }
         }
     }
     tx_upsert_graph_edge(tx, seq_gen, incoming, incoming_ts)?;
@@ -6101,12 +6533,18 @@ fn crdt_merge_hypothesis(
     };
 
     if let Some((ex_json, ex_ts)) = existing {
-        let ex: Hypothesis =
-            serde_json::from_str(&ex_json).map_err(|e| StoreError::Serialization(e.to_string()))?;
-        let ex_h = jcs_blake3(&ex)?;
-        let in_h = jcs_blake3(incoming)?;
-        if !lww_wins(ex_ts, &ex_h, incoming.updated_at_unix, &in_h) {
-            return Ok(false);
+        match incoming.updated_at_unix.cmp(&ex_ts) {
+            std::cmp::Ordering::Less => return Ok(false),
+            std::cmp::Ordering::Greater => {}
+            std::cmp::Ordering::Equal => {
+                let ex: Hypothesis = serde_json::from_str(&ex_json)
+                    .map_err(|e| StoreError::Serialization(e.to_string()))?;
+                let ex_h = jcs_blake3(&ex)?;
+                let in_h = jcs_blake3(incoming)?;
+                if !lww_wins(ex_ts, &ex_h, incoming.updated_at_unix, &in_h) {
+                    return Ok(false);
+                }
+            }
         }
     }
     tx_upsert_hypothesis(tx, seq_gen, incoming)?;
@@ -6165,9 +6603,18 @@ fn crdt_merge_hypothesis_edge(
 
     let merged_created = ex.created_at.min(incoming.created_at);
     let merged_updated = ex.updated_at.max(incoming.updated_at);
-    let ex_h = blake3_hex(ex.relation.as_bytes());
-    let in_h = blake3_hex(incoming.relation.as_bytes());
-    let chosen_relation = if lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h) {
+    let incoming_rel_wins = match incoming.updated_at.cmp(&ex.updated_at) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            if incoming.relation == ex.relation {
+                false
+            } else {
+                blake3_hex(incoming.relation.as_bytes()) > blake3_hex(ex.relation.as_bytes())
+            }
+        }
+    };
+    let chosen_relation = if incoming_rel_wins {
         &incoming.relation
     } else {
         &ex.relation
@@ -6234,37 +6681,71 @@ fn crdt_merge_chaos_state(
     //   metadata     <- LWW(updated_at, jcs_blake3(chaos_name, chaos_url, etag, last_modified, last_updated))
     //   last_count   <- MAX(union.len(), ex.last_count, incoming.last_count)
     //   updated_at   <- MAX(ex.updated_at, incoming.updated_at)
-    let ex_hashes = decode_seen_hashes_zblob(&ex.seen_hashes_zblob)?;
-    let in_hashes = decode_seen_hashes_zblob(&incoming.seen_hashes_zblob)?;
-    let mut union_set: BTreeSet<u64> = ex_hashes.iter().copied().collect();
-    union_set.extend(in_hashes.iter().copied());
-    let merged_hashes: Vec<u64> = union_set.into_iter().collect();
-
-    let ex_meta_h = jcs_blake3(&(
-        &ex.chaos_name,
-        &ex.chaos_url,
-        &ex.etag,
-        &ex.last_modified,
-        &ex.last_updated,
-    ))?;
-    let in_meta_h = jcs_blake3(&(
-        &incoming.chaos_name,
-        &incoming.chaos_url,
-        &incoming.etag,
-        &incoming.last_modified,
-        &incoming.last_updated,
-    ))?;
-    let winner_is_incoming = lww_wins(ex.updated_at, &ex_meta_h, incoming.updated_at, &in_meta_h);
-    let merged_count = (merged_hashes.len() as u64)
-        .max(ex.last_count)
-        .max(incoming.last_count);
+    let meta_equal = ex.chaos_name == incoming.chaos_name
+        && ex.chaos_url == incoming.chaos_url
+        && ex.etag == incoming.etag
+        && ex.last_modified == incoming.last_modified
+        && ex.last_updated == incoming.last_updated;
+    let (winner_is_incoming, meta_changed) = match incoming.updated_at.cmp(&ex.updated_at) {
+        std::cmp::Ordering::Greater => (true, true),
+        std::cmp::Ordering::Less => (false, false),
+        std::cmp::Ordering::Equal => {
+            if meta_equal {
+                (false, false)
+            } else {
+                let ex_meta_h = jcs_blake3(&(
+                    &ex.chaos_name,
+                    &ex.chaos_url,
+                    &ex.etag,
+                    &ex.last_modified,
+                    &ex.last_updated,
+                ))?;
+                let in_meta_h = jcs_blake3(&(
+                    &incoming.chaos_name,
+                    &incoming.chaos_url,
+                    &incoming.etag,
+                    &incoming.last_modified,
+                    &incoming.last_updated,
+                ))?;
+                let wins = in_meta_h > ex_meta_h;
+                (wins, wins)
+            }
+        }
+    };
     let merged_updated = ex.updated_at.max(incoming.updated_at);
-
-    let hashes_changed = merged_hashes != ex_hashes;
-    let meta_changed =
-        winner_is_incoming && (in_meta_h != ex_meta_h || incoming.updated_at > ex.updated_at);
-    let count_changed = merged_count != ex.last_count;
     let ts_changed = merged_updated != ex.updated_at;
+
+    // Fast path for identical compressed blobs when no metadata/count/timestamp advance occurred:
+    // avoids unnecessary gzip decompress + recompress on idempotent re-imports.
+    if ex.seen_hashes_zblob == incoming.seen_hashes_zblob
+        && !meta_changed
+        && !ts_changed
+        && incoming.last_count <= ex.last_count
+    {
+        return Ok(false);
+    }
+
+    let (hashes_changed, merged_hashes_len, merged_zblob) =
+        if ex.seen_hashes_zblob == incoming.seen_hashes_zblob {
+            (false, 0_u64, ex.seen_hashes_zblob.clone())
+        } else {
+            let ex_hashes = decode_seen_hashes_zblob(&ex.seen_hashes_zblob)?;
+            let in_hashes = decode_seen_hashes_zblob(&incoming.seen_hashes_zblob)?;
+            let mut union_set: BTreeSet<u64> = ex_hashes.iter().copied().collect();
+            union_set.extend(in_hashes.iter().copied());
+            let merged_hashes: Vec<u64> = union_set.into_iter().collect();
+            let changed = merged_hashes != ex_hashes;
+            let len = merged_hashes.len() as u64;
+            let zblob = if changed {
+                encode_seen_hashes_zblob(&merged_hashes)?
+            } else {
+                ex.seen_hashes_zblob.clone()
+            };
+            (changed, len, zblob)
+        };
+
+    let merged_count = merged_hashes_len.max(ex.last_count).max(incoming.last_count);
+    let count_changed = merged_count != ex.last_count;
 
     if !hashes_changed && !meta_changed && !count_changed && !ts_changed {
         return Ok(false);
@@ -6279,7 +6760,7 @@ fn crdt_merge_chaos_state(
         last_modified: meta_src.last_modified.clone(),
         last_updated: meta_src.last_updated.clone(),
         last_count: merged_count,
-        seen_hashes_zblob: encode_seen_hashes_zblob(&merged_hashes)?,
+        seen_hashes_zblob: merged_zblob,
         updated_at: merged_updated,
     };
     tx_swap_chaos_state(tx, seq_gen, &merged)?;
@@ -6308,10 +6789,19 @@ fn crdt_merge_stack_cwe_prior(
     };
 
     if let Some(ex) = existing {
-        let ex_h = jcs_blake3(&ex)?;
-        let in_h = jcs_blake3(incoming)?;
-        if !lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h) {
-            return Ok(false);
+        match incoming.updated_at.cmp(&ex.updated_at) {
+            std::cmp::Ordering::Less => return Ok(false),
+            std::cmp::Ordering::Greater => {}
+            std::cmp::Ordering::Equal => {
+                if ex == *incoming {
+                    return Ok(false);
+                }
+                let ex_h = jcs_blake3(&ex)?;
+                let in_h = jcs_blake3(incoming)?;
+                if !lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h) {
+                    return Ok(false);
+                }
+            }
         }
     }
     tx_upsert_stack_cwe_prior(tx, seq_gen, incoming)?;
@@ -6337,10 +6827,19 @@ fn crdt_merge_latent_prototype(
     };
 
     if let Some(ex) = existing {
-        let ex_h = jcs_blake3(&ex)?;
-        let in_h = jcs_blake3(incoming)?;
-        if !lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h) {
-            return Ok(false);
+        match incoming.updated_at.cmp(&ex.updated_at) {
+            std::cmp::Ordering::Less => return Ok(false),
+            std::cmp::Ordering::Greater => {}
+            std::cmp::Ordering::Equal => {
+                if ex == *incoming {
+                    return Ok(false);
+                }
+                let ex_h = jcs_blake3(&ex)?;
+                let in_h = jcs_blake3(incoming)?;
+                if !lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h) {
+                    return Ok(false);
+                }
+            }
         }
     }
     tx_upsert_latent_prototype(tx, seq_gen, incoming)?;
@@ -6399,6 +6898,9 @@ fn crdt_merge_bandit_shard(
             return Ok(false);
         }
         if (clean_in.pulls, clean_in.updated_at) == (ex.pulls, ex.updated_at) {
+            if clean_in == ex {
+                return Ok(false);
+            }
             let ex_h = jcs_blake3(&ex)?;
             let in_h = jcs_blake3(&clean_in)?;
             if in_h <= ex_h {
@@ -6451,24 +6953,44 @@ fn crdt_merge_jepa_checkpoint(
     seq_gen: &mut SyncSeqGen,
     incoming: &JepaCheckpointRecord,
 ) -> Result<bool, StoreError> {
-    let existing: Option<JepaCheckpointRecord> = {
+    // Check timestamp BEFORE reading the large `weights_zblob` (up to ~440 KiB) or hashing JCS.
+    let existing_ts: Option<i64> = {
         let mut stmt = tx
-            .prepare_cached(
-                "SELECT checkpoint_id, model_version, step_count, loss_ema, crc32, \
-                        weights_zblob, metrics_json, created_at, updated_at \
-                 FROM jepa_checkpoints WHERE checkpoint_id = ?1",
-            )
+            .prepare_cached("SELECT updated_at FROM jepa_checkpoints WHERE checkpoint_id = ?1")
             .map_err(map_sql_err)?;
-        stmt.query_row(params![incoming.checkpoint_id], read_jepa_checkpoint_row)
+        stmt.query_row(params![incoming.checkpoint_id], |r| r.get(0))
             .optional()
             .map_err(map_sql_err)?
     };
 
-    if let Some(ex) = existing {
-        let ex_h = jcs_blake3(&ex)?;
-        let in_h = jcs_blake3(incoming)?;
-        if !lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h) {
-            return Ok(false);
+    if let Some(ex_ts) = existing_ts {
+        match incoming.updated_at.cmp(&ex_ts) {
+            std::cmp::Ordering::Less => return Ok(false),
+            std::cmp::Ordering::Greater => {}
+            std::cmp::Ordering::Equal => {
+                let existing: Option<JepaCheckpointRecord> = {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "SELECT checkpoint_id, model_version, step_count, loss_ema, crc32, \
+                                    weights_zblob, metrics_json, created_at, updated_at \
+                             FROM jepa_checkpoints WHERE checkpoint_id = ?1",
+                        )
+                        .map_err(map_sql_err)?;
+                    stmt.query_row(params![incoming.checkpoint_id], read_jepa_checkpoint_row)
+                        .optional()
+                        .map_err(map_sql_err)?
+                };
+                if let Some(ex) = existing {
+                    if ex == *incoming {
+                        return Ok(false);
+                    }
+                    let ex_h = jcs_blake3(&ex)?;
+                    let in_h = jcs_blake3(incoming)?;
+                    if !lww_wins(ex.updated_at, &ex_h, incoming.updated_at, &in_h) {
+                        return Ok(false);
+                    }
+                }
+            }
         }
     }
     tx_upsert_jepa_checkpoint(tx, seq_gen, incoming)?;
@@ -6478,6 +7000,120 @@ fn crdt_merge_jepa_checkpoint(
 // =============================================================================
 // Scope Rule & Key Matching Helpers for Atomic Revocation
 // =============================================================================
+
+/// Unwraps IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to canonical `IpAddr::V4`.
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Normalizes a hostname or IP literal for revocation matching:
+/// - strips optional IPv6 `[...]` brackets and trailing `.`,
+/// - canonicalizes IP literals (unwrapping `::ffff:a.b.c.d` -> `a.b.c.d` and compressing IPv6),
+/// - converts Unicode IDN hosts to canonical ASCII punycode via `idna::domain_to_ascii`.
+fn normalize_revocation_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let stripped = unbracketed.trim_end_matches('.');
+    if stripped.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = IpAddr::from_str(stripped) {
+        return Some(canonicalize_ip(ip).to_string());
+    }
+    if stripped.is_ascii() {
+        return Some(stripped.to_ascii_lowercase());
+    }
+    match idna::domain_to_ascii(stripped) {
+        Ok(ascii) if !ascii.is_empty() => Some(ascii.trim_end_matches('.').to_ascii_lowercase()),
+        _ => Some(stripped.to_lowercase()),
+    }
+}
+
+/// Normalizes a host glob pattern (`staging-*.münchen.de`, `*.example.com`) label-by-label,
+/// preserving `*` wildcards while converting non-wildcard IDN labels to punycode.
+fn normalize_host_glob(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || !trimmed.contains('.')
+    {
+        return None;
+    }
+    let mut labels = Vec::new();
+    for label in trimmed.split('.') {
+        if label.is_empty() {
+            return None;
+        }
+        if label.contains('*') {
+            if !label.is_ascii() {
+                return None;
+            }
+            let lower = label.to_ascii_lowercase();
+            if !lower.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'*')
+            }) {
+                return None;
+            }
+            labels.push(lower);
+        } else {
+            let norm = normalize_revocation_host(label)?;
+            labels.push(norm);
+        }
+    }
+    Some(labels.join("."))
+}
+
+fn split_known_url_scheme(trimmed: &str) -> Option<(&'static str, &str)> {
+    if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+    {
+        Some(("https", &trimmed[8..]))
+    } else if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+    {
+        Some(("http", &trimmed[7..]))
+    } else if trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"wss://"))
+    {
+        Some(("wss", &trimmed[6..]))
+    } else if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"ws://"))
+    {
+        Some(("ws", &trimmed[5..]))
+    } else {
+        None
+    }
+}
+
+fn scheme_default_port(scheme: &str) -> Option<u16> {
+    if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
+        Some(443)
+    } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") {
+        Some(80)
+    } else {
+        None
+    }
+}
 
 fn extract_host_lower(input: &str) -> Option<String> {
     let trimmed = input.trim();
@@ -6504,43 +7140,12 @@ fn extract_host_lower(input: &str) -> Option<String> {
     } else {
         host_port.split(':').next()?
     };
-    let norm = host.trim_end_matches('.').to_ascii_lowercase();
-    if norm.is_empty() {
-        None
-    } else {
-        Some(norm)
-    }
+    normalize_revocation_host(host)
 }
 
 fn split_url_host_port_and_path(input: &str) -> Option<(String, String, Option<u16>, String)> {
     let trimmed = input.trim();
-    let (scheme, rest) = if trimmed
-        .as_bytes()
-        .get(..8)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
-    {
-        ("https", &trimmed[8..])
-    } else if trimmed
-        .as_bytes()
-        .get(..7)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
-    {
-        ("http", &trimmed[7..])
-    } else if trimmed
-        .as_bytes()
-        .get(..6)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"wss://"))
-    {
-        ("wss", &trimmed[6..])
-    } else if trimmed
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"ws://"))
-    {
-        ("ws", &trimmed[5..])
-    } else {
-        return None;
-    };
+    let (scheme, rest) = split_known_url_scheme(trimmed)?;
     let (authority, path) = match rest.find(['/', '?', '#']) {
         Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], &rest[idx..]),
         Some(idx) => (&rest[..idx], "/"),
@@ -6548,19 +7153,20 @@ fn split_url_host_port_and_path(input: &str) -> Option<(String, String, Option<u
     };
     let path_clean = path.split(['?', '#']).next().unwrap_or("/");
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+    let (raw_host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
         let (ip6, tail) = after_open.split_once(']')?;
         let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
-        (ip6.trim_end_matches('.').to_ascii_lowercase(), port)
+        (ip6, port)
     } else if let Some((h, p)) = host_port.rsplit_once(':') {
-        let port = p.parse::<u16>().ok();
-        (h.trim_end_matches('.').to_ascii_lowercase(), port)
+        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            (h, p.parse::<u16>().ok())
+        } else {
+            (host_port, None)
+        }
     } else {
-        (host_port.trim_end_matches('.').to_ascii_lowercase(), None)
+        (host_port, None)
     };
-    if host.is_empty() {
-        return None;
-    }
+    let host = normalize_revocation_host(raw_host)?;
     Some((scheme.to_owned(), host, port, path_clean.to_owned()))
 }
 
@@ -6572,169 +7178,687 @@ fn effective_port(scheme: &str, port: Option<u16>) -> u16 {
     })
 }
 
-fn path_matches_prefix_boundary(path: &str, prefix: &str) -> bool {
-    let p_norm = if prefix.is_empty() { "/" } else { prefix };
-    if p_norm == "/" {
-        return true;
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
-    let trimmed_prefix = p_norm.trim_end_matches('/');
-    path == trimmed_prefix
-        || path
-            .strip_prefix(trimmed_prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn target_matches_rule(target: &str, rule: &ScopeRule) -> bool {
-    let target_trim = target.trim();
-    if target_trim.eq_ignore_ascii_case(&rule.canonical)
-        || target_trim.eq_ignore_ascii_case(&rule.raw_identifier)
-    {
-        return true;
+/// Decodes safe ASCII percent-encoded bytes (e.g. `%2e` -> `.`, `%61` -> `a`, `%3b` -> `;`)
+/// while preserving `%2f`/`%5c`/`%00` intact so path traversal and matrix parameter tricks
+/// cannot bypass scope-revocation cancellation.
+fn decode_safe_path_segment_percent(seg: &str) -> String {
+    if !seg.contains('%') {
+        return seg.to_owned();
     }
-
-    match &rule.kind {
-        AssetKind::ApexDomain { domain } => {
-            let dom = domain.trim_end_matches('.').to_ascii_lowercase();
-            extract_host_lower(target_trim).is_some_and(|h| h == dom)
-        }
-        AssetKind::WildcardDomain {
-            base_domain,
-            include_apex,
-        } => {
-            let base = base_domain.trim_end_matches('.').to_ascii_lowercase();
-            let suffix = format!(".{base}");
-            extract_host_lower(target_trim)
-                .is_some_and(|h| h.ends_with(&suffix) || (*include_apex && h == base))
-        }
-        AssetKind::UrlPrefix {
-            scheme,
-            host,
-            port,
-            path_prefix,
-        } => {
-            let target_host_norm = host.trim_end_matches('.').to_ascii_lowercase();
-            if let Some((t_scheme, t_host, t_port, t_path)) =
-                split_url_host_port_and_path(target_trim)
-            {
-                let scheme_ok = scheme
-                    .as_deref()
-                    .is_none_or(|s| s.eq_ignore_ascii_case(&t_scheme));
-                let port_ok = match port {
-                    Some(req_port) => effective_port(&t_scheme, t_port) == *req_port,
-                    None => true,
-                };
-                scheme_ok
-                    && port_ok
-                    && t_host == target_host_norm
-                    && path_matches_prefix_boundary(&t_path, path_prefix)
-            } else {
-                false
+    let bytes = seg.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                let decoded = (hi << 4) | lo;
+                if (0x20..0x7f).contains(&decoded) && !matches!(decoded, b'/' | b'\\') {
+                    out.push(decoded as char);
+                    i += 3;
+                    continue;
+                }
             }
         }
-        AssetKind::IpAddr { ip } => {
-            let ip_s = ip.to_string().to_ascii_lowercase();
-            extract_host_lower(target_trim).is_some_and(|h| h == ip_s)
+        let ch = seg[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Normalizes a URL path for revocation matching:
+/// - collapses `//` and `\`,
+/// - strips RFC 3986 / Servlet `;matrix=params` before & after safe percent-decoding,
+/// - resolves `.` and `..` dot segments,
+/// - guarantees leading `/` and strips trailing `/` except for root `"/"`.
+fn normalize_url_path_for_revocation(path: &str) -> String {
+    if path.is_empty() || path == "/" {
+        return "/".to_owned();
+    }
+    if path.starts_with('/')
+        && !path.contains("//")
+        && !path.contains('%')
+        && !path.contains(';')
+        && !path.contains('\\')
+        && !path.contains("/.")
+    {
+        let trimmed = path.trim_end_matches('/');
+        return if trimmed.is_empty() {
+            "/".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+    }
+    let mut stack: Vec<String> = Vec::new();
+    for raw_seg in path.split(['/', '\\']) {
+        if raw_seg.is_empty() {
+            continue;
         }
-        AssetKind::Cidr { network } => {
-            target_trim.eq_ignore_ascii_case(network) || target_in_cidr(target_trim, network)
+        let no_matrix = raw_seg.split(';').next().unwrap_or("");
+        let decoded = decode_safe_path_segment_percent(no_matrix);
+        let clean = decoded.split(';').next().unwrap_or("");
+        if clean.is_empty() || clean == "." {
+            continue;
         }
-        AssetKind::Asn { asn } => {
-            target_trim.eq_ignore_ascii_case(&format!("AS{asn}")) || target_trim == asn.to_string()
+        if clean == ".." {
+            stack.pop();
+            continue;
         }
-        AssetKind::MobileAppId { app_id, .. } => target_trim.eq_ignore_ascii_case(app_id),
-        AssetKind::SourceRepo { host, org, repo } => {
-            let canonical = format!("repo:{host}/{org}/{repo}");
-            target_trim.eq_ignore_ascii_case(&canonical)
+        stack.push(clean.to_owned());
+    }
+    if stack.is_empty() {
+        return "/".to_owned();
+    }
+    let total_len: usize = stack.iter().map(|s| s.len() + 1).sum();
+    let mut out = String::with_capacity(total_len);
+    for seg in stack {
+        out.push('/');
+        out.push_str(&seg);
+    }
+    out
+}
+
+fn path_matches_prefix_norm_boundary(
+    norm_path: &str,
+    norm_prefix: &str,
+    case_insensitive: bool,
+) -> bool {
+    if norm_prefix == "/" {
+        return true;
+    }
+    let pb = norm_prefix.as_bytes();
+    let tb = norm_path.as_bytes();
+    if tb.len() < pb.len() {
+        return false;
+    }
+    let prefix_eq = if case_insensitive {
+        tb[..pb.len()].eq_ignore_ascii_case(pb)
+    } else {
+        &tb[..pb.len()] == pb
+    };
+    if !prefix_eq {
+        return false;
+    }
+    tb.len() == pb.len() || tb[pb.len()] == b'/'
+}
+
+/// Iterative linear-time ASCII glob matcher supporting `*` over lowercase hostnames
+/// (e.g. `staging-*.example.com`, `*-dev.example.com`).
+fn host_matches_glob(host: &str, pattern: &str) -> bool {
+    let hb = host.as_bytes();
+    let pb = pattern.as_bytes();
+    let (mut hi, mut pi) = (0_usize, 0_usize);
+    let (mut star_pi, mut star_hi) = (None::<usize>, 0_usize);
+    while hi < hb.len() {
+        if pi < pb.len() && pb[pi] == b'*' {
+            star_pi = Some(pi);
+            star_hi = hi;
+            pi += 1;
+        } else if pi < pb.len() && pb[pi] == hb[hi] {
+            hi += 1;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_hi += 1;
+            hi = star_hi;
+        } else {
+            return false;
         }
-        AssetKind::UnsupportedManual { .. } => false,
+    }
+    while pi < pb.len() && pb[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pb.len()
+}
+
+/// Pre-parsed target representation reused across all compiled scope rules/keys in a single pass.
+struct ParsedTarget<'a> {
+    trimmed: &'a str,
+    host_lower: Option<String>,
+    bare_port: Option<u16>,
+    ip: Option<IpAddr>,
+    url: Option<(String, String, Option<u16>, String)>,
+}
+
+impl<'a> ParsedTarget<'a> {
+    fn parse(raw: &'a str) -> Self {
+        let trimmed = raw.trim();
+        let url = split_url_host_port_and_path(trimmed).map(|(scheme, host, port, raw_path)| {
+            let norm_path = normalize_url_path_for_revocation(&raw_path);
+            (scheme, host, port, norm_path)
+        });
+        let (host_lower, bare_port) = if let Some((_, ref h, p, _)) = url {
+            (Some(h.clone()), p)
+        } else {
+            let h = extract_host_lower(trimmed);
+            let bp = extract_bare_host_port(trimmed);
+            (h, bp)
+        };
+        let ip = host_lower
+            .as_deref()
+            .and_then(|h| IpAddr::from_str(h).ok())
+            .map(canonicalize_ip);
+        Self {
+            trimmed,
+            host_lower,
+            bare_port,
+            ip,
+            url,
+        }
     }
 }
 
-fn target_in_cidr(target: &str, cidr: &str) -> bool {
-    let Some(host) = extract_host_lower(target) else {
-        return false;
-    };
-    let Ok(ip) = IpAddr::from_str(&host) else {
-        return false;
-    };
-    ip_in_cidr(ip, cidr)
-}
-
-fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
-    let Some((net_str, prefix_str)) = cidr.trim().split_once('/') else {
-        return false;
-    };
-    let Ok(net_ip) = IpAddr::from_str(net_str.trim()) else {
-        return false;
-    };
-    let Ok(prefix) = prefix_str.trim().parse::<u32>() else {
-        return false;
-    };
-
-    match (ip, net_ip) {
-        (IpAddr::V4(addr), IpAddr::V4(net)) if prefix <= 32 => {
-            let mask = if prefix == 0 {
-                0_u32
-            } else {
-                !0_u32 << (32 - prefix)
-            };
-            (u32::from(addr) & mask) == (u32::from(net) & mask)
-        }
-        (IpAddr::V6(addr), IpAddr::V4(net)) if prefix <= 32 => {
-            let Some(v4) = addr.to_ipv4_mapped() else {
-                return false;
-            };
-            let mask = if prefix == 0 {
-                0_u32
-            } else {
-                !0_u32 << (32 - prefix)
-            };
-            (u32::from(v4) & mask) == (u32::from(net) & mask)
-        }
-        (IpAddr::V6(addr), IpAddr::V6(net)) if prefix <= 128 => {
-            let mask = if prefix == 0 {
-                0_u128
-            } else {
-                !0_u128 << (128 - prefix)
-            };
-            (u128::from(addr) & mask) == (u128::from(net) & mask)
-        }
-        _ => false,
+fn extract_bare_host_port(trimmed: &str) -> Option<u16> {
+    if trimmed.contains("://") || trimmed.contains('/') {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (_, tail) = rest.split_once(']')?;
+        return tail.strip_prefix(':')?.parse::<u16>().ok();
+    }
+    if IpAddr::from_str(trimmed).is_ok() {
+        return None;
+    }
+    let (_, p) = trimmed.rsplit_once(':')?;
+    if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+        p.parse::<u16>().ok()
+    } else {
+        None
     }
 }
 
+/// Pre-parsed CIDR network for zero-allocation matching inside revocation loops.
+#[derive(Clone, Copy)]
+enum ParsedCidr {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+}
+
+impl ParsedCidr {
+    fn parse(cidr: &str) -> Option<Self> {
+        let (net_str, prefix_str) = cidr.trim().split_once('/')?;
+        let unbracketed = net_str
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(net_str.trim());
+        let net_ip = IpAddr::from_str(unbracketed).ok()?;
+        let prefix = prefix_str.trim().parse::<u32>().ok()?;
+        match net_ip {
+            IpAddr::V4(net) if prefix <= 32 => {
+                let mask = if prefix == 0 {
+                    0_u32
+                } else {
+                    !0_u32 << (32 - prefix)
+                };
+                Some(Self::V4 {
+                    net: u32::from(net) & mask,
+                    mask,
+                })
+            }
+            IpAddr::V6(net) if prefix <= 128 => {
+                // Unwrap IPv4-mapped IPv6 CIDRs (`::ffff:203.0.113.0/120` -> `203.0.113.0/24`)
+                // so IPv4 and IPv4-mapped IPv6 targets match identically.
+                if let Some(v4_net) = net.to_ipv4_mapped() {
+                    if prefix >= 96 {
+                        let v4_prefix = prefix - 96;
+                        let mask = if v4_prefix == 0 {
+                            0_u32
+                        } else {
+                            !0_u32 << (32 - v4_prefix)
+                        };
+                        return Some(Self::V4 {
+                            net: u32::from(v4_net) & mask,
+                            mask,
+                        });
+                    }
+                }
+                let mask = if prefix == 0 {
+                    0_u128
+                } else {
+                    !0_u128 << (128 - prefix)
+                };
+                Some(Self::V6 {
+                    net: u128::from(net) & mask,
+                    mask,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn contains(self, ip: IpAddr) -> bool {
+        let canon = canonicalize_ip(ip);
+        match (self, canon) {
+            (Self::V4 { net, mask }, IpAddr::V4(addr)) => (u32::from(addr) & mask) == net,
+            (Self::V6 { net, mask }, IpAddr::V6(addr)) => (u128::from(addr) & mask) == net,
+            _ => false,
+        }
+    }
+}
+
+enum WildcardHostPattern {
+    StrictSubdomain(String),
+    Glob(String),
+}
+
+impl WildcardHostPattern {
+    fn matches(&self, host: &str) -> bool {
+        match self {
+            Self::StrictSubdomain(suffix) => host.ends_with(suffix.as_str()),
+            Self::Glob(glob) => host_matches_glob(host, glob),
+        }
+    }
+}
+
+fn bare_host_port_matches(
+    req_port: Option<u16>,
+    default_port: Option<u16>,
+    bare_port: Option<u16>,
+    is_exclusion: bool,
+) -> bool {
+    match req_port {
+        None => true,
+        Some(p) => {
+            bare_port == Some(p)
+                || (bare_port.is_none()
+                    && (default_port == Some(p) || (is_exclusion && matches!(p, 80 | 443))))
+        }
+    }
+}
+
+enum CompiledRuleKind {
+    ApexDomain(String),
+    WildcardDomain {
+        base: String,
+        suffix: String,
+        include_apex: bool,
+    },
+    UrlPrefix {
+        scheme: Option<String>,
+        default_port: Option<u16>,
+        host: String,
+        port: Option<u16>,
+        norm_path_prefix: String,
+        is_exclusion: bool,
+    },
+    WildcardUrl {
+        host_pattern: WildcardHostPattern,
+        default_port: Option<u16>,
+        port: Option<u16>,
+        norm_path_prefix: String,
+    },
+    HostGlob(String),
+    IpAddr(String),
+    Cidr {
+        raw_network: String,
+        parsed: Option<ParsedCidr>,
+    },
+    Asn {
+        as_str: String,
+        num_str: String,
+    },
+    MobileAppId(String),
+    SourceRepo(String),
+    Unmatched,
+}
+
+impl CompiledRuleKind {
+    fn matches(&self, target: &ParsedTarget<'_>) -> bool {
+        match self {
+            Self::ApexDomain(dom) => target.host_lower.as_deref().is_some_and(|h| h == dom),
+            Self::WildcardDomain {
+                base,
+                suffix,
+                include_apex,
+            } => target
+                .host_lower
+                .as_deref()
+                .is_some_and(|h| h.ends_with(suffix.as_str()) || (*include_apex && h == base)),
+            Self::UrlPrefix {
+                scheme,
+                default_port,
+                host,
+                port,
+                norm_path_prefix,
+                is_exclusion,
+            } => {
+                if let Some((t_scheme, t_host, t_port, t_norm_path)) = target.url.as_ref() {
+                    let scheme_ok = *is_exclusion
+                        || scheme
+                            .as_deref()
+                            .is_none_or(|s| s.eq_ignore_ascii_case(t_scheme));
+                    let port_ok = match port {
+                        Some(req_port) => effective_port(t_scheme, *t_port) == *req_port,
+                        None => true,
+                    };
+                    scheme_ok
+                        && port_ok
+                        && t_host == host
+                        && path_matches_prefix_norm_boundary(
+                            t_norm_path,
+                            norm_path_prefix,
+                            *is_exclusion,
+                        )
+                } else if norm_path_prefix == "/" {
+                    // Root URL rule (`https://api.example.com/` or explicit default port
+                    // `https://api.example.com:443/` / `http://api.example.com:80/`) also covers
+                    // bare-host targets (`api.example.com`).
+                    bare_host_port_matches(*port, *default_port, target.bare_port, *is_exclusion)
+                        && target.host_lower.as_deref().is_some_and(|h| h == host)
+                } else {
+                    false
+                }
+            }
+            Self::WildcardUrl {
+                host_pattern,
+                default_port,
+                port,
+                norm_path_prefix,
+            } => {
+                if let Some((t_scheme, t_host, t_port, t_norm_path)) = target.url.as_ref() {
+                    let port_ok = match port {
+                        Some(req_port) => effective_port(t_scheme, *t_port) == *req_port,
+                        None => true,
+                    };
+                    port_ok
+                        && host_pattern.matches(t_host)
+                        && path_matches_prefix_norm_boundary(t_norm_path, norm_path_prefix, true)
+                } else if norm_path_prefix == "/" {
+                    bare_host_port_matches(*port, *default_port, target.bare_port, true)
+                        && target
+                            .host_lower
+                            .as_deref()
+                            .is_some_and(|h| host_pattern.matches(h))
+                } else {
+                    false
+                }
+            }
+            Self::HostGlob(glob) => target
+                .host_lower
+                .as_deref()
+                .is_some_and(|h| host_matches_glob(h, glob)),
+            Self::IpAddr(ip_s) => target.host_lower.as_deref().is_some_and(|h| h == ip_s),
+            Self::Cidr {
+                raw_network,
+                parsed,
+            } => {
+                target.trimmed.eq_ignore_ascii_case(raw_network)
+                    || parsed
+                        .zip(target.ip)
+                        .is_some_and(|(cidr, ip)| cidr.contains(ip))
+            }
+            Self::Asn { as_str, num_str } => {
+                target.trimmed.eq_ignore_ascii_case(as_str) || target.trimmed == num_str
+            }
+            Self::MobileAppId(app_id) => target.trimmed.eq_ignore_ascii_case(app_id),
+            Self::SourceRepo(canonical) => target.trimmed.eq_ignore_ascii_case(canonical),
+            Self::Unmatched => false,
+        }
+    }
+}
+
+fn parse_fallback_manual_exclusion(raw: &str) -> CompiledRuleKind {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return CompiledRuleKind::Unmatched;
+    }
+
+    // 1. Any scheme-prefixed URL (case-insensitive `http://`, `https://`, `ws://`, `wss://`),
+    //    supporting exact hosts, `*.example.com`, AND arbitrary mid-label globs
+    //    (`Https://*.example.com/admin`, `https://staging-*.example.com:8443/v1`).
+    if let Some((scheme, rest)) = split_known_url_scheme(trimmed) {
+        let default_port = scheme_default_port(scheme);
+        let (authority, path) = match rest.find(['/', '?', '#']) {
+            Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], &rest[idx..]),
+            Some(idx) => (&rest[..idx], "/"),
+            None => (rest, "/"),
+        };
+        let raw_path = path.split(['?', '#']).next().unwrap_or("/");
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let (host_raw, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+            let Some((ip6, tail)) = after_open.split_once(']') else {
+                return CompiledRuleKind::Unmatched;
+            };
+            let port = match tail.strip_prefix(':') {
+                Some(p_str) => match p_str.parse::<u16>() {
+                    Ok(p) if p > 0 && p_str.bytes().all(|b| b.is_ascii_digit()) => Some(p),
+                    _ => return CompiledRuleKind::Unmatched,
+                },
+                None if tail.is_empty() => None,
+                None => return CompiledRuleKind::Unmatched,
+            };
+            (ip6, port)
+        } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+            if !p_str.is_empty() && p_str.bytes().all(|b| b.is_ascii_digit()) {
+                match p_str.parse::<u16>() {
+                    Ok(p) if p > 0 => (h, Some(p)),
+                    _ => return CompiledRuleKind::Unmatched,
+                }
+            } else {
+                (host_port, None)
+            }
+        } else {
+            (host_port, None)
+        };
+
+        let norm_path_prefix = normalize_url_path_for_revocation(raw_path);
+        if host_raw.contains('*') {
+            if let Some(base_raw) = host_raw.strip_prefix("*.") {
+                if !base_raw.contains('*') {
+                    if let Some(base) = normalize_revocation_host(base_raw) {
+                        if base.contains('.') {
+                            return CompiledRuleKind::WildcardUrl {
+                                host_pattern: WildcardHostPattern::StrictSubdomain(format!(
+                                    ".{base}"
+                                )),
+                                default_port,
+                                port,
+                                norm_path_prefix,
+                            };
+                        }
+                    }
+                    return CompiledRuleKind::Unmatched;
+                }
+            }
+            if let Some(glob) = normalize_host_glob(host_raw) {
+                return CompiledRuleKind::WildcardUrl {
+                    host_pattern: WildcardHostPattern::Glob(glob),
+                    default_port,
+                    port,
+                    norm_path_prefix,
+                };
+            }
+            return CompiledRuleKind::Unmatched;
+        }
+
+        if let Some(host) = normalize_revocation_host(host_raw) {
+            return CompiledRuleKind::UrlPrefix {
+                scheme: None,
+                default_port,
+                host,
+                port,
+                norm_path_prefix,
+                is_exclusion: true,
+            };
+        }
+        return CompiledRuleKind::Unmatched;
+    }
+
+    // 2. Wildcard over shared cloud/PSL root (`*.github.io`, `*.amazonaws.com`, `*.münchen.de`).
+    if let Some(base_raw) = trimmed.strip_prefix("*.") {
+        if !base_raw.contains('*') && !base_raw.contains('/') && !base_raw.contains(':') {
+            if let Some(base) = normalize_revocation_host(base_raw) {
+                if base.contains('.') {
+                    return CompiledRuleKind::WildcardDomain {
+                        suffix: format!(".{base}"),
+                        base,
+                        include_apex: false,
+                    };
+                }
+            }
+        }
+    }
+
+    // 3. Host-glob exclusion (`staging-*.example.com`, `*-dev.münchen.de`).
+    if trimmed.contains('*') {
+        if let Some(glob) = normalize_host_glob(trimmed) {
+            return CompiledRuleKind::HostGlob(glob);
+        }
+    }
+
+    // 4. CIDR that degraded to `UnsupportedManual`.
+    if let Some(parsed) = ParsedCidr::parse(trimmed) {
+        return CompiledRuleKind::Cidr {
+            raw_network: trimmed.to_owned(),
+            parsed: Some(parsed),
+        };
+    }
+
+    CompiledRuleKind::Unmatched
+}
+
+struct CompiledRevocationRule {
+    canonical: String,
+    raw_identifier: String,
+    kind: CompiledRuleKind,
+}
+
+impl CompiledRevocationRule {
+    fn from_rule(rule: &ScopeRule, is_exclusion: bool) -> Self {
+        let kind = match &rule.kind {
+            AssetKind::ApexDomain { domain } => normalize_revocation_host(domain)
+                .map_or(CompiledRuleKind::Unmatched, CompiledRuleKind::ApexDomain),
+            AssetKind::WildcardDomain {
+                base_domain,
+                include_apex,
+            } => normalize_revocation_host(base_domain).map_or(
+                CompiledRuleKind::Unmatched,
+                |base| CompiledRuleKind::WildcardDomain {
+                    suffix: format!(".{base}"),
+                    base,
+                    include_apex: *include_apex,
+                },
+            ),
+            AssetKind::UrlPrefix {
+                scheme,
+                host,
+                port,
+                path_prefix,
+            } => normalize_revocation_host(host).map_or(CompiledRuleKind::Unmatched, |norm_host| {
+                let default_port = scheme.as_deref().and_then(scheme_default_port);
+                CompiledRuleKind::UrlPrefix {
+                    scheme: if is_exclusion {
+                        None
+                    } else {
+                        scheme.as_deref().map(str::to_ascii_lowercase)
+                    },
+                    default_port,
+                    host: norm_host,
+                    port: *port,
+                    norm_path_prefix: normalize_url_path_for_revocation(path_prefix),
+                    is_exclusion,
+                }
+            }),
+            AssetKind::IpAddr { ip } => {
+                CompiledRuleKind::IpAddr(canonicalize_ip(*ip).to_string())
+            }
+            AssetKind::Cidr { network } => CompiledRuleKind::Cidr {
+                raw_network: network.clone(),
+                parsed: ParsedCidr::parse(network),
+            },
+            AssetKind::Asn { asn } => CompiledRuleKind::Asn {
+                as_str: format!("AS{asn}"),
+                num_str: asn.to_string(),
+            },
+            AssetKind::MobileAppId { app_id, .. } => CompiledRuleKind::MobileAppId(app_id.clone()),
+            AssetKind::SourceRepo { host, org, repo } => {
+                CompiledRuleKind::SourceRepo(format!("repo:{host}/{org}/{repo}"))
+            }
+            AssetKind::UnsupportedManual { .. } => {
+                if is_exclusion {
+                    let from_raw = parse_fallback_manual_exclusion(&rule.raw_identifier);
+                    if !matches!(from_raw, CompiledRuleKind::Unmatched) {
+                        from_raw
+                    } else {
+                        parse_fallback_manual_exclusion(&rule.canonical)
+                    }
+                } else {
+                    CompiledRuleKind::Unmatched
+                }
+            }
+        };
+        Self {
+            canonical: rule.canonical.clone(),
+            raw_identifier: rule.raw_identifier.clone(),
+            kind,
+        }
+    }
+
+    fn matches(&self, target: &ParsedTarget<'_>) -> bool {
+        if target.trimmed.eq_ignore_ascii_case(&self.canonical)
+            || target.trimmed.eq_ignore_ascii_case(&self.raw_identifier)
+        {
+            return true;
+        }
+        self.kind.matches(target)
+    }
+}
+
+struct CompiledRevocationKey {
+    raw_trimmed: String,
+    kind: CompiledRuleKind,
+}
+
+impl CompiledRevocationKey {
+    fn parse(key: &str) -> Option<Self> {
+        let k = key.trim();
+        if k.is_empty() {
+            return None;
+        }
+        let kind = match parse_fallback_manual_exclusion(k) {
+            CompiledRuleKind::Unmatched => {
+                let key_host = extract_host_lower(k)
+                    .unwrap_or_else(|| k.trim_end_matches('.').to_ascii_lowercase());
+                CompiledRuleKind::ApexDomain(key_host)
+            }
+            parsed => parsed,
+        };
+        Some(Self {
+            raw_trimmed: k.to_owned(),
+            kind,
+        })
+    }
+
+    fn matches(&self, target: &ParsedTarget<'_>) -> bool {
+        if target.trimmed.eq_ignore_ascii_case(&self.raw_trimmed) {
+            return true;
+        }
+        self.kind.matches(target)
+    }
+}
+
+#[cfg(test)]
+fn target_matches_rule(target: &str, rule: &ScopeRule) -> bool {
+    let compiled = CompiledRevocationRule::from_rule(rule, rule.is_exclusion);
+    compiled.matches(&ParsedTarget::parse(target))
+}
+
+#[cfg(test)]
 fn target_matches_key(target: &str, key: &str) -> bool {
-    let t = target.trim();
-    let k = key.trim();
-    if k.is_empty() {
+    let Some(compiled) = CompiledRevocationKey::parse(key) else {
         return false;
-    }
-    if t.eq_ignore_ascii_case(k) {
-        return true;
-    }
-    if let Some(base) = k.strip_prefix("*.") {
-        let base_l = base.trim_end_matches('.').to_ascii_lowercase();
-        let suffix = format!(".{base_l}");
-        return extract_host_lower(t).is_some_and(|h| h.ends_with(&suffix));
-    }
-    if let Some((k_scheme, k_host, k_port, k_path)) = split_url_host_port_and_path(k) {
-        if let Some((t_scheme, t_host, t_port, t_path)) = split_url_host_port_and_path(t) {
-            let port_ok = match k_port {
-                Some(req_port) => effective_port(&t_scheme, t_port) == req_port,
-                None => true,
-            };
-            return t_scheme == k_scheme
-                && port_ok
-                && t_host == k_host
-                && path_matches_prefix_boundary(&t_path, &k_path);
-        }
-        return false;
-    }
-    if k.contains('/') && target_in_cidr(t, k) {
-        return true;
-    }
-    let key_host = k.trim_end_matches('.').to_ascii_lowercase();
-    extract_host_lower(t).is_some_and(|h| h == key_host)
+    };
+    compiled.matches(&ParsedTarget::parse(target))
 }
 
 // =============================================================================
@@ -7933,5 +9057,1119 @@ mod tests {
         );
 
         store.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn target_matches_rule_and_key_cover_scheme_case_matrix_bare_host_and_fallback_exclusions() {
+        let url_excl = ScopeRule {
+            rule_id: "ex_url".into(),
+            raw_identifier: "https://api.example.com/admin".into(),
+            kind: AssetKind::UrlPrefix {
+                scheme: Some("https".into()),
+                host: "api.example.com".into(),
+                port: None,
+                path_prefix: "/admin".into(),
+            },
+            canonical: "https://api.example.com/admin".into(),
+            is_exclusion: true,
+            eligible_for_bounty: false,
+            eligible_for_submission: false,
+            max_severity: None,
+            instruction: None,
+        };
+        // Scheme-agnostic, case-insensitive, matrix params, dot segments, percent-encoding.
+        assert!(target_matches_rule(
+            "http://api.example.com/admin",
+            &url_excl
+        ));
+        assert!(target_matches_rule(
+            "https://api.example.com/ADMIN",
+            &url_excl
+        ));
+        assert!(target_matches_rule(
+            "https://api.example.com/admin;x=1",
+            &url_excl
+        ));
+        assert!(target_matches_rule(
+            "https://api.example.com/admin;jsessionid=abc/users",
+            &url_excl
+        ));
+        assert!(target_matches_rule(
+            "https://api.example.com/v1/../admin",
+            &url_excl
+        ));
+        assert!(target_matches_rule(
+            "https://api.example.com/%61dmin",
+            &url_excl
+        ));
+        assert!(!target_matches_rule(
+            "https://api.example.com/administrator",
+            &url_excl
+        ));
+        assert!(!target_matches_rule(
+            "https://api.example.com/public",
+            &url_excl
+        ));
+
+        // Root URL exclusion covers bare host too.
+        let root_excl = ScopeRule {
+            rule_id: "ex_root".into(),
+            raw_identifier: "https://api.example.com/".into(),
+            kind: AssetKind::UrlPrefix {
+                scheme: Some("https".into()),
+                host: "api.example.com".into(),
+                port: None,
+                path_prefix: "/".into(),
+            },
+            canonical: "https://api.example.com/".into(),
+            is_exclusion: true,
+            eligible_for_bounty: false,
+            eligible_for_submission: false,
+            max_severity: None,
+            instruction: None,
+        };
+        assert!(target_matches_rule("api.example.com", &root_excl));
+        assert!(target_matches_rule(
+            "http://api.example.com/anything",
+            &root_excl
+        ));
+        assert!(!target_matches_rule("other.example.com", &root_excl));
+
+        // Fallback AssetKind::UnsupportedManual exclusions: wildcard URL, host glob, PSL wildcard.
+        let mk_manual_excl = |raw: &str| ScopeRule {
+            rule_id: format!("ex_{raw}"),
+            raw_identifier: raw.into(),
+            kind: AssetKind::UnsupportedManual {
+                raw_type: "other".into(),
+            },
+            canonical: raw.into(),
+            is_exclusion: true,
+            eligible_for_bounty: false,
+            eligible_for_submission: false,
+            max_severity: None,
+            instruction: None,
+        };
+        let wild_url = mk_manual_excl("https://*.example.com/admin");
+        assert!(target_matches_rule(
+            "https://sub.example.com/admin",
+            &wild_url
+        ));
+        assert!(target_matches_rule(
+            "http://sub.example.com/ADMIN;x=1/panel",
+            &wild_url
+        ));
+        assert!(!target_matches_rule(
+            "https://sub.example.com/ok",
+            &wild_url
+        ));
+        assert!(!target_matches_rule(
+            "https://example.com/admin",
+            &wild_url
+        ));
+
+        let host_glob = mk_manual_excl("staging-*.example.com");
+        assert!(target_matches_rule("staging-eu.example.com", &host_glob));
+        assert!(target_matches_rule(
+            "https://staging-us.example.com/v1",
+            &host_glob
+        ));
+        assert!(!target_matches_rule("prod-eu.example.com", &host_glob));
+
+        let psl_wild = mk_manual_excl("*.github.io");
+        assert!(target_matches_rule("acme.github.io", &psl_wild));
+        assert!(target_matches_rule("https://acme.github.io/docs", &psl_wild));
+        assert!(!target_matches_rule("github.io", &psl_wild));
+
+        // Key matching parity for `cancel_scope_work`.
+        assert!(target_matches_key(
+            "http://api.example.com/ADMIN;v=1/x",
+            "https://api.example.com/admin"
+        ));
+        assert!(target_matches_key(
+            "api.example.com",
+            "https://api.example.com/"
+        ));
+        assert!(target_matches_key(
+            "http://sub.example.com/admin/k",
+            "https://*.example.com/admin"
+        ));
+        assert!(target_matches_key(
+            "https://staging-west.example.com/",
+            "staging-*.example.com"
+        ));
+        assert!(target_matches_key(
+            "https://[::ffff:203.0.113.7]:8443/v1",
+            "203.0.113.0/24"
+        ));
+
+        // Wave D1 #320 #11: IDNA punycode <-> Unicode, IPv4-mapped IPv6 host & CIDR,
+        // non-canonical IPv6, mixed-case & mid-label wildcard URLs, and explicit default ports on root URLs.
+        assert!(target_matches_key(
+            "https://münchen.de/admin/panel",
+            "https://xn--mnchen-3ya.de/admin"
+        ));
+        assert!(target_matches_key(
+            "https://xn--mnchen-3ya.de/admin",
+            "https://münchen.de/admin"
+        ));
+        assert!(target_matches_key("münchen.de", "xn--mnchen-3ya.de"));
+        assert!(target_matches_key(
+            "https://[::ffff:203.0.113.10]/v1",
+            "203.0.113.10"
+        ));
+        assert!(target_matches_key(
+            "203.0.113.10",
+            "[::ffff:203.0.113.10]"
+        ));
+        assert!(target_matches_key(
+            "https://[2001:0db8::0001]:443/api",
+            "2001:db8::1"
+        ));
+        assert!(target_matches_key(
+            "203.0.113.42",
+            "::ffff:203.0.113.0/120"
+        ));
+        assert!(target_matches_key(
+            "[::ffff:203.0.113.42]",
+            "::ffff:203.0.113.0/120"
+        ));
+        assert!(target_matches_key(
+            "https://sub.example.com/admin",
+            "Https://*.example.com/admin"
+        ));
+        assert!(target_matches_key(
+            "http://staging-eu.example.com/ADMIN/keys",
+            "https://staging-*.example.com/admin"
+        ));
+        assert!(!target_matches_key(
+            "https://prod-eu.example.com/admin",
+            "https://staging-*.example.com/admin"
+        ));
+        assert!(target_matches_key(
+            "api.example.com",
+            "https://api.example.com:443/"
+        ));
+        assert!(target_matches_key(
+            "api.example.com",
+            "http://api.example.com:80/"
+        ));
+        assert!(!target_matches_key(
+            "api.example.com",
+            "https://api.example.com:8443/"
+        ));
+        assert!(target_matches_key(
+            "api.example.com:8443",
+            "https://api.example.com:8443/"
+        ));
+        let ip_excl = ScopeRule {
+            rule_id: "ex_ip".into(),
+            raw_identifier: "::ffff:203.0.113.10".into(),
+            kind: AssetKind::IpAddr {
+                ip: IpAddr::from_str("::ffff:203.0.113.10").expect("ip"),
+            },
+            canonical: "::ffff:203.0.113.10".into(),
+            is_exclusion: true,
+            eligible_for_bounty: false,
+            eligible_for_submission: false,
+            max_severity: None,
+            instruction: None,
+        };
+        assert!(target_matches_rule("https://203.0.113.10/x", &ip_excl));
+        let root_443_excl = ScopeRule {
+            rule_id: "ex_root_443".into(),
+            raw_identifier: "https://api.example.com:443/".into(),
+            kind: AssetKind::UrlPrefix {
+                scheme: Some("https".into()),
+                host: "api.example.com".into(),
+                port: Some(443),
+                path_prefix: "/".into(),
+            },
+            canonical: "https://api.example.com:443/".into(),
+            is_exclusion: true,
+            eligible_for_bounty: false,
+            eligible_for_submission: false,
+            max_severity: None,
+            instruction: None,
+        };
+        assert!(target_matches_rule("api.example.com", &root_443_excl));
+    }
+
+    #[test]
+    fn execute_batched_ops_savepoint_fallback_and_track_and_map_err_coverage() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("batch_fallback.db");
+        let mut conn = open_writer_connection(&db_path, lodestone_core::PodProfile::Small2Gb)
+            .expect("open writer");
+        // Install a trigger that rejects one specific asset_id to force fast-path failure and
+        // exercise the per-op SAVEPOINT fault-isolation fallback + coalesced bandit recompute!
+        conn.execute_batch(
+            "CREATE TRIGGER reject_poison_asset BEFORE INSERT ON assets \
+             WHEN NEW.canonical_value = 'poison.invalid' \
+             BEGIN SELECT RAISE(ABORT, 'simulated bad batched op'); END;",
+        )
+        .expect("create trigger");
+
+        let mut seq_gen = SyncSeqGen::load(&conn);
+        let metrics = AtomicStoreMetrics::new();
+
+        let ops = vec![
+            BatchedOp::AssetUpsert(AssetRecord {
+                asset_id: AssetRecord::deterministic_id("p:fb", "good1.test"),
+                program_id: "p:fb".into(),
+                canonical_value: "good1.test".into(),
+                asset_kind: "fqdn".into(),
+                scope_distance: 0,
+                hop_depth: 0,
+                active: true,
+                first_seen_at: 10,
+                last_seen_at: 10,
+                metadata_json: "{}".into(),
+                updated_at: 10,
+            }),
+            BatchedOp::AssetUpsert(AssetRecord {
+                asset_id: AssetRecord::deterministic_id("p:fb", "poison.invalid"),
+                program_id: "p:fb".into(),
+                canonical_value: "poison.invalid".into(),
+                asset_kind: "fqdn".into(),
+                scope_distance: 0,
+                hop_depth: 0,
+                active: true,
+                first_seen_at: 10,
+                last_seen_at: 10,
+                metadata_json: "{}".into(),
+                updated_at: 10,
+            }),
+            BatchedOp::BanditUpdate(BanditShardDelta {
+                bandit_key: "arm:fb".into(),
+                alpha_delta: 2.0,
+                beta_delta: 1.0,
+                pulls_delta: 1,
+                reward_delta: 3.0,
+                lints_a_delta: vec![1.0],
+                lints_b_delta: vec![0.5],
+                updated_at: 20,
+            }),
+            BatchedOp::AuditLog(AuditLogEntry {
+                audit_id: "aud_fb_1".into(),
+                event_type: "fallback_ok".into(),
+                program_id: Some("p:fb".into()),
+                actor: "test".into(),
+                summary: "survived sibling failure".into(),
+                detail_json: "{}".into(),
+                recorded_at: 30,
+            }),
+        ];
+
+        execute_batched_ops(&mut conn, "shard:0/1", &mut seq_gen, ops, &metrics)
+            .expect("fallback batch must commit all valid ops");
+        let snap = metrics.snapshot(1);
+        assert_eq!(snap.batched_ops_committed, 3);
+        assert_eq!(snap.batch_flushes, 1);
+
+        let good_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM assets WHERE canonical_value = 'good1.test'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count good");
+        assert_eq!(good_cnt, 1);
+        let poison_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM assets WHERE canonical_value = 'poison.invalid'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count poison");
+        assert_eq!(poison_cnt, 0);
+        let bandit_pulls: i64 = conn
+            .query_row(
+                "SELECT pulls FROM bandit_state WHERE bandit_key = 'arm:fb'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("bandit pulls");
+        assert_eq!(bandit_pulls, 1);
+
+        // Exercise `track_and_map_err` for DatabaseBusy, DatabaseLocked, and non-busy errors.
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseBusy,
+                extended_code: 5,
+            },
+            Some("busy".into()),
+        );
+        let locked = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseLocked,
+                extended_code: 6,
+            },
+            Some("locked".into()),
+        );
+        let other = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::ConstraintViolation,
+                extended_code: 19,
+            },
+            Some("constraint".into()),
+        );
+        assert!(matches!(
+            track_and_map_err(busy, &metrics),
+            StoreError::Sqlite(_)
+        ));
+        assert!(matches!(
+            track_and_map_err(locked, &metrics),
+            StoreError::Sqlite(_)
+        ));
+        assert!(matches!(
+            track_and_map_err(other, &metrics),
+            StoreError::Sqlite(_)
+        ));
+        assert_eq!(metrics.snapshot(1).sqlite_busy_errors, 2);
+    }
+
+    #[tokio::test]
+    async fn bulk_graph_upserts_chaos_summaries_and_crdt_created_at_convergence() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let store = LodestoneStore::open(StoreConfig::new(
+            tmp.path().join("bulk_graph_chaos.db"),
+            lodestone_core::PodProfile::Small2Gb,
+        ))
+        .expect("open store");
+
+        let pid = "hackerone:bulkgraph";
+        let nodes = vec![
+            GraphNode {
+                node_id: "gn_bg_1".into(),
+                program_id: pid.into(),
+                kind: "fqdn".into(),
+                canonical_key: "a.bg.test".into(),
+                scope_distance: 0,
+                hop_depth: 0,
+                metadata_json: "{}".into(),
+            },
+            GraphNode {
+                node_id: "gn_bg_2".into(),
+                program_id: pid.into(),
+                kind: "endpoint".into(),
+                canonical_key: "https://a.bg.test/v1".into(),
+                scope_distance: 0,
+                hop_depth: 1,
+                metadata_json: "{}".into(),
+            },
+        ];
+        let edges = vec![GraphEdge {
+            src_node_id: "gn_bg_1".into(),
+            dst_node_id: "gn_bg_2".into(),
+            relation: "EXPOSES".into(),
+            weight_millis: 150,
+        }];
+        assert_eq!(store.upsert_graph_nodes(&[]).await.expect("empty n"), 0);
+        assert_eq!(store.upsert_graph_edges(&[]).await.expect("empty e"), 0);
+        assert_eq!(store.upsert_graph_nodes(&nodes).await.expect("bulk n"), 2);
+        assert_eq!(store.upsert_graph_edges(&edges).await.expect("bulk e"), 1);
+        assert_eq!(store.list_graph_nodes(pid, None).await.expect("ln").len(), 2);
+        assert_eq!(store.list_graph_edges(pid).await.expect("le").len(), 1);
+
+        // Blob-less Chaos summary query must return exact metadata without loading zblob.
+        store
+            .swap_chaos_program_state(ChaosProgramState {
+                program_id: pid.into(),
+                chaos_name: "bg".into(),
+                chaos_url: "https://chaos.test/bg.zip".into(),
+                etag: Some("etag-bg".into()),
+                last_modified: Some("Wed, 30 Dec 2026 00:00:00 GMT".into()),
+                last_updated: "2026-12-30T00:00:00Z".into(),
+                last_count: 12_345,
+                seen_hashes_zblob: encode_seen_hashes_zblob(&[1, 2, 3]).expect("zb"),
+                updated_at: 1_700_000_555,
+            })
+            .await
+            .expect("swap chaos");
+        let summaries = store
+            .list_chaos_program_summaries()
+            .await
+            .expect("list summaries");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].program_id, pid);
+        assert_eq!(summaries[0].last_count, 12_345);
+        assert_eq!(summaries[0].etag.as_deref(), Some("etag-bg"));
+        assert_eq!(summaries[0].updated_at, 1_700_000_555);
+
+        // CRDT ON CONFLICT DO UPDATE must update `created_at` on jepa_checkpoints and identity
+        // columns on asset_snapshots / artifact_snapshots for strict convergence!
+        let cp_old = JepaCheckpointRecord {
+            checkpoint_id: "cp_conv".into(),
+            model_version: "v1".into(),
+            step_count: 10,
+            loss_ema: 0.4,
+            crc32: 1,
+            weights_zblob: vec![1, 2],
+            metrics_json: "{}".into(),
+            created_at: 100,
+            updated_at: 100,
+        };
+        let cp_new = JepaCheckpointRecord {
+            checkpoint_id: "cp_conv".into(),
+            model_version: "v2".into(),
+            step_count: 20,
+            loss_ema: 0.2,
+            crc32: 2,
+            weights_zblob: vec![3, 4],
+            metrics_json: "{}".into(),
+            created_at: 250,
+            updated_at: 250,
+        };
+        store
+            .apply_verified_sync_bundle(
+                "peer:a".into(),
+                1,
+                "m1".into(),
+                vec![SyncDeltaRecord::JepaCheckpoint(cp_old)],
+            )
+            .await
+            .expect("import old");
+        store
+            .apply_verified_sync_bundle(
+                "peer:b".into(),
+                2,
+                "m2".into(),
+                vec![SyncDeltaRecord::JepaCheckpoint(cp_new.clone())],
+            )
+            .await
+            .expect("import new");
+        let loaded_cp = store
+            .latest_jepa_checkpoint()
+            .await
+            .expect("get cp")
+            .expect("exists");
+        assert_eq!(loaded_cp.created_at, 250);
+        assert_eq!(loaded_cp, cp_new);
+
+        // Cover `LodestoneStore::fmt` Debug impl, `tx_upsert_graph_node` PK collision fallback,
+        // `StateStore::lease_next_work_unit`/`renew_work_lease`, and `AssetSnapshot`/`ArtifactSnapshot`
+        // identity-column CRDT updates!
+        let dbg = format!("{store:?}");
+        assert!(dbg.contains("LodestoneStore"));
+
+        // PK collision on graph_nodes: reuse `gn_bg_1` with a DIFFERENT natural key -> must
+        // assign deterministic ID without colliding!
+        store
+            .upsert_graph_node(GraphNode {
+                node_id: "gn_bg_1".into(),
+                program_id: pid.into(),
+                kind: "fqdn".into(),
+                canonical_key: "collider-node.bg.test".into(),
+                scope_distance: 0,
+                hop_depth: 0,
+                metadata_json: "{}".into(),
+            })
+            .await
+            .expect("graph node pk collision fallback");
+        assert_eq!(store.list_graph_nodes(pid, None).await.expect("ln3").len(), 3);
+
+        // StateStore trait `lease_next_work_unit` & `renew_work_lease`.
+        store
+            .enqueue_work_unit(WorkUnit {
+                work_id: "wu_trait_1".into(),
+                program_id: pid.into(),
+                asset_id: "a.bg.test".into(),
+                stage: Stage::PassiveRecon,
+                priority_score: 42.0,
+                status: WorkUnitStatus::Queued,
+                attempt_count: 0,
+                max_attempts: 3,
+                leased_by: None,
+                lease_expires_at: None,
+                resume_at_unix: None,
+                checkpoint_json: None,
+                created_at_unix: 100,
+                updated_at_unix: 100,
+            })
+            .await
+            .expect("enqueue trait wu");
+        let leased_trait = StateStore::lease_next_work_unit(&store, "w_trait", 60)
+            .await
+            .expect("trait lease")
+            .expect("leased");
+        assert_eq!(leased_trait.work_id, "wu_trait_1");
+        StateStore::renew_work_lease(&store, "wu_trait_1", "w_trait", 60, Some("{}".into()))
+            .await
+            .expect("trait renew");
+
+        // CRDT same-timestamp tie-break & identity-column updates for snapshots + all remaining tables.
+        let as_a = AssetSnapshot {
+            snapshot_id: "as_tie".into(),
+            program_id: "p:old".into(),
+            asset_id: "a_old".into(),
+            stage: Stage::PassiveRecon,
+            content_blake3: "11".repeat(32),
+            snapshot_json: r#"{"v":1}"#.into(),
+            observed_at: 100,
+            updated_at: 200,
+        };
+        let as_b = AssetSnapshot {
+            snapshot_id: "as_tie".into(),
+            program_id: "p:new".into(),
+            asset_id: "a_new".into(),
+            stage: Stage::PortInventory,
+            content_blake3: "ff".repeat(32),
+            snapshot_json: r#"{"v":2}"#.into(),
+            observed_at: 150,
+            updated_at: 300,
+        };
+        let art_a = ArtifactSnapshot {
+            snapshot_id: "art_tie".into(),
+            program_id: "p:old".into(),
+            origin: "https://old.test".into(),
+            artifact_kind: "openapi".into(),
+            content_blake3: "11".repeat(32),
+            previous_blake3: None,
+            diff_summary_json: "{}".into(),
+            captured_at: 100,
+            updated_at: 200,
+        };
+        let art_b = ArtifactSnapshot {
+            snapshot_id: "art_tie".into(),
+            program_id: "p:new".into(),
+            origin: "https://new.test".into(),
+            artifact_kind: "graphql".into(),
+            content_blake3: "ff".repeat(32),
+            previous_blake3: Some("11".repeat(32)),
+            diff_summary_json: r#"{"k":1}"#.into(),
+            captured_at: 150,
+            updated_at: 300,
+        };
+        let wm_a = StageWatermark {
+            program_id: pid.into(),
+            asset_id: "a.bg.test".into(),
+            stage: Stage::PassiveRecon,
+            content_blake3: "aa".repeat(32),
+            last_completed_at: 100,
+            metadata_json: r#"{"a":1}"#.into(),
+            updated_at: 200,
+        };
+        let wm_b = StageWatermark {
+            metadata_json: r#"{"a":2}"#.into(),
+            ..wm_a.clone()
+        };
+        let mut hyp_a = Hypothesis::new(pid, "https://a.bg.test/", "CWE-79", 0.3, 8);
+        hyp_a.id = "hyp_tie".into();
+        hyp_a.updated_at_unix = 200;
+        let mut hyp_b = hyp_a.clone();
+        hyp_b.log_odds = 0.7;
+        let sp_a = StackCwePrior {
+            stack_fingerprint: "fp_tie".into(),
+            cwe_id: "CWE-79".into(),
+            alpha: 1.0,
+            beta: 1.0,
+            sample_count: 1,
+            prior_prob: 0.5,
+            metadata_json: r#"{"a":1}"#.into(),
+            updated_at: 200,
+        };
+        let sp_b = StackCwePrior {
+            metadata_json: r#"{"a":2}"#.into(),
+            ..sp_a.clone()
+        };
+        let lp_a = LatentPrototype {
+            prototype_id: "lp_tie".into(),
+            vuln_class: "CWE-79".into(),
+            stack_tag: "rust".into(),
+            centroid_blob: vec![1, 2],
+            radius: 0.5,
+            support_count: 1,
+            updated_at: 200,
+        };
+        let lp_b = LatentPrototype {
+            stack_tag: "go".into(),
+            ..lp_a.clone()
+        };
+        let cp_tie_b = JepaCheckpointRecord {
+            metrics_json: r#"{"tie":true}"#.into(),
+            ..cp_new.clone()
+        };
+        store
+            .apply_verified_sync_bundle(
+                "peer:tie1".into(),
+                10,
+                "mt1".into(),
+                vec![
+                    SyncDeltaRecord::AssetSnapshot(as_a.clone()),
+                    SyncDeltaRecord::ArtifactSnapshot(art_a.clone()),
+                    SyncDeltaRecord::StageWatermark(wm_a.clone()),
+                    SyncDeltaRecord::Hypothesis(hyp_a.clone()),
+                    SyncDeltaRecord::StackCwePrior(sp_a.clone()),
+                    SyncDeltaRecord::LatentPrototype(lp_a.clone()),
+                ],
+            )
+            .await
+            .expect("import tie1");
+        store
+            .apply_verified_sync_bundle(
+                "peer:tie2".into(),
+                11,
+                "mt2".into(),
+                vec![
+                    SyncDeltaRecord::AssetSnapshot(as_b.clone()),
+                    SyncDeltaRecord::ArtifactSnapshot(art_b.clone()),
+                    SyncDeltaRecord::StageWatermark(wm_b),
+                    SyncDeltaRecord::Hypothesis(hyp_b),
+                    SyncDeltaRecord::StackCwePrior(sp_b),
+                    SyncDeltaRecord::LatentPrototype(lp_b),
+                    SyncDeltaRecord::JepaCheckpoint(cp_tie_b),
+                ],
+            )
+            .await
+            .expect("import tie2");
+        // Verify updated identity columns materialized on `p:new`.
+        assert_eq!(
+            store
+                .list_asset_snapshots("p:new", "a_new", 10)
+                .await
+                .expect("as new")
+                .len(),
+            1
+        );
+        assert!(store
+            .latest_artifact_snapshot("p:new", "https://new.test", "graphql")
+            .await
+            .expect("art new")
+            .is_some());
+        // Older timestamp replay must be skipped cleanly!
+        let old_rep = store
+            .apply_verified_sync_bundle(
+                "peer:old".into(),
+                12,
+                "mt3".into(),
+                vec![
+                    SyncDeltaRecord::AssetSnapshot(as_a),
+                    SyncDeltaRecord::ArtifactSnapshot(art_a),
+                ],
+            )
+            .await
+            .expect("import old skipped");
+        assert_eq!(old_rep.records_applied, 0);
+        assert_eq!(old_rep.records_skipped, 2);
+
+        store.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn enum_parsers_and_revocation_rule_edge_arms_coverage() {
+        for slug in [
+            "hackerone",
+            "bugcrowd",
+            "intigriti",
+            "yeswehack",
+            "federacy",
+            "immunefi",
+            "hackenproof",
+            "bugbountych",
+            "custom",
+        ] {
+            assert!(parse_platform(slug).is_ok());
+        }
+        assert!(parse_platform("unknown_plat").is_err());
+
+        for st in [
+            Stage::PassiveRecon,
+            Stage::DnsAndPostGate,
+            Stage::CidrCdnClassify,
+            Stage::PortInventory,
+            Stage::HttpTlsFingerprint,
+            Stage::CrawlAndArtifactDiff,
+            Stage::TargetedDetection,
+            Stage::VerificationAndCvd,
+        ] {
+            assert_eq!(parse_stage(stage_to_str(st)).expect("stage"), st);
+        }
+        assert!(parse_stage("bogus_stage").is_err());
+
+        for ws in [
+            WorkUnitStatus::Queued,
+            WorkUnitStatus::Leased,
+            WorkUnitStatus::Running,
+            WorkUnitStatus::Completed,
+            WorkUnitStatus::FailedRetryable,
+            WorkUnitStatus::FailedPermanent,
+            WorkUnitStatus::PausedBackoff,
+            WorkUnitStatus::CancelledScopeRevoked,
+        ] {
+            assert_eq!(parse_work_status(work_status_to_str(ws)).expect("ws"), ws);
+        }
+        assert!(parse_work_status("bogus_ws").is_err());
+        assert!(parse_delta_kind("bogus_kind").is_err());
+
+        // Exercise remaining CompiledRevocationRule variants (Asn, MobileAppId, SourceRepo,
+        // non-exclusion UnsupportedManual, WildcardDomain include_apex, UrlPrefix non-exclusion,
+        // WildcardUrl bare host root & invalid patterns).
+        let mk_rule = |kind: AssetKind, raw: &str, is_excl: bool| ScopeRule {
+            rule_id: "r".into(),
+            raw_identifier: raw.into(),
+            kind,
+            canonical: raw.into(),
+            is_exclusion: is_excl,
+            eligible_for_bounty: !is_excl,
+            eligible_for_submission: !is_excl,
+            max_severity: None,
+            instruction: None,
+        };
+        assert!(target_matches_rule(
+            "AS13335",
+            &mk_rule(AssetKind::Asn { asn: 13335 }, "AS13335", true)
+        ));
+        assert!(target_matches_rule(
+            "13335",
+            &mk_rule(AssetKind::Asn { asn: 13335 }, "AS13335", true)
+        ));
+        assert!(target_matches_rule(
+            "com.acme.wallet",
+            &mk_rule(
+                AssetKind::MobileAppId {
+                    store: "ios".into(),
+                    app_id: "com.acme.wallet".into()
+                },
+                "com.acme.wallet",
+                true
+            )
+        ));
+        assert!(target_matches_rule(
+            "repo:github.com/acme/api",
+            &mk_rule(
+                AssetKind::SourceRepo {
+                    host: "github.com".into(),
+                    org: "acme".into(),
+                    repo: "api".into()
+                },
+                "https://github.com/acme/api",
+                true
+            )
+        ));
+        assert!(!target_matches_rule(
+            "anything.test",
+            &mk_rule(
+                AssetKind::UnsupportedManual {
+                    raw_type: "other".into()
+                },
+                "Social engineering",
+                false
+            )
+        ));
+        assert!(target_matches_rule(
+            "acme.test",
+            &mk_rule(
+                AssetKind::WildcardDomain {
+                    base_domain: "acme.test".into(),
+                    include_apex: true
+                },
+                "*.acme.test",
+                true
+            )
+        ));
+        // Non-exclusion UrlPrefix enforces scheme & case-sensitive path.
+        let inc_url = mk_rule(
+            AssetKind::UrlPrefix {
+                scheme: Some("https".into()),
+                host: "api.acme.test".into(),
+                port: Some(443),
+                path_prefix: "/v1".into(),
+            },
+            "https://api.acme.test:443/v1",
+            false,
+        );
+        assert!(target_matches_rule("https://api.acme.test/v1/ok", &inc_url));
+        assert!(!target_matches_rule("http://api.acme.test/v1/ok", &inc_url));
+        assert!(!target_matches_rule("https://api.acme.test/V1/ok", &inc_url));
+
+        // WildcardUrl bare-host root & invalid patterns.
+        assert!(target_matches_key(
+            "sub.acme.test",
+            "https://*.acme.test:443/"
+        ));
+        assert!(target_matches_key(
+            "staging-1.acme.test",
+            "https://staging-*.acme.test/"
+        ));
+        assert!(!target_matches_key("a.test", "https://*.bad:0/"));
+        assert!(!target_matches_key("a.test", "https://[2001:db8::1/"));
+        assert!(!target_matches_key("a.test", "https://[2001:db8::1]:0/"));
+        assert!(normalize_host_glob("").is_none());
+        assert!(normalize_host_glob("bad..host").is_none());
+        assert!(normalize_host_glob("bad*!.example.com").is_none());
+        assert!(normalize_host_glob("mün*.example.com").is_none());
+        assert!(ParsedCidr::parse("203.0.113.0/33").is_none());
+        assert!(ParsedCidr::parse("2001:db8::/129").is_none());
+        assert!(ParsedCidr::parse("0.0.0.0/0").is_some());
+        assert!(ParsedCidr::parse("::/0").is_some());
+    }
+
+    mod work_unit_proptests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        #[derive(Debug, Clone)]
+        enum TransitionOp {
+            Lease { worker_idx: u8, ttl: i64 },
+            Renew {
+                worker_idx: u8,
+                ttl: i64,
+                with_ckpt: bool,
+            },
+            FinishFenced {
+                worker_idx: u8,
+                attempt_delta: i8,
+                target_kind: u8,
+                resume_offset: i64,
+            },
+            Preempt { resume_offset: i64 },
+            Reclaim,
+            RequeueBackoff,
+            AdvanceClock { delta: i64 },
+        }
+
+        fn op_strategy() -> impl Strategy<Value = TransitionOp> {
+            prop_oneof![
+                (0_u8..3, 1_i64..60).prop_map(|(worker_idx, ttl)| TransitionOp::Lease {
+                    worker_idx,
+                    ttl,
+                }),
+                (0_u8..3, 1_i64..60, any::<bool>()).prop_map(
+                    |(worker_idx, ttl, with_ckpt)| TransitionOp::Renew {
+                        worker_idx,
+                        ttl,
+                        with_ckpt,
+                    }
+                ),
+                (0_u8..3, -1_i8..=1, 0_u8..5, 0_i64..30).prop_map(
+                    |(worker_idx, attempt_delta, target_kind, resume_offset)| {
+                        TransitionOp::FinishFenced {
+                            worker_idx,
+                            attempt_delta,
+                            target_kind,
+                            resume_offset,
+                        }
+                    }
+                ),
+                (0_i64..30).prop_map(|resume_offset| TransitionOp::Preempt { resume_offset }),
+                Just(TransitionOp::Reclaim),
+                Just(TransitionOp::RequeueBackoff),
+                (1_i64..120).prop_map(|delta| TransitionOp::AdvanceClock { delta }),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+            #[test]
+            fn actor_work_unit_lease_fence_preempt_requeue_invariants(
+                max_attempts in 1_u32..=4,
+                ops in prop::collection::vec(op_strategy(), 1..20)
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("rt");
+                rt.block_on(async {
+                    let tmp = tempfile::TempDir::new().expect("tempdir");
+                    let store = LodestoneStore::open(StoreConfig::new(
+                        tmp.path().join("prop_wu.db"),
+                        lodestone_core::PodProfile::Small2Gb,
+                    ))
+                    .expect("open store");
+
+                    let wid = "wu_prop_1";
+                    let pid = "hackerone:prop";
+                    let mut clock = 1_700_000_000_i64;
+                    store
+                        .enqueue_work_unit(WorkUnit {
+                            work_id: wid.into(),
+                            program_id: pid.into(),
+                            asset_id: "prop.example.test".into(),
+                            stage: Stage::HttpTlsFingerprint,
+                            priority_score: 50.0,
+                            status: WorkUnitStatus::Queued,
+                            attempt_count: 0,
+                            max_attempts,
+                            leased_by: None,
+                            lease_expires_at: None,
+                            resume_at_unix: None,
+                            checkpoint_json: None,
+                            created_at_unix: clock,
+                            updated_at_unix: clock,
+                        })
+                        .await
+                        .expect("enqueue");
+
+                    let workers = ["w0", "w1", "w2"];
+                    let mut terminal_locked: Option<WorkUnitStatus> = None;
+
+                    for op in ops {
+                        let before = store
+                            .get_work_unit(wid)
+                            .await
+                            .expect("get before")
+                            .expect("exists");
+                        if matches!(
+                            before.status,
+                            WorkUnitStatus::Completed
+                                | WorkUnitStatus::FailedPermanent
+                                | WorkUnitStatus::CancelledScopeRevoked
+                        ) {
+                            terminal_locked = Some(before.status);
+                        }
+
+                        match op {
+                            TransitionOp::AdvanceClock { delta } => {
+                                clock = clock.saturating_add(delta);
+                            }
+                            TransitionOp::Lease { worker_idx, ttl } => {
+                                let w = workers[usize::from(worker_idx)];
+                                let res = store
+                                    .lease_next_work_unit_at(w, ttl, clock)
+                                    .await
+                                    .expect("lease rpc");
+                                if let Some(leased) = res {
+                                    assert_eq!(leased.work_id, wid);
+                                    assert!(
+                                        terminal_locked.is_none(),
+                                        "terminal unit must never be re-leased"
+                                    );
+                                    assert_eq!(leased.status, WorkUnitStatus::Leased);
+                                    assert_eq!(leased.leased_by.as_deref(), Some(w));
+                                    assert!(leased.attempt_count <= leased.max_attempts);
+                                }
+                            }
+                            TransitionOp::Renew {
+                                worker_idx,
+                                ttl,
+                                with_ckpt,
+                            } => {
+                                let w = workers[usize::from(worker_idx)];
+                                let ckpt = with_ckpt.then(|| format!(r#"{{"t":{clock}}}"#));
+                                let res = store
+                                    .renew_work_lease_at(wid, w, ttl, ckpt, clock)
+                                    .await;
+                                let expected_ok = matches!(
+                                    before.status,
+                                    WorkUnitStatus::Leased | WorkUnitStatus::Running
+                                ) && before.leased_by.as_deref() == Some(w)
+                                    && before.lease_expires_at.is_some_and(|exp| exp > clock);
+                                assert_eq!(res.is_ok(), expected_ok);
+                            }
+                            TransitionOp::FinishFenced {
+                                worker_idx,
+                                attempt_delta,
+                                target_kind,
+                                resume_offset,
+                            } => {
+                                let w = workers[usize::from(worker_idx)];
+                                let exp_attempt = if attempt_delta < 0 {
+                                    before.attempt_count.saturating_sub(1)
+                                } else if attempt_delta > 0 {
+                                    before.attempt_count.saturating_add(1)
+                                } else {
+                                    before.attempt_count
+                                };
+                                let target_status = match target_kind {
+                                    0 => WorkUnitStatus::Completed,
+                                    1 => WorkUnitStatus::FailedRetryable,
+                                    2 => WorkUnitStatus::FailedPermanent,
+                                    3 => WorkUnitStatus::PausedBackoff,
+                                    _ => WorkUnitStatus::CancelledScopeRevoked,
+                                };
+                                let res = store
+                                    .finish_work_unit_fenced(
+                                        wid,
+                                        w,
+                                        Some(exp_attempt),
+                                        target_status,
+                                        Some(clock + resume_offset),
+                                        None,
+                                    )
+                                    .await;
+                                let authorized = matches!(
+                                    before.status,
+                                    WorkUnitStatus::Leased | WorkUnitStatus::Running
+                                ) && before.leased_by.as_deref() == Some(w)
+                                    && exp_attempt == before.attempt_count;
+                                assert_eq!(res.is_ok(), authorized);
+                                if let Ok(resulting) = res {
+                                    if target_status == WorkUnitStatus::PausedBackoff {
+                                        assert_eq!(resulting, WorkUnitStatus::PausedBackoff);
+                                    } else if target_status == WorkUnitStatus::FailedRetryable
+                                        && before.attempt_count >= before.max_attempts
+                                    {
+                                        assert_eq!(resulting, WorkUnitStatus::FailedPermanent);
+                                    }
+                                }
+                            }
+                            TransitionOp::Preempt { resume_offset } => {
+                                let res = store
+                                    .preempt_work_unit(wid, clock + resume_offset, None)
+                                    .await;
+                                if let Some(term) = terminal_locked {
+                                    assert_eq!(res.expect("terminal noop"), term);
+                                } else if matches!(
+                                    before.status,
+                                    WorkUnitStatus::Leased | WorkUnitStatus::Running
+                                ) {
+                                    assert_eq!(
+                                        res.expect("preempt active"),
+                                        WorkUnitStatus::PausedBackoff
+                                    );
+                                    let after_p = store
+                                        .get_work_unit(wid)
+                                        .await
+                                        .expect("get")
+                                        .expect("exists");
+                                    assert_eq!(
+                                        after_p.attempt_count,
+                                        before.attempt_count.saturating_sub(1),
+                                        "preempt must refund attempt"
+                                    );
+                                } else {
+                                    assert!(res.is_err());
+                                }
+                            }
+                            TransitionOp::Reclaim => {
+                                let _ = store
+                                    .reclaim_expired_leases_at(clock)
+                                    .await
+                                    .expect("reclaim");
+                            }
+                            TransitionOp::RequeueBackoff => {
+                                let _ = store
+                                    .requeue_backoff_units(pid, clock)
+                                    .await
+                                    .expect("requeue");
+                            }
+                        }
+
+                        let after = store
+                            .get_work_unit(wid)
+                            .await
+                            .expect("get after")
+                            .expect("exists");
+                        // Global invariants that must hold after EVERY transition:
+                        assert!(after.attempt_count <= after.max_attempts);
+                        if let Some(term) = terminal_locked {
+                            assert_eq!(
+                                after.status, term,
+                                "terminal status `{term:?}` must be strictly immutable"
+                            );
+                        }
+                        if after.status == WorkUnitStatus::Queued {
+                            assert!(
+                                after.attempt_count < after.max_attempts,
+                                "Queued work unit must never be exhausted"
+                            );
+                        }
+                    }
+
+                    store.shutdown().await.expect("shutdown");
+                });
+            }
+        }
     }
 }

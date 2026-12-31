@@ -409,3 +409,214 @@ impl EcosystemBridge for AsmieBridge {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{BridgeOutput, MockBridgeRunner};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DummyPlan {
+        action: String,
+    }
+
+    fn create_valid_model(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        let f = std::fs::File::create(&p).expect("create model");
+        f.set_len(MIN_REAL_MODEL_BYTES).expect("set model len");
+        p
+    }
+
+    #[test]
+    fn build_sidecar_spec_covers_valid_missing_script_and_invalid_model_paths() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let asmie_root = tmp.path().join("asmie");
+        let cli_path = asmie_root.join("build/native/asmie-cli");
+        let mock = Arc::new(MockBridgeRunner::new());
+        let bridge = AsmieBridge::with_runner(&asmie_root, &cli_path, mock);
+        assert!(format!("{bridge:?}").contains("AsmieBridge"));
+
+        let model = create_valid_model(tmp.path(), "tier2-real.gguf");
+
+        // 1. Missing sidecar script returns Unavailable.
+        let missing = bridge.build_sidecar_spec(&model, 11434);
+        assert!(matches!(missing, Err(BridgeError::Unavailable(_))));
+
+        // 2. Undersized / stub model fails before sidecar check.
+        let stub = tmp.path().join("demo_micro.asmie");
+        std::fs::write(&stub, vec![0_u8; 64]).expect("write stub");
+        assert!(matches!(
+            bridge.build_sidecar_spec(&stub, 11434),
+            Err(BridgeError::InvalidInput(_))
+        ));
+
+        // 3. Create sidecar script + shared lib and verify loopback-only invocation spec.
+        let sidecar = asmie_root.join("examples/22_ollama_openai_sidecar/asmie_sidecar.py");
+        std::fs::create_dir_all(sidecar.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&sidecar, "#!/usr/bin/env python3\n").expect("write sidecar");
+        let lib_dir = asmie_root.join("build/native");
+        std::fs::create_dir_all(&lib_dir).expect("mkdir native");
+        std::fs::write(lib_dir.join("libasmie.so"), b"elf").expect("write lib");
+
+        let spec = bridge
+            .build_sidecar_spec(&model, 18080)
+            .expect("valid sidecar spec");
+        assert!(spec.args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
+        assert!(spec.args.windows(2).any(|w| w == ["--port", "18080"]));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--kv-type", "turboquant"]));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--model" && w[1] == model.display().to_string()));
+        assert_eq!(spec.args.first().map(String::as_str), Some(sidecar.to_string_lossy().as_ref()));
+
+        let artifacts = bridge.detect_artifacts();
+        assert_eq!(artifacts.sidecar_script_path.as_deref(), Some(sidecar.as_path()));
+        assert!(artifacts.shared_lib_path.is_some());
+    }
+
+    #[test]
+    fn validate_model_file_and_build_infer_spec_reject_malformed_inputs() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let bridge = AsmieBridge::from_root(tmp.path());
+
+        // Unsupported extension, missing file, directory, undersized file.
+        let bad_ext = tmp.path().join("weights.txt");
+        std::fs::write(&bad_ext, vec![0_u8; 16]).expect("write");
+        assert!(matches!(
+            AsmieBridge::validate_model_file(&bad_ext),
+            Err(BridgeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            AsmieBridge::validate_model_file(&tmp.path().join("absent.gguf")),
+            Err(BridgeError::Unavailable(_))
+        ));
+        let dir_as_model = tmp.path().join("dir.gguf");
+        std::fs::create_dir_all(&dir_as_model).expect("mkdir");
+        assert!(matches!(
+            AsmieBridge::validate_model_file(&dir_as_model),
+            Err(BridgeError::InvalidInput(_))
+        ));
+        let small = tmp.path().join("small.gguf");
+        std::fs::write(&small, vec![0_u8; 128]).expect("write small");
+        assert!(matches!(
+            AsmieBridge::validate_model_file(&small),
+            Err(BridgeError::InvalidInput(_))
+        ));
+
+        let model = create_valid_model(tmp.path(), "model.gguf");
+
+        // NUL prompt rejected.
+        let nul_req = AsmieInferRequest::new(&model, "hi\0there", 32);
+        assert!(matches!(
+            bridge.build_infer_spec(&nul_req),
+            Err(BridgeError::InvalidInput(_))
+        ));
+
+        // Negative / NaN temperature rejected.
+        let mut neg_temp = AsmieInferRequest::new(&model, "ok", 32);
+        neg_temp.temperature = Some(-0.1);
+        assert!(matches!(
+            bridge.build_infer_spec(&neg_temp),
+            Err(BridgeError::InvalidInput(_))
+        ));
+        neg_temp.temperature = Some(f32::NAN);
+        assert!(matches!(
+            bridge.build_infer_spec(&neg_temp),
+            Err(BridgeError::InvalidInput(_))
+        ));
+
+        // lora_sha256 without lora_path rejected.
+        let mut orphan_sha = AsmieInferRequest::new(&model, "ok", 32);
+        orphan_sha.lora_sha256 = Some("a".repeat(64));
+        assert!(matches!(
+            bridge.build_infer_spec(&orphan_sha),
+            Err(BridgeError::InvalidInput(_))
+        ));
+
+        // Invalid lora_sha256 hex rejected; valid lora + threads + -0.0 temp accepted.
+        let mut bad_sha = AsmieInferRequest::new(&model, "ok", 32);
+        bad_sha.lora_path = Some(tmp.path().join("adapter.asml"));
+        bad_sha.lora_sha256 = Some("not-64-hex".into());
+        assert!(matches!(
+            bridge.build_infer_spec(&bad_sha),
+            Err(BridgeError::InvalidInput(_))
+        ));
+
+        let mut full_req = AsmieInferRequest::new(&model, "ok", 0);
+        full_req.temperature = Some(-0.0);
+        full_req.threads = Some(4);
+        full_req.lora_path = Some(tmp.path().join("adapter.asml"));
+        full_req.lora_sha256 = Some("0123456789abcdef".repeat(4));
+        let inv = bridge.build_infer_spec(&full_req).expect("valid full spec");
+        assert!(inv.args.windows(2).any(|w| w == ["--threads", "4"]));
+        assert!(inv.args.windows(2).any(|w| w == ["--temp", "0.000"]));
+        assert!(inv.args.windows(2).any(|w| w == ["--max-tokens", "1"]));
+        assert!(inv.args.iter().any(|a| a == "--lora-sha256"));
+    }
+
+    #[tokio::test]
+    async fn infer_typed_handles_envelopes_malformed_json_host_features_and_doctor() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cli_path = tmp.path().join("asmie-cli");
+        let model = create_valid_model(tmp.path(), "model.gguf");
+        let mock = Arc::new(MockBridgeRunner::new());
+        let bridge = AsmieBridge::with_runner(tmp.path(), &cli_path, mock.clone());
+
+        // 1. Direct JSON object envelope (no text/output/response wrapper).
+        mock.push_ok(r#"{"action":"inspect"}"#);
+        let req = AsmieInferRequest::new(&model, "decide", 16);
+        let out: AsmieTypedOutput<DummyPlan> = bridge.infer_typed(&req).await.expect("direct json");
+        assert_eq!(out.payload.action, "inspect");
+
+        // 2. Malformed JSON inside `text` envelope -> InvocationFailed.
+        mock.push_ok(r#"{"text":"{not valid json"}"#);
+        let bad_inner = bridge.infer_typed::<DummyPlan>(&req).await;
+        assert!(matches!(bad_inner, Err(BridgeError::InvocationFailed(_))));
+
+        // 3. Direct envelope with unknown field fails strict `deny_unknown_fields`.
+        mock.push_ok(r#"{"action":"inspect","extra":1}"#);
+        let bad_direct = bridge.infer_typed::<DummyPlan>(&req).await;
+        assert!(matches!(bad_direct, Err(BridgeError::InvocationFailed(_))));
+
+        // 4. host_features & metadata_json.
+        mock.push_ok(r#"{"avx2":true}"#);
+        let feats = bridge.host_features().await.expect("host features");
+        assert_eq!(feats["avx2"], true);
+        let meta = bridge.metadata_json().await.expect("metadata");
+        assert_eq!(meta["tool"], "asmie");
+
+        // 5. doctor: missing binary, then executable with non-zero exit and runner error.
+        assert!(matches!(
+            bridge.doctor().await,
+            AdapterStatus::Unavailable { ref reason } if reason.contains("not found")
+        ));
+
+        std::fs::write(&cli_path, b"#!/bin/sh\necho asmie 0.5.0\n").expect("write cli");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        mock.push_output(BridgeOutput {
+            exit_code: Some(2),
+            stderr: "boom".into(),
+            ..BridgeOutput::default()
+        });
+        assert!(matches!(
+            bridge.doctor().await,
+            AdapterStatus::Unavailable { ref reason } if reason.contains("exited Some(2)")
+        ));
+
+        mock.push_unavailable("spawn err");
+        assert!(matches!(
+            bridge.doctor().await,
+            AdapterStatus::Unavailable { ref reason } if reason.contains("spawn err")
+        ));
+    }
+}

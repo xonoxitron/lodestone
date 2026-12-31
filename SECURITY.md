@@ -12,7 +12,7 @@ LODESTONE is currently on initial release `0.1.x` (`main`). Security fixes are a
 
 ## Scope of the LODESTONE Trusted Computing Base (TCB)
 
-LODESTONE is an autonomous defensive attack-surface monitoring, quantitative prioritization, passive telemetry, deterministic verification, and coordinated vulnerability disclosure (CVD) workbench. Every crate in the 9-crate Rust workspace compiles with `#![forbid(unsafe_code)]`, zero-panic library clippy enforcement, pure-Rust TLS (`rustls`), pure-Rust compression (`flate2/rust_backend`, `zip/deflate-flate2`), and banned-crate enforcement via [`deny.toml`](deny.toml) (forbidding `openssl-sys`, `serde_yaml`, and `chrono`).
+LODESTONE is an authorized autonomous pentesting, bug bounty prioritization, telemetry, deterministic verification, and coordinated vulnerability disclosure (CVD) framework. Every crate in the 9-crate Rust workspace compiles with `#![forbid(unsafe_code)]`, zero-panic library clippy enforcement, pure-Rust TLS (`rustls`), pure-Rust compression (`flate2/rust_backend`, `zip/deflate-flate2`), and banned-crate enforcement via [`deny.toml`](deny.toml) (forbidding `openssl-sys`, `serde_yaml`, and `chrono`).
 
 Security vulnerabilities in any of the following TCB boundaries are treated as **Critical / High** priority:
 
@@ -58,7 +58,7 @@ In alignment with **Regulation (EU) 2024/2847 (EU Cyber Resilience Act, Article 
 
 ## Authorized Use & Zero-Auto-Submission Guarantee
 
-LODESTONE is engineered exclusively for **authorized defensive security research, passive attack-surface monitoring, and human-reviewed coordinated vulnerability disclosure**:
+LODESTONE is engineered exclusively for **authorized autonomous pentesting, bug bounty research, and human-reviewed coordinated vulnerability disclosure**:
 
 1. **Fail-Closed Authorization:** Every host, URL, IP, CIDR, and CNAME hop must be explicitly covered by an active, submittable, non-excluded program scope rule and clear of unconditional SSRF/IMDS/private-network hard-blocks.
 2. **Zero Automated Exploitation & Zero Automated Platform Submission:** LODESTONE contains no exploit-generation payloads and zero bug bounty platform submission HTTP clients or credentials. Every verified finding halts unconditionally at `FindingStatus::PendingHumanReview` for explicit human researcher inspection and manual disclosure.

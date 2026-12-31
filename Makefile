@@ -32,7 +32,7 @@ fmt-fix: ## Format all Rust source files across workspace
 audit: ## Run cargo-deny policy check (advisories, licenses, bans, sources)
 	$(CARGO) deny check advisories licenses bans sources
 
-doctor: release ## Run live environment, passive-binary, and 12-sibling ecosystem diagnostics
+doctor: release ## Run live environment, passive-binary, and 11-sibling ecosystem diagnostics
 	$(BIN_RELEASE) doctor --json
 
 demo: release ## Run zero-network end-to-end LODESTONE showcase

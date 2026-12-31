@@ -39,9 +39,9 @@ RUN apt-get update \
     && useradd --uid 10001 --gid lodestone --system \
        --home-dir /var/lib/lodestone --create-home \
        --shell /usr/sbin/nologin lodestone \
-    && mkdir -p /etc/lodestone /var/lib/lodestone/data /var/lib/lodestone/out \
+    && mkdir -p /etc/lodestone /var/lib/lodestone/data /var/lib/lodestone/lodestone-data /var/lib/lodestone/out \
     && chown -R lodestone:lodestone /var/lib/lodestone \
-    && chmod 0750 /var/lib/lodestone /var/lib/lodestone/data /var/lib/lodestone/out
+    && chmod 0750 /var/lib/lodestone /var/lib/lodestone/data /var/lib/lodestone/lodestone-data /var/lib/lodestone/out
 
 COPY --from=builder /src/target/release/lodestone /usr/local/bin/lodestone
 COPY --chown=root:lodestone deploy/pod-2gb.toml /etc/lodestone/pod-2gb.toml
@@ -55,7 +55,8 @@ RUN chmod 0755 /usr/local/bin/lodestone \
 EXPOSE 8420
 
 ENV RUST_LOG=info,lodestone=info \
-    HOME=/var/lib/lodestone
+    HOME=/var/lib/lodestone \
+    LODESTONE_DATA_DIR=/var/lib/lodestone/data
 
 USER lodestone:lodestone
 WORKDIR /var/lib/lodestone

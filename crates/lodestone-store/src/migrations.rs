@@ -5,7 +5,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
 /// Current schema migration version applied by [`run_migrations`].
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 /// SQLite busy timeout in milliseconds configured on writer and reader connections.
 pub const SQLITE_BUSY_TIMEOUT_MS: i64 = 15_000;
@@ -496,6 +496,41 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_program_v2
     ON audit_log(program_id, recorded_at DESC, audit_id DESC);
 "#;
 
+/// Idempotent v3 index optimization DDL restoring `idx_work_units_program_asset`, appending
+/// `work_id ASC` tie-breakers to work-unit priority indexes, adding ordered asset/graph/hypothesis
+/// indexes so every hot query executes with `0 SCAN` and `0 TEMP B-TREE`.
+const SCHEMA_V3_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_work_units_program_asset
+    ON work_units(program_id, asset_id, status);
+
+DROP INDEX IF EXISTS idx_work_units_program_status_prio;
+CREATE INDEX IF NOT EXISTS idx_work_units_program_status_prio
+    ON work_units(program_id, status, priority_score DESC, created_at_unix ASC, work_id ASC);
+DROP INDEX IF EXISTS idx_work_units_program_prio;
+CREATE INDEX IF NOT EXISTS idx_work_units_program_prio
+    ON work_units(program_id, priority_score DESC, created_at_unix ASC, work_id ASC);
+DROP INDEX IF EXISTS idx_work_units_priority;
+CREATE INDEX IF NOT EXISTS idx_work_units_priority
+    ON work_units(priority_score DESC, created_at_unix ASC, work_id ASC);
+
+DROP INDEX IF EXISTS idx_graph_nodes_program_node;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_nodes_program_node
+    ON graph_nodes(program_id, node_id ASC);
+
+DROP INDEX IF EXISTS idx_hypothesis_edges_child;
+CREATE INDEX IF NOT EXISTS idx_hypothesis_edges_parent_created
+    ON hypothesis_edges(parent_hypothesis_id, created_at ASC, child_hypothesis_id ASC);
+CREATE INDEX IF NOT EXISTS idx_hypothesis_edges_child_created
+    ON hypothesis_edges(child_hypothesis_id, created_at ASC, parent_hypothesis_id ASC);
+"#;
+
+/// Idempotent v4 cleanup DDL dropping the unused `idx_assets_program_{active_,}dist_id`
+/// indexes so asset upserts carry zero redundant index write overhead.
+const SCHEMA_V4_DDL: &str = r#"
+DROP INDEX IF EXISTS idx_assets_program_active_dist_id;
+DROP INDEX IF EXISTS idx_assets_program_dist_id;
+"#;
+
 /// Canonical list of all core tables guaranteed to exist after [`run_migrations`].
 pub const EXPECTED_TABLES: &[&str] = &[
     "schema_migrations",
@@ -586,7 +621,7 @@ pub fn configure_writer_pragmas(conn: &Connection, profile: PodProfile) -> Resul
          PRAGMA cache_size = {};\
          PRAGMA mmap_size = {};\
          PRAGMA temp_store = MEMORY;\
-         PRAGMA wal_autocheckpoint = 0;",
+         PRAGMA wal_autocheckpoint = 4096;",
         budget.sqlite_cache_kib, budget.sqlite_mmap_bytes
     );
     conn.execute_batch(&sql)
@@ -611,41 +646,111 @@ pub fn configure_reader_pragmas(conn: &Connection, profile: PodProfile) -> Resul
         .map_err(|e| StoreError::Sqlite(format!("reader PRAGMA setup failed: {e}")))
 }
 
-/// Applies all idempotent schema migrations inside an immediate transaction.
-///
-/// Calling `run_migrations` repeatedly on an already-migrated database is a guaranteed no-op.
+/// Reads the highest applied version in `schema_migrations`, returning `0` when the table does
+/// not exist yet or is empty.
+fn read_schema_version(conn: &Connection) -> Result<i64, StoreError> {
+    let table_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| StoreError::Sqlite(format!("schema_migrations check failed: {e}")))?;
+    if table_exists == 0 {
+        return Ok(0);
+    }
+    conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(|e| StoreError::Sqlite(format!("reading schema_migrations version failed: {e}")))
+}
+
+/// Applies all idempotent schema migrations inside an immediate transaction, gating each DDL
+/// batch on `current_version < target_version` so already-migrated databases never drop or
+/// rebuild indexes on startup.
 ///
 /// # Errors
 /// Returns [`StoreError::Sqlite`] if DDL execution fails.
 pub fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
+    if read_schema_version(conn)? >= CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
+
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| StoreError::Sqlite(format!("migration BEGIN IMMEDIATE failed: {e}")))?;
 
     let apply_res = (|| -> Result<(), StoreError> {
-        conn.execute_batch(SCHEMA_V1_DDL)
-            .map_err(|e| StoreError::Sqlite(format!("v1 schema DDL failed: {e}")))?;
-
+        let mut current = read_schema_version(conn)?;
         let now = now_unix_secs();
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description) \
-             VALUES (?1, ?2, ?3)",
-            rusqlite::params![1_i64, now, "LODESTONE v1 complete WAL schema"],
-        )
-        .map_err(|e| StoreError::Sqlite(format!("recording v1 schema_migrations failed: {e}")))?;
 
-        conn.execute_batch(SCHEMA_V2_DDL)
-            .map_err(|e| StoreError::Sqlite(format!("v2 index optimization DDL failed: {e}")))?;
+        if current < 1 {
+            conn.execute_batch(SCHEMA_V1_DDL)
+                .map_err(|e| StoreError::Sqlite(format!("v1 schema DDL failed: {e}")))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description) \
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![1_i64, now, "LODESTONE v1 complete WAL schema"],
+            )
+            .map_err(|e| {
+                StoreError::Sqlite(format!("recording v1 schema_migrations failed: {e}"))
+            })?;
+            current = 1;
+        }
 
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description) \
-             VALUES (?1, ?2, ?3)",
-            rusqlite::params![
-                CURRENT_SCHEMA_VERSION,
-                now,
-                "LODESTONE v2 covering/ordered hot-path indexes & redundant index cleanup"
-            ],
-        )
-        .map_err(|e| StoreError::Sqlite(format!("recording v2 schema_migrations failed: {e}")))?;
+        if current < 2 {
+            conn.execute_batch(SCHEMA_V2_DDL)
+                .map_err(|e| StoreError::Sqlite(format!("v2 index optimization DDL failed: {e}")))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description) \
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    2_i64,
+                    now,
+                    "LODESTONE v2 covering/ordered hot-path indexes & redundant index cleanup"
+                ],
+            )
+            .map_err(|e| {
+                StoreError::Sqlite(format!("recording v2 schema_migrations failed: {e}"))
+            })?;
+            current = 2;
+        }
+
+        if current < 3 {
+            conn.execute_batch(SCHEMA_V3_DDL)
+                .map_err(|e| StoreError::Sqlite(format!("v3 index optimization DDL failed: {e}")))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description) \
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    3_i64,
+                    now,
+                    "LODESTONE v3 zero-scan zero-temp-btree covering indexes & scope-cancel index"
+                ],
+            )
+            .map_err(|e| {
+                StoreError::Sqlite(format!("recording v3 schema_migrations failed: {e}"))
+            })?;
+            current = 3;
+        }
+
+        if current < 4 {
+            conn.execute_batch(SCHEMA_V4_DDL)
+                .map_err(|e| StoreError::Sqlite(format!("v4 index cleanup DDL failed: {e}")))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description) \
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    CURRENT_SCHEMA_VERSION,
+                    now,
+                    "LODESTONE v4 drop unused asset scope_distance indexes"
+                ],
+            )
+            .map_err(|e| {
+                StoreError::Sqlite(format!("recording v4 schema_migrations failed: {e}"))
+            })?;
+        }
         Ok(())
     })();
 
@@ -677,8 +782,18 @@ mod tests {
             let dir = TempDir::new().expect("tempdir");
             let db_path = dir.path().join("lodestone.db");
             let conn = open_writer_connection(&db_path, profile).expect("open writer");
-            // Re-running migrations must succeed idempotently.
+            let schema_ver_before: i64 = conn
+                .query_row("PRAGMA schema_version;", [], |r| r.get(0))
+                .expect("schema_version before");
+            // Re-running migrations must be a strict zero-DDL no-op (never drop/rebuild indexes).
             run_migrations(&conn).expect("idempotent re-migration");
+            let schema_ver_after: i64 = conn
+                .query_row("PRAGMA schema_version;", [], |r| r.get(0))
+                .expect("schema_version after");
+            assert_eq!(
+                schema_ver_before, schema_ver_after,
+                "repeated run_migrations must not modify sqlite schema_version"
+            );
 
             let cache_size: i64 = conn
                 .query_row("PRAGMA cache_size;", [], |r| r.get(0))
@@ -694,6 +809,11 @@ mod tests {
                 .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
                 .expect("journal_mode");
             assert!(journal_mode.eq_ignore_ascii_case("wal"));
+
+            let wal_autocheckpoint: i64 = conn
+                .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+                .expect("wal_autocheckpoint");
+            assert_eq!(wal_autocheckpoint, 4096);
 
             for table in EXPECTED_TABLES {
                 let exists: i64 = conn
@@ -774,6 +894,12 @@ mod tests {
             "idx_work_units_ready_v2",
             "idx_work_units_resume",
             "idx_work_units_program_status_prio",
+            "idx_work_units_program_prio",
+            "idx_work_units_priority",
+            "idx_work_units_program_asset",
+            "idx_graph_nodes_program_node",
+            "idx_hypothesis_edges_parent_created",
+            "idx_hypothesis_edges_child_created",
             "idx_findings_status_seen",
             "idx_findings_seen",
             "idx_delta_events_time",
@@ -787,7 +913,101 @@ mod tests {
                     |r| r.get(0),
                 )
                 .expect("index check");
-            assert_eq!(exists, 1, "missing v2 index `{expected_idx}`");
+            assert_eq!(exists, 1, "missing v3/v4 index `{expected_idx}`");
         }
+
+        // Unused asset scope_distance indexes must not exist at v4.
+        for dropped_idx in [
+            "idx_assets_program_active_dist_id",
+            "idx_assets_program_dist_id",
+        ] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    rusqlite::params![dropped_idx],
+                    |r| r.get(0),
+                )
+                .expect("dropped index check");
+            assert_eq!(exists, 0, "unused index `{dropped_idx}` must be dropped");
+        }
+    }
+
+    #[test]
+    fn v3_database_upgrades_to_v4_dropping_unused_asset_dist_indexes_and_error_paths_fail_closed() {
+        let dir = TempDir::new().expect("tempdir");
+
+        // 1. V3 database with legacy unused asset distance indexes upgrades cleanly to v4.
+        let v3_path = dir.path().join("upgrade_v3.db");
+        let conn = Connection::open(&v3_path).expect("open v3");
+        configure_writer_pragmas(&conn, PodProfile::Small2Gb).expect("pragmas");
+        conn.execute_batch(SCHEMA_V1_DDL).expect("v1");
+        conn.execute_batch(SCHEMA_V2_DDL).expect("v2");
+        conn.execute_batch(SCHEMA_V3_DDL).expect("v3");
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_assets_program_active_dist_id \
+                 ON assets(program_id, active, scope_distance ASC, asset_id ASC); \
+             CREATE INDEX IF NOT EXISTS idx_assets_program_dist_id \
+                 ON assets(program_id, scope_distance ASC, asset_id ASC);",
+        )
+        .expect("seed legacy dist indexes");
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (3, 300, 'v3')",
+            [],
+        )
+        .expect("record v3");
+        run_migrations(&conn).expect("upgrade v3 -> v4");
+        let active_dist: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_assets_program_active_dist_id'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check");
+        assert_eq!(active_dist, 0);
+
+        // 2. Parent directory creation failure (regular file used as parent directory).
+        let blocking_file = dir.path().join("not_a_dir");
+        std::fs::write(&blocking_file, b"x").expect("write blocking file");
+        let err = open_writer_connection(&blocking_file.join("child.db"), PodProfile::Small2Gb)
+            .expect_err("file as parent dir must fail");
+        assert!(matches!(err, StoreError::Sqlite(_)));
+
+        // 3. Reader connection on non-existent DB fails cleanly.
+        let err = open_reader_connection(&dir.path().join("missing.db"), PodProfile::Small2Gb)
+            .expect_err("missing reader db must fail");
+        assert!(matches!(err, StoreError::Sqlite(_)));
+
+        // 4. In-memory DB rejects WAL journal_mode fail-closed.
+        let mem = Connection::open_in_memory().expect("mem");
+        let err = configure_writer_pragmas(&mem, PodProfile::Small2Gb)
+            .expect_err("in-memory WAL must fail closed");
+        assert!(err.to_string().contains("WAL"));
+
+        // 5. Migration rollback path on read-only connection / corrupt schema_migrations table.
+        let ro_reader = open_reader_connection(&v3_path, PodProfile::Small2Gb).expect("ro");
+        assert!(run_migrations(&ro_reader).is_ok()); // already at v4 -> zero-write no-op!
+        let v0_path = dir.path().join("v0_ro.db");
+        let v0_w = Connection::open(&v0_path).expect("v0 write");
+        v0_w.execute_batch("CREATE TABLE dummy (id INTEGER);")
+            .expect("dummy");
+        drop(v0_w);
+        let v0_ro = open_reader_connection(&v0_path, PodProfile::Small2Gb).expect("v0 ro");
+        let ro_mig_err = run_migrations(&v0_ro).expect_err("v0 migration on read-only must fail");
+        assert!(matches!(ro_mig_err, StoreError::Sqlite(_)));
+
+        // Force an error *inside* the migration transaction (after BEGIN IMMEDIATE) to exercise ROLLBACK.
+        let bad_path = dir.path().join("bad_mig.db");
+        let bad_conn = Connection::open(&bad_path).expect("bad conn");
+        configure_writer_pragmas(&bad_conn, PodProfile::Small2Gb).expect("pragmas");
+        bad_conn
+            .execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER, description TEXT); \
+                 INSERT INTO schema_migrations (version, applied_at, description) VALUES (1, 1, 'v1');",
+            )
+            .expect("partial v1");
+        // Version claims 1, but v1 tables don't exist so v2 CREATE INDEX fails -> hits ROLLBACK!
+        let rollback_err =
+            run_migrations(&bad_conn).expect_err("missing tables for v2 must fail & rollback");
+        assert!(matches!(rollback_err, StoreError::Sqlite(_)));
     }
 }

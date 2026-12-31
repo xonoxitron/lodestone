@@ -399,3 +399,192 @@ impl EcosystemBridge for CaplockBridge {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{BridgeOutput, MockBridgeRunner};
+
+    #[test]
+    fn caplock_wrap_config_debug_redacts_key_and_serde_skips_serializing_it() {
+        let synthetic_key = ["sk", "test", "caplock_unit_secret_98765"].join("_");
+        let cfg = CaplockWrapConfig {
+            llm_api_key_env_value: Some(Zeroizing::new(synthetic_key.clone())),
+            ..CaplockWrapConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&synthetic_key));
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        assert!(!json.contains(&synthetic_key));
+        let parsed: CaplockWrapConfig = serde_json::from_str(&format!(
+            r#"{{"listen_addr":"127.0.0.1:8788","enforce":false,"policy_path":null,"upstream":null,"llm_upstream":null,"receipt_log":null,"spend_cap_usd":10.0,"agent_max_rps":2.0,"llm_api_key_env_value":"{synthetic_key}","allow_non_loopback":false}}"#
+        ))
+        .expect("deserialize");
+        assert_eq!(
+            parsed.llm_api_key_env_value.as_deref().map(String::as_str),
+            Some(synthetic_key.as_str())
+        );
+    }
+
+    #[test]
+    fn caplock_build_wrap_spec_error_and_flag_paths() {
+        let mock = Arc::new(MockBridgeRunner::new());
+        let bridge = CaplockBridge::with_runner("/usr/local/bin/caplock", mock);
+        assert_eq!(bridge.binary_path(), Path::new("/usr/local/bin/caplock"));
+        assert!(format!("{bridge:?}").contains("CaplockBridge"));
+
+        // Invalid listen address rejected.
+        let bad_addr = CaplockWrapConfig {
+            listen_addr: "not-a-valid-addr".into(),
+            ..CaplockWrapConfig::default()
+        };
+        assert!(matches!(
+            bridge.build_wrap_spec(&bad_addr),
+            Err(BridgeError::InvalidInput(_))
+        ));
+
+        // Non-loopback refused unless allow_non_loopback = true.
+        let non_loop = CaplockWrapConfig {
+            listen_addr: "0.0.0.0:8788".into(),
+            allow_non_loopback: false,
+            ..CaplockWrapConfig::default()
+        };
+        assert!(matches!(
+            bridge.build_wrap_spec(&non_loop),
+            Err(BridgeError::InvalidInput(_))
+        ));
+        let mut non_loop_ok = non_loop;
+        non_loop_ok.allow_non_loopback = true;
+        non_loop_ok.enforce = false;
+        let inv_ok = bridge
+            .build_wrap_spec(&non_loop_ok)
+            .expect("allowed non-loopback observe");
+        assert!(inv_ok.args.iter().any(|a| a == "--observe"));
+
+        // Negative, zero, and NaN spend_cap_usd rejected.
+        for bad_spend in [-1.0, 0.0, f64::NAN, f64::INFINITY] {
+            let cfg = CaplockWrapConfig {
+                spend_cap_usd: Some(bad_spend),
+                ..CaplockWrapConfig::default()
+            };
+            assert!(
+                matches!(
+                    bridge.build_wrap_spec(&cfg),
+                    Err(BridgeError::InvalidInput(_))
+                ),
+                "spend_cap_usd={bad_spend} should fail"
+            );
+        }
+
+        // Leading-dash injection in optional paths/upstreams rejected.
+        let bad_policy = CaplockWrapConfig {
+            policy_path: Some(PathBuf::from("--evil")),
+            ..CaplockWrapConfig::default()
+        };
+        assert!(matches!(
+            bridge.build_wrap_spec(&bad_policy),
+            Err(BridgeError::InvalidInput(_))
+        ));
+        let bad_up = CaplockWrapConfig {
+            upstream: Some("--evil".into()),
+            ..CaplockWrapConfig::default()
+        };
+        assert!(matches!(
+            bridge.build_wrap_spec(&bad_up),
+            Err(BridgeError::InvalidInput(_))
+        ));
+        let bad_llm_up = CaplockWrapConfig {
+            llm_upstream: Some("--evil".into()),
+            ..CaplockWrapConfig::default()
+        };
+        assert!(matches!(
+            bridge.build_wrap_spec(&bad_llm_up),
+            Err(BridgeError::InvalidInput(_))
+        ));
+        let bad_receipt = CaplockWrapConfig {
+            receipt_log: Some(PathBuf::from("-evil")),
+            ..CaplockWrapConfig::default()
+        };
+        assert!(matches!(
+            bridge.build_wrap_spec(&bad_receipt),
+            Err(BridgeError::InvalidInput(_))
+        ));
+
+        // Clamp fractional/NaN/negative RPS to >= 1.
+        assert_eq!(CaplockBridge::clamp_agent_max_rps(f64::NAN), 1);
+        assert_eq!(CaplockBridge::clamp_agent_max_rps(-5.0), 1);
+        assert_eq!(CaplockBridge::clamp_agent_max_rps(0.25), 1);
+        assert_eq!(CaplockBridge::clamp_agent_max_rps(7.9), 7);
+    }
+
+    #[tokio::test]
+    async fn caplock_policy_validate_receipt_verify_audit_and_doctor_error_paths() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let bin = tmp.path().join("caplock");
+        let mock = Arc::new(MockBridgeRunner::new());
+        let bridge = CaplockBridge::with_runner(&bin, mock.clone());
+
+        // Missing binary -> Unavailable.
+        assert!(matches!(
+            bridge.doctor().await,
+            AdapterStatus::Unavailable { ref reason } if reason.contains("not found")
+        ));
+
+        // Executable binary with non-zero exit and runner error.
+        std::fs::write(&bin, b"#!/bin/sh\necho caplock 0.5.0\n").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        mock.push_output(BridgeOutput {
+            exit_code: Some(1),
+            stderr: "bad flag".into(),
+            ..BridgeOutput::default()
+        });
+        assert!(matches!(
+            bridge.doctor().await,
+            AdapterStatus::Unavailable { ref reason } if reason.contains("exited Some(1)")
+        ));
+        mock.push_unavailable("exec failed");
+        assert!(matches!(
+            bridge.doctor().await,
+            AdapterStatus::Unavailable { ref reason } if reason.contains("exec failed")
+        ));
+
+        // policy_validate with non-zero exit & empty stderr falls back to stdout detail and scrubs secrets.
+        let secret = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        mock.push_output(BridgeOutput {
+            exit_code: Some(1),
+            stdout: format!("invalid policy containing {secret}"),
+            stderr: String::new(),
+            ..BridgeOutput::default()
+        });
+        let val = bridge
+            .policy_validate(Path::new("/tmp/caplock.toml"))
+            .await
+            .expect("validate returns result");
+        assert!(!val.valid);
+        assert!(!val.detail.contains(&secret));
+
+        // receipt_verify with expected_tail_digest + audit_mcp_config.
+        mock.push_ok(r#"{"verified":true}"#);
+        let rv = bridge
+            .receipt_verify(Path::new("/tmp/r.ndjson"), "ed25519:abc", Some("deadbeef"))
+            .await
+            .expect("receipt verify");
+        assert_eq!(rv["verified"], true);
+
+        mock.push_ok(r#"{"issues":[]}"#);
+        let am = bridge
+            .audit_mcp_config(Path::new("/tmp/mcp.json"))
+            .await
+            .expect("audit mcp");
+        assert_eq!(am["issues"], serde_json::json!([]));
+
+        let meta = bridge.metadata_json().await.expect("meta");
+        assert_eq!(meta["tool"], "caplock");
+    }
+}

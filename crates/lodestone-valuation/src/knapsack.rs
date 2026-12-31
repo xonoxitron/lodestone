@@ -175,18 +175,24 @@ impl Default for KnapsackConfig {
 /// Reusable flat scratch buffers avoiding repeated heap allocations across scheduling ticks.
 #[derive(Debug, Clone, Default)]
 struct SchedulerScratch {
+    job_prog: Vec<u32>,
     prog_caps: Vec<f64>,
     prog_used: Vec<f64>,
+    prog_min_net_delta: Vec<f64>,
+    prog_min_net_exp: Vec<f64>,
+    prog_min_net_exploit: Vec<f64>,
+    prog_saturated: Vec<bool>,
     selected: Vec<bool>,
     delta_pool: Vec<(usize, f64)>,
     exp_pool: Vec<(usize, f64)>,
     exploit_pool: Vec<(usize, f64)>,
 }
 
-/// Lazy stack-cached program-ID resolver (`128`-slot FNV-1a direct-mapped cache in front of a
-/// SipHash `HashMap` fallback). Only touches `program_id` strings for top-K candidates actually
-/// evaluated during admission rather than all `N` input jobs.
+/// Fast dense program-ID indexer (`1`-entry last-hit inline cache + `128`-slot FNV-1a
+/// direct-mapped cache in front of a SipHash `HashMap` fallback). Resolves `program_id -> usize`
+/// once per job during the fused `O(N)` pass so admission passes index flat `Vec`s in `O(1)`.
 struct ProgramIndexResolver<'a> {
+    last: (&'a str, u32),
     cache: [(&'a str, u32); 128],
     map: Option<HashMap<&'a str, u32>>,
     program_max_rps: &'a BTreeMap<String, f64>,
@@ -198,6 +204,7 @@ impl<'a> ProgramIndexResolver<'a> {
     #[inline]
     fn new(program_max_rps: &'a BTreeMap<String, f64>, default_rps: f64, win_secs: f64) -> Self {
         Self {
+            last: ("", u32::MAX),
             cache: [("", u32::MAX); 128],
             map: None,
             program_max_rps,
@@ -212,10 +219,17 @@ impl<'a> ProgramIndexResolver<'a> {
         pid_str: &'a str,
         prog_caps: &mut Vec<f64>,
         prog_used: &mut Vec<f64>,
+        prog_min_net_delta: &mut Vec<f64>,
+        prog_min_net_exp: &mut Vec<f64>,
+        prog_min_net_exploit: &mut Vec<f64>,
     ) -> usize {
+        if self.last.1 != u32::MAX && self.last.0 == pid_str {
+            return self.last.1 as usize;
+        }
         let slot = (fnv1a_64(pid_str.as_bytes()) as usize) & 127;
         let (cached_s, cached_id) = self.cache[slot];
         if cached_id != u32::MAX && cached_s == pid_str {
+            self.last = (pid_str, cached_id);
             return cached_id as usize;
         }
         if cached_id == u32::MAX && self.map.is_none() {
@@ -226,7 +240,11 @@ impl<'a> ProgramIndexResolver<'a> {
             };
             prog_caps.push(rps * self.win_secs);
             prog_used.push(0.0);
+            prog_min_net_delta.push(f64::INFINITY);
+            prog_min_net_exp.push(f64::INFINITY);
+            prog_min_net_exploit.push(f64::INFINITY);
             self.cache[slot] = (pid_str, id);
+            self.last = (pid_str, id);
             return id as usize;
         }
 
@@ -249,10 +267,14 @@ impl<'a> ProgramIndexResolver<'a> {
             };
             prog_caps.push(rps * self.win_secs);
             prog_used.push(0.0);
+            prog_min_net_delta.push(f64::INFINITY);
+            prog_min_net_exp.push(f64::INFINITY);
+            prog_min_net_exploit.push(f64::INFINITY);
             map.insert(pid_str, new_id);
             new_id
         };
         self.cache[slot] = (pid_str, id);
+        self.last = (pid_str, id);
         id as usize
     }
 }
@@ -332,14 +354,22 @@ impl LagrangianKnapsackScheduler {
         };
 
         let scratch = &mut self.scratch;
+        scratch.job_prog.clear();
         scratch.prog_caps.clear();
         scratch.prog_used.clear();
+        scratch.prog_min_net_delta.clear();
+        scratch.prog_min_net_exp.clear();
+        scratch.prog_min_net_exploit.clear();
+        scratch.prog_saturated.clear();
         scratch.selected.clear();
         scratch.selected.resize(n, false);
         scratch.delta_pool.clear();
         scratch.exp_pool.clear();
         scratch.exploit_pool.clear();
 
+        if scratch.job_prog.capacity() < n {
+            scratch.job_prog.reserve(n);
+        }
         if scratch.exploit_pool.capacity() < n {
             scratch.exploit_pool.reserve(n);
         }
@@ -382,10 +412,21 @@ impl LagrangianKnapsackScheduler {
         let mut delta_min_d = [f64::INFINITY; 4];
         let mut exp_min_d = [f64::INFINITY; 4];
         let mut exploit_min_d = [f64::INFINITY; 4];
+        let mut prog_resolver = ProgramIndexResolver::new(program_max_rps, default_rps, win_secs);
 
-        // Single fused O(N) pass over candidates: 1 hardware division per job, zero string
-        // hashing, zero auxiliary N-sized demand/reward arrays!
+        // Single fused O(N) pass over candidates: dense-index `program_id -> usize` once,
+        // compute 1 hardware division per job, and track per-program minimum net demand per pool.
         for (idx, job) in candidates.iter().enumerate() {
+            let pid = prog_resolver.resolve(
+                job.program_id.as_str(),
+                &mut scratch.prog_caps,
+                &mut scratch.prog_used,
+                &mut scratch.prog_min_net_delta,
+                &mut scratch.prog_min_net_exp,
+                &mut scratch.prog_min_net_exploit,
+            );
+            scratch.job_prog.push(pid as u32);
+
             let d = job_demands(job);
             let w = (d[0] * inv_cap[0] + d[1] * inv_cap[1] + d[2] * inv_cap[2] + d[3] * inv_cap[3])
                 .max(1e-9);
@@ -398,6 +439,9 @@ impl LagrangianKnapsackScheduler {
                     let score = sanitize_range((rew + 1e-6 * m_delta) * inv_w, 0.0, 1e18, 0.0);
                     scratch.delta_pool.push((idx, score));
                     update_min_4(&mut delta_min_d, &d);
+                    if d[1] < scratch.prog_min_net_delta[pid] {
+                        scratch.prog_min_net_delta[pid] = d[1];
+                    }
                 }
             }
             if exp_frac > 0.0 {
@@ -406,14 +450,23 @@ impl LagrangianKnapsackScheduler {
                     let score = sanitize_range(sigma * inv_w, 0.0, 1e18, 0.0);
                     scratch.exp_pool.push((idx, score));
                     update_min_4(&mut exp_min_d, &d);
+                    if d[1] < scratch.prog_min_net_exp[pid] {
+                        scratch.prog_min_net_exp[pid] = d[1];
+                    }
                 }
             }
             if rew > 0.0 {
                 let score = sanitize_range(rew * inv_w, 0.0, 1e18, 0.0);
                 scratch.exploit_pool.push((idx, score));
                 update_min_4(&mut exploit_min_d, &d);
+                if d[1] < scratch.prog_min_net_exploit[pid] {
+                    scratch.prog_min_net_exploit[pid] = d[1];
+                }
             }
         }
+
+        let num_progs = scratch.prog_caps.len();
+        scratch.prog_saturated.resize(num_progs, false);
 
         let delta_lim = [
             cap_vec[0] * delta_frac,
@@ -428,113 +481,167 @@ impl LagrangianKnapsackScheduler {
             cap_vec[3] * exp_frac,
         ];
 
-        let mut prog_resolver = ProgramIndexResolver::new(program_max_rps, default_rps, win_secs);
         let mut total_used = [0.0_f64; 4];
         let mut admitted: Vec<ScheduledItem> = Vec::new();
         let mut total_reward = 0.0_f64;
         let mut slice_counts = [0_usize; 3];
 
-        // --- Pass 1: 20% Delta Fast-Lane (exact chunked partial top-K) ---
+        // --- Pass 1: 20% Delta Fast-Lane (exact chunked partial top-K + O(1) program-cap skip) ---
         if !scratch.delta_pool.is_empty() {
-            let mut delta_used = [0.0_f64; 4];
-            let prog_caps = &mut scratch.prog_caps;
-            let prog_used = &mut scratch.prog_used;
-            let selected = &mut scratch.selected;
-            process_pool_partial_topk(&mut scratch.delta_pool, 64, |idx, score| {
-                let job = &candidates[idx];
-                let d = job_demands(job);
-                if fits_4(&delta_used, &d, &delta_lim) && fits_4(&total_used, &d, &cap_vec) {
-                    let pid = prog_resolver.resolve(job.program_id.as_str(), prog_caps, prog_used);
-                    if fits_prog(prog_used[pid], d[1], prog_caps[pid]) {
-                        add_4(&mut delta_used, &d);
-                        add_4(&mut total_used, &d);
-                        prog_used[pid] += d[1];
-                        selected[idx] = true;
-                        total_reward += job.expected_reward();
-                        slice_counts[0] += 1;
-                        admitted.push(ScheduledItem {
-                            candidate_index: idx,
-                            job_id: job.job_id.clone(),
-                            slice: AllocationSlice::DeltaFastLane,
-                            knapsack_score: score,
-                        });
-                    }
-                }
-                !is_saturated_4(&delta_used, &delta_min_d, &delta_lim)
-                    && !is_saturated_4(&total_used, &delta_min_d, &cap_vec)
-            });
-        }
-
-        // --- Pass 2: 10% Exploration Floor (exact chunked partial top-K) ---
-        if !scratch.exp_pool.is_empty() {
-            let mut exp_used = [0.0_f64; 4];
-            let prog_caps = &mut scratch.prog_caps;
-            let prog_used = &mut scratch.prog_used;
-            let selected = &mut scratch.selected;
-            process_pool_partial_topk(&mut scratch.exp_pool, 64, |idx, score| {
-                if !selected[idx] {
-                    let job = &candidates[idx];
-                    let d = job_demands(job);
-                    if fits_4(&exp_used, &d, &exp_lim) && fits_4(&total_used, &d, &cap_vec) {
-                        let pid =
-                            prog_resolver.resolve(job.program_id.as_str(), prog_caps, prog_used);
-                        if fits_prog(prog_used[pid], d[1], prog_caps[pid]) {
-                            add_4(&mut exp_used, &d);
+            let mut active_progs = init_pool_program_saturation(
+                &scratch.prog_used,
+                &scratch.prog_caps,
+                &scratch.prog_min_net_delta,
+                &mut scratch.prog_saturated,
+            );
+            if active_progs > 0 {
+                let mut delta_used = [0.0_f64; 4];
+                let job_prog = &scratch.job_prog;
+                let prog_caps = &scratch.prog_caps;
+                let prog_used = &mut scratch.prog_used;
+                let prog_min_net = &scratch.prog_min_net_delta;
+                let prog_sat = &mut scratch.prog_saturated;
+                let selected = &mut scratch.selected;
+                process_pool_partial_topk(&mut scratch.delta_pool, 64, |idx, score| {
+                    let pid = job_prog[idx] as usize;
+                    if !prog_sat[pid] {
+                        let job = &candidates[idx];
+                        let d = job_demands(job);
+                        if fits_4(&delta_used, &d, &delta_lim)
+                            && fits_4(&total_used, &d, &cap_vec)
+                            && fits_prog(prog_used[pid], d[1], prog_caps[pid])
+                        {
+                            add_4(&mut delta_used, &d);
                             add_4(&mut total_used, &d);
                             prog_used[pid] += d[1];
+                            if !fits_prog(prog_used[pid], prog_min_net[pid], prog_caps[pid]) {
+                                prog_sat[pid] = true;
+                                active_progs = active_progs.saturating_sub(1);
+                            }
                             selected[idx] = true;
                             total_reward += job.expected_reward();
-                            slice_counts[1] += 1;
+                            slice_counts[0] += 1;
                             admitted.push(ScheduledItem {
                                 candidate_index: idx,
                                 job_id: job.job_id.clone(),
-                                slice: AllocationSlice::ExplorationFloor,
+                                slice: AllocationSlice::DeltaFastLane,
                                 knapsack_score: score,
                             });
                         }
                     }
-                }
-                !is_saturated_4(&exp_used, &exp_min_d, &exp_lim)
-                    && !is_saturated_4(&total_used, &exp_min_d, &cap_vec)
-            });
+                    active_progs > 0
+                        && !is_saturated_4(&delta_used, &delta_min_d, &delta_lim)
+                        && !is_saturated_4(&total_used, &delta_min_d, &cap_vec)
+                });
+            }
         }
 
-        // --- Pass 3: 70% EV Exploitation (+ unused reservation spillover) ---
+        // --- Pass 2: 10% Exploration Floor (exact chunked partial top-K + O(1) program-cap skip) ---
+        if !scratch.exp_pool.is_empty() {
+            let mut active_progs = init_pool_program_saturation(
+                &scratch.prog_used,
+                &scratch.prog_caps,
+                &scratch.prog_min_net_exp,
+                &mut scratch.prog_saturated,
+            );
+            if active_progs > 0 {
+                let mut exp_used = [0.0_f64; 4];
+                let job_prog = &scratch.job_prog;
+                let prog_caps = &scratch.prog_caps;
+                let prog_used = &mut scratch.prog_used;
+                let prog_min_net = &scratch.prog_min_net_exp;
+                let prog_sat = &mut scratch.prog_saturated;
+                let selected = &mut scratch.selected;
+                process_pool_partial_topk(&mut scratch.exp_pool, 64, |idx, score| {
+                    if !selected[idx] {
+                        let pid = job_prog[idx] as usize;
+                        if !prog_sat[pid] {
+                            let job = &candidates[idx];
+                            let d = job_demands(job);
+                            if fits_4(&exp_used, &d, &exp_lim)
+                                && fits_4(&total_used, &d, &cap_vec)
+                                && fits_prog(prog_used[pid], d[1], prog_caps[pid])
+                            {
+                                add_4(&mut exp_used, &d);
+                                add_4(&mut total_used, &d);
+                                prog_used[pid] += d[1];
+                                if !fits_prog(prog_used[pid], prog_min_net[pid], prog_caps[pid]) {
+                                    prog_sat[pid] = true;
+                                    active_progs = active_progs.saturating_sub(1);
+                                }
+                                selected[idx] = true;
+                                total_reward += job.expected_reward();
+                                slice_counts[1] += 1;
+                                admitted.push(ScheduledItem {
+                                    candidate_index: idx,
+                                    job_id: job.job_id.clone(),
+                                    slice: AllocationSlice::ExplorationFloor,
+                                    knapsack_score: score,
+                                });
+                            }
+                        }
+                    }
+                    active_progs > 0
+                        && !is_saturated_4(&exp_used, &exp_min_d, &exp_lim)
+                        && !is_saturated_4(&total_used, &exp_min_d, &cap_vec)
+                });
+            }
+        }
+
+        // --- Pass 3: 70% EV Exploitation (+ unused reservation spillover + O(1) program-cap skip) ---
         let mut best_rejected_u: Option<f64> = None;
         if !scratch.exploit_pool.is_empty() {
-            let prog_caps = &mut scratch.prog_caps;
-            let prog_used = &mut scratch.prog_used;
-            let selected = &mut scratch.selected;
-            process_pool_partial_topk(&mut scratch.exploit_pool, 256, |idx, score| {
-                if !selected[idx] {
-                    let job = &candidates[idx];
-                    let d = job_demands(job);
-                    let pid = prog_resolver.resolve(job.program_id.as_str(), prog_caps, prog_used);
-                    let prog_fits = fits_prog(prog_used[pid], d[1], prog_caps[pid]);
-                    let pod_fits = fits_4(&total_used, &d, &cap_vec);
-                    if pod_fits && prog_fits {
-                        add_4(&mut total_used, &d);
-                        prog_used[pid] += d[1];
-                        selected[idx] = true;
-                        total_reward += job.expected_reward();
-                        slice_counts[2] += 1;
-                        admitted.push(ScheduledItem {
-                            candidate_index: idx,
-                            job_id: job.job_id.clone(),
-                            slice: AllocationSlice::EvExploitation,
-                            knapsack_score: score,
-                        });
-                    } else if prog_fits && !pod_fits && best_rejected_u.is_none() {
-                        // Only global pod-capacity rejection sets the pod shadow price
-                        // (Lagrangian complementary slackness; per-program RPS caps do not).
-                        best_rejected_u =
-                            Some(sanitize_range(job.utility_per_pod_sec, 0.0, 1e9, 0.0));
+            let mut active_progs = init_pool_program_saturation(
+                &scratch.prog_used,
+                &scratch.prog_caps,
+                &scratch.prog_min_net_exploit,
+                &mut scratch.prog_saturated,
+            );
+            if active_progs > 0 {
+                let job_prog = &scratch.job_prog;
+                let prog_caps = &scratch.prog_caps;
+                let prog_used = &mut scratch.prog_used;
+                let prog_min_net = &scratch.prog_min_net_exploit;
+                let prog_sat = &mut scratch.prog_saturated;
+                let selected = &mut scratch.selected;
+                process_pool_partial_topk(&mut scratch.exploit_pool, 256, |idx, score| {
+                    if !selected[idx] {
+                        let pid = job_prog[idx] as usize;
+                        if !prog_sat[pid] {
+                            let job = &candidates[idx];
+                            let d = job_demands(job);
+                            let prog_fits = fits_prog(prog_used[pid], d[1], prog_caps[pid]);
+                            let pod_fits = fits_4(&total_used, &d, &cap_vec);
+                            if pod_fits && prog_fits {
+                                add_4(&mut total_used, &d);
+                                prog_used[pid] += d[1];
+                                if !fits_prog(prog_used[pid], prog_min_net[pid], prog_caps[pid]) {
+                                    prog_sat[pid] = true;
+                                    active_progs = active_progs.saturating_sub(1);
+                                }
+                                selected[idx] = true;
+                                total_reward += job.expected_reward();
+                                slice_counts[2] += 1;
+                                admitted.push(ScheduledItem {
+                                    candidate_index: idx,
+                                    job_id: job.job_id.clone(),
+                                    slice: AllocationSlice::EvExploitation,
+                                    knapsack_score: score,
+                                });
+                            } else if prog_fits && !pod_fits && best_rejected_u.is_none() {
+                                // Only global pod-capacity rejection sets the pod shadow price
+                                // (Lagrangian complementary slackness; per-program RPS caps do not).
+                                best_rejected_u =
+                                    Some(sanitize_range(job.utility_per_pod_sec, 0.0, 1e9, 0.0));
+                            }
+                        }
                     }
-                }
 
-                !(best_rejected_u.is_some()
-                    && is_saturated_4(&total_used, &exploit_min_d, &cap_vec))
-            });
+                    active_progs > 0
+                        && !(best_rejected_u.is_some()
+                            && is_saturated_4(&total_used, &exploit_min_d, &cap_vec))
+                });
+            }
         }
 
         // Exact Lagrangian complementary slackness: 0.0 when no eligible job was blocked by
@@ -644,6 +751,27 @@ fn fits_4(used: &[f64; 4], demand: &[f64; 4], limit: &[f64; 4]) -> bool {
 #[inline]
 fn fits_prog(used: f64, demand_net: f64, prog_cap: f64) -> bool {
     fits_dim(used, demand_net, prog_cap)
+}
+
+/// Initializes `prog_saturated` for one scheduling pool, returning the count of unsaturated
+/// programs that have at least one eligible job in the pool.
+#[inline]
+fn init_pool_program_saturation(
+    prog_used: &[f64],
+    prog_caps: &[f64],
+    pool_min_net: &[f64],
+    prog_saturated: &mut [bool],
+) -> usize {
+    let mut active = 0_usize;
+    for i in 0..prog_saturated.len() {
+        let min_net = pool_min_net[i];
+        let sat = !min_net.is_finite() || !fits_prog(prog_used[i], min_net, prog_caps[i]);
+        prog_saturated[i] = sat;
+        if !sat {
+            active += 1;
+        }
+    }
+    active
 }
 
 #[inline]
@@ -1418,5 +1546,86 @@ mod tests {
                 prop_assert!(used <= 30.0 + 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn tight_single_program_rps_saturates_in_o1_with_zero_pod_shadow_price() {
+        let mut sched = LagrangianKnapsackScheduler::default();
+        let caps = WindowResourceCaps {
+            window_secs: 30.0,
+            cpu_pod_secs: 600.0,
+            net_requests: 1_500.0,
+            ram_mib: 1_400.0,
+            ai_units: 300.0,
+        };
+        let mut rps = BTreeMap::new();
+        rps.insert("h1:tight".into(), 1.0); // max 30 requests in 30s window
+
+        // 50,000 jobs all belonging to a single tight-RPS program (5 req each => max 6 admitted)
+        let jobs: Vec<CandidateJob> = (0..50_000_usize)
+            .map(|i| {
+                let md = if i % 500 == 0 { 3.5 } else { 1.0 };
+                let sig = if i % 300 == 0 { 2.0 } else { 0.0 };
+                mk_job(
+                    i,
+                    "h1:tight",
+                    10.0 + (i % 100) as f64,
+                    md,
+                    sig,
+                    [1.0, 5.0, 10.0, 0.5],
+                )
+            })
+            .collect();
+
+        let t0 = Instant::now();
+        let batch = sched.schedule(&caps, &rps, &jobs);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[knapsack_50k_tight_1prog] {elapsed_ms:.2} ms, admitted={}", batch.admitted.len());
+
+        assert_eq!(batch.admitted.len(), 6, "30 req cap / 5 req per job = 6 jobs");
+        assert!((batch.net_used - 30.0).abs() < 1e-9);
+        assert_eq!(
+            batch.marginal_shadow_price_usd_per_ps, 0.0,
+            "per-program RPS cap must not set global pod shadow price"
+        );
+    }
+
+    #[test]
+    fn dense_program_indexing_handles_over_128_programs_with_hashmap_spill() {
+        let mut sched = LagrangianKnapsackScheduler::default();
+        let caps = WindowResourceCaps {
+            window_secs: 10.0,
+            cpu_pod_secs: 200.0,
+            net_requests: 500.0,
+            ram_mib: 2_000.0,
+            ai_units: 200.0,
+        };
+        let mut rps = BTreeMap::new();
+        let mut jobs = Vec::new();
+        for p in 0..200_usize {
+            let pname = format!("h1:prog_{p:03}");
+            rps.insert(pname.clone(), 0.5); // 5 req per program
+            for j in 0..3_usize {
+                jobs.push(mk_job(
+                    p * 3 + j,
+                    &pname,
+                    20.0 + (p as f64) * 0.1,
+                    if j == 0 { 2.5 } else { 1.0 },
+                    if j == 1 { 1.2 } else { 0.0 },
+                    [1.0, 5.0, 5.0, 0.5],
+                ));
+            }
+        }
+        let batch = sched.schedule(&caps, &rps, &jobs);
+        assert!(!batch.admitted.is_empty());
+        assert!(batch.net_used <= caps.net_requests + 1e-9);
+        // Every program must admit at most 1 job (5 req <= 5 req cap)
+        let mut per_prog: BTreeMap<&str, usize> = BTreeMap::new();
+        for item in &batch.admitted {
+            *per_prog
+                .entry(jobs[item.candidate_index].program_id.as_str())
+                .or_insert(0) += 1;
+        }
+        assert!(per_prog.values().all(|&c| c <= 1));
     }
 }

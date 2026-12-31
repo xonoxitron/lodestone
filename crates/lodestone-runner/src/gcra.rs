@@ -769,7 +769,19 @@ fn sweep_ephemeral_tats(map: &mut HashMap<String, u64>, now_ns: u64) {
         if drop_count > 0 && drop_count < tats.len() {
             let (_, threshold, _) = tats.select_nth_unstable(drop_count);
             let cutoff = *threshold;
-            map.retain(|_, tat| *tat > cutoff);
+            map.retain(|_, tat| *tat >= cutoff);
+            if map.len() > TARGET_EPHEMERAL_BUCKETS {
+                let overflow = map.len() - TARGET_EPHEMERAL_BUCKETS;
+                let tied_victims: Vec<String> = map
+                    .iter()
+                    .filter(|&(_, tat)| *tat == cutoff)
+                    .map(|(k, _)| k.clone())
+                    .take(overflow)
+                    .collect();
+                for k in tied_victims {
+                    map.remove(&k);
+                }
+            }
             if map.len() > MAX_EPHEMERAL_BUCKETS {
                 let overflow = map.len() - TARGET_EPHEMERAL_BUCKETS;
                 let victims: Vec<String> = map.keys().take(overflow).cloned().collect();
@@ -1318,5 +1330,75 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn sweep_ephemeral_tats_preserves_target_buckets_on_equal_tat_ties() {
+        let mut map = HashMap::new();
+        let now_ns = 1_000_000_000_u64;
+        let tied_tat = now_ns + 5_000_000_000_u64;
+        let total = HARD_EPHEMERAL_BUCKETS + 128;
+        for i in 0..total {
+            map.insert(format!("host-{i}.example.test"), tied_tat);
+        }
+        // Also insert 10 entries with strictly larger TATs that MUST all survive.
+        for i in 0..10 {
+            map.insert(
+                format!("vip-{i}.example.test"),
+                tied_tat + 10_000_000_000_u64,
+            );
+        }
+
+        sweep_ephemeral_tats(&mut map, now_ns);
+        assert_eq!(map.len(), TARGET_EPHEMERAL_BUCKETS);
+        for i in 0..10 {
+            assert!(
+                map.contains_key(&format!("vip-{i}.example.test")),
+                "strictly greater TAT entry vip-{i} was unexpectedly evicted"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_dual_gcra_burst_and_monotonic_tat_invariants(
+            rps in 0.5_f64..100.0_f64,
+            burst in 1_u32..16_u32,
+            step_ms in proptest::collection::vec(0_u64..250_u64, 1..40),
+        ) {
+            let t0 = Instant::now();
+            let quota = GcraQuota::new(rps, burst);
+            let limiter = DualGcraLimiter::with_epoch(t0, quota, quota, None);
+
+            // Exactly `burst` requests at `t0` MUST be allowed; the `(burst + 1)`-th MUST be denied.
+            for _ in 0..burst {
+                proptest::prop_assert_eq!(
+                    limiter.check_at(t0, "prog", "host.example"),
+                    RateLimitDecision::Allowed
+                );
+            }
+            let denied = limiter.check_at(t0, "prog", "host.example");
+            let is_denied = matches!(denied, RateLimitDecision::Denied { .. });
+            proptest::prop_assert!(is_denied);
+
+            // Subsequent requests at monotonic timestamps must never panic and retry_after > 0 when denied.
+            let mut now = t0;
+            for delta in step_ms {
+                now += Duration::from_millis(delta);
+                if let RateLimitDecision::Denied { retry_after, .. } =
+                    limiter.check_at(now, "prog", "host.example")
+                {
+                    proptest::prop_assert!(retry_after > Duration::ZERO);
+                }
+            }
+        }
+
+        #[test]
+        fn prop_parse_retry_after_never_panics_on_arbitrary_input(
+            raw in ".{0,128}",
+            now_unix in 0_i64..4_000_000_000_i64,
+        ) {
+            let _ = parse_retry_after(&raw, now_unix);
+        }
     }
 }
