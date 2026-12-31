@@ -103,7 +103,8 @@ pub struct EcosystemDoctorReport {
     pub suite_root: PathBuf,
     /// Pinned Python 3 interpreter used for Python sibling bridges (`/usr/bin/python3`).
     pub pinned_python: PathBuf,
-    /// Per-tool [`AdapterStatus`] keyed by `tool_id` across all 12 sibling tools.
+    /// Per-tool [`AdapterStatus`] keyed by `tool_id` across the 11 public sibling tools
+    /// (plus 1 decoupled optional check).
     pub tools: BTreeMap<String, AdapterStatus>,
     /// Per-tool extra JSON metadata payloads.
     pub metadata: BTreeMap<String, serde_json::Value>,
@@ -126,7 +127,7 @@ impl EcosystemDoctorReport {
 /// explicit path override.
 #[derive(Debug, Clone)]
 pub struct EcosystemConfig {
-    /// Root directory containing the 12 sibling repositories.
+    /// Root directory containing the 11 public sibling repositories (plus optional decoupled local check).
     pub suite_root: PathBuf,
 }
 
@@ -188,7 +189,8 @@ pub fn inspect_broken_shebang(script_path: &Path) -> Option<String> {
     None
 }
 
-/// Central registry holding all 12 feature-detected sibling suite bridges.
+/// Central registry holding the 11 public feature-detected sibling suite bridges
+/// (plus 1 decoupled optional check).
 #[derive(Debug, Clone)]
 pub struct EcosystemRegistry {
     config: EcosystemConfig,
@@ -252,8 +254,8 @@ impl EcosystemRegistry {
         &self.config.suite_root
     }
 
-    /// Probes all 12 sibling tools concurrently and emits structured health statuses plus
-    /// actionable environment diagnostics.
+    /// Probes the 11 public sibling tools (plus 1 decoupled optional check) concurrently and
+    /// emits structured health statuses plus actionable environment diagnostics.
     pub async fn doctor(&self) -> EcosystemDoctorReport {
         async fn probe_one(
             bridge: &dyn EcosystemBridge,
@@ -490,7 +492,8 @@ mod tests {
         std::fs::write(&valid_sh, "#!/bin/sh\necho ok\n").expect("write valid");
         assert_eq!(inspect_broken_shebang(&valid_sh), None);
         let broken_sh = dir.path().join("broken.sh");
-        std::fs::write(&broken_sh, "#!/nonexistent/lodestone/venv/python3\n").expect("write broken");
+        std::fs::write(&broken_sh, "#!/nonexistent/lodestone/venv/python3\n")
+            .expect("write broken");
         assert_eq!(
             inspect_broken_shebang(&broken_sh).as_deref(),
             Some("/nonexistent/lodestone/venv/python3")

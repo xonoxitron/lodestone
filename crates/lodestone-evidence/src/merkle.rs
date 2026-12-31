@@ -440,7 +440,7 @@ pub fn build_inclusion_proof_blake3(
     let mut idx = leaf_index;
     let mut steps = Vec::new();
     while level.len() > 1 {
-        if idx % 2 == 0 {
+        if idx.is_multiple_of(2) {
             if idx + 1 < level.len() {
                 steps.push(MerkleProofStep {
                     sibling_hex: hex::encode(level[idx + 1]),
@@ -500,7 +500,7 @@ pub fn verify_inclusion_proof_blake3(
     let mut idx = proof.leaf_index;
     let mut width = proof.total_leaves;
     while width > 1 {
-        if idx % 2 == 0 {
+        if idx.is_multiple_of(2) {
             if idx + 1 < width {
                 expected_dirs.push(false);
             }
@@ -572,7 +572,7 @@ pub fn verify_inclusion_proof_blake3(
 /// digest parity with `base64::engine::general_purpose::STANDARD.decode`.
 fn stream_base64_blake3_hex(b64: &[u8]) -> Result<String, EvidenceError> {
     const CHUNK_B64_BYTES: usize = 8192; // Exact multiple of 4 (`2048 * 4`), decodes <= 6144 bytes.
-    if b64.len() % 4 != 0 {
+    if !b64.len().is_multiple_of(4) {
         return Err(EvidenceError::IntegrityFailed(
             "malformed base64 in sync delta compressed_jsonl_b64: invalid padded length".into(),
         ));
@@ -1383,8 +1383,12 @@ mod tests {
     #[test]
     fn stream_base64_blake3_matches_standard_decode_across_chunk_boundaries_and_invalid_inputs() {
         // Valid payloads spanning 0 bytes, single-chunk, exact chunk boundaries, and multi-chunk.
-        for len in [0_usize, 1, 2, 3, 4, 6143, 6144, 6145, 8191, 8192, 8193, 25_000] {
-            let payload: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
+        for len in [
+            0_usize, 1, 2, 3, 4, 6143, 6144, 6145, 8191, 8192, 8193, 25_000,
+        ] {
+            let payload: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+                .collect();
             let b64 = base64::engine::general_purpose::STANDARD.encode(&payload);
             let got = stream_base64_blake3_hex(b64.as_bytes()).expect("valid base64");
             assert_eq!(got, blake3_hex(&payload), "digest mismatch at len={len}");
@@ -1396,14 +1400,14 @@ mod tests {
         mid_chunk_pad.push_str("AAAA");
 
         let invalid_cases: Vec<String> = vec![
-            "A".into(),               // len % 4 == 1
-            "AA".into(),              // missing == padding
-            "AAA".into(),             // missing = padding
-            "AB==".into(),            // non-zero trailing padding bits
-            "AA==AAAA".into(),        // mid-stream padding in single chunk
-            "AAA=AAAA".into(),        // mid-stream single pad in single chunk
-            mid_chunk_pad,            // padding at end of non-final 8 KiB chunk
-            "AAAA\nAAAA".into(),      // whitespace rejected
+            "A".into(),          // len % 4 == 1
+            "AA".into(),         // missing == padding
+            "AAA".into(),        // missing = padding
+            "AB==".into(),       // non-zero trailing padding bits
+            "AA==AAAA".into(),   // mid-stream padding in single chunk
+            "AAA=AAAA".into(),   // mid-stream single pad in single chunk
+            mid_chunk_pad,       // padding at end of non-final 8 KiB chunk
+            "AAAA\nAAAA".into(), // whitespace rejected
             "!!!not-base64!!!".into(),
         ];
         for bad in invalid_cases {
@@ -1428,9 +1432,7 @@ mod tests {
         let key_tok = ["live", "finding", "key", "secret", "12345678"].join("_");
 
         let mut f = sample_finding_with_secret();
-        f.finding_key = format!(
-            "fk-\x1b[31m{aws_tok}-?access_token={key_tok}"
-        );
+        f.finding_key = format!("fk-\x1b[31m{aws_tok}-?access_token={key_tok}");
 
         let (redacted, hits) = redact_finding_for_bundle(&f);
         assert!(hits >= 1);

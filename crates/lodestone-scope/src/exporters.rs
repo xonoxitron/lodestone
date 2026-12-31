@@ -958,7 +958,10 @@ mod unit_tests {
             format_lazarus_host_port("2606:4700::1", Some(8443)),
             "[2606:4700::1]:8443"
         );
-        assert_eq!(format_lazarus_host_port("2606:4700::1", None), "2606:4700::1");
+        assert_eq!(
+            format_lazarus_host_port("2606:4700::1", None),
+            "2606:4700::1"
+        );
         assert_eq!(
             format_lazarus_host_port("api.example.com", Some(8080)),
             "api.example.com:8080"

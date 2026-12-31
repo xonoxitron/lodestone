@@ -1830,6 +1830,7 @@ mod tests {
                     source: "http:https://untrusted.target/body".into(),
                     captured_at_unix: 1_750_000_000,
                 },
+                secret_tainted: false,
             };
             let (verdict, receipt) = gk.evaluate(&prop, &AllowExampleScope);
             assert_eq!(

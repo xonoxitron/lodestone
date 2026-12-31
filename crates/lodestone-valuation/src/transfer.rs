@@ -270,7 +270,12 @@ impl Ord for KnnCandidate<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.dist
             .total_cmp(&other.dist)
-            .then_with(|| other.proto.recorded_at_unix.cmp(&self.proto.recorded_at_unix))
+            .then_with(|| {
+                other
+                    .proto
+                    .recorded_at_unix
+                    .cmp(&self.proto.recorded_at_unix)
+            })
             .then_with(|| self.proto.program_hash.cmp(&other.proto.program_hash))
             .then_with(|| self.ring_idx.cmp(&other.ring_idx))
     }
@@ -1085,12 +1090,8 @@ mod tests {
         assert!(engine
             .recommend_cwe_priors("h1:prog_0", None, &[], 8)
             .is_empty());
-        let stack_recs = engine.recommend_cwe_priors(
-            "h1:prog_0",
-            None,
-            &["graphql".into(), "envoy".into()],
-            8,
-        );
+        let stack_recs =
+            engine.recommend_cwe_priors("h1:prog_0", None, &["graphql".into(), "envoy".into()], 8);
         assert!(!stack_recs.is_empty());
     }
 }

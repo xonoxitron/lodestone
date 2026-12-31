@@ -309,6 +309,7 @@ async fn bug1_and_bug16_mcp_findings_redaction_chain_analysis_and_enriched_rank_
             config: None,
             json: true,
             no_color: true,
+            trace_jsonl: false,
             profile: Some("2gb".into()),
             data_dir: Some(cfg.data_dir.clone()),
             shard_index: None,
@@ -879,6 +880,7 @@ async fn bug8_tui_attach_does_not_open_sqlite_and_shutdown_skips_untrained_jepa_
         config: None,
         json: false,
         no_color: true,
+        trace_jsonl: false,
         profile: Some("2gb".into()),
         data_dir: Some(client_data_dir.clone()),
         shard_index: None,
@@ -1584,8 +1586,8 @@ fn bug14_bug17_bug21_dockerfile_compose_and_cargo_metadata_hardening() {
     let cargo_toml =
         std::fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");
     assert!(
-        cargo_toml.contains("24-tool (19 core, 5 full)"),
-        "lodestone-app Cargo.toml description must advertise 24-tool (19 core, 5 full)"
+        cargo_toml.contains("27-tool (22 core, 5 full)"),
+        "lodestone-app Cargo.toml description must advertise 27-tool (22 core, 5 full)"
     );
 
     let dockerfile = std::fs::read_to_string(repo_root.join("Dockerfile")).expect("Dockerfile");
@@ -1700,6 +1702,7 @@ async fn bug201_multibyte_utf8_scheme_checks_never_panic_across_cli_mcp_and_daem
             config: None,
             json: true,
             no_color: true,
+            trace_jsonl: false,
             profile: Some("2gb".into()),
             data_dir: Some(cfg.data_dir.clone()),
             shard_index: None,
@@ -2034,6 +2037,7 @@ async fn wave2a_all_six_sota_frontiers_wired_across_daemon_snapshot_cli_and_mcp(
                 source: "test:secret".into(),
                 captured_at_unix: now,
             },
+            secret_tainted: false,
         },
     );
     let fides_reject = srv
@@ -2062,15 +2066,18 @@ async fn wave2a_all_six_sota_frontiers_wired_across_daemon_snapshot_cli_and_mcp(
     for cmd in [
         Commands::Race {
             program: Some("hackerone:alpha".into()),
+            limit: None,
         },
         Commands::Drift {
             program: Some("hackerone:alpha".into()),
         },
         Commands::BlastRadius {
             program: Some("hackerone:alpha".into()),
+            limit: None,
         },
         Commands::PolicyMatrix {
             program: Some("hackerone:alpha".into()),
+            limit: None,
         },
         Commands::Findings {
             action: FindingsCommands::Cluster {
@@ -2083,6 +2090,7 @@ async fn wave2a_all_six_sota_frontiers_wired_across_daemon_snapshot_cli_and_mcp(
             config: None,
             json: true,
             no_color: true,
+            trace_jsonl: false,
             profile: Some("2gb".into()),
             data_dir: Some(cfg.data_dir.clone()),
             shard_index: None,
@@ -2312,10 +2320,7 @@ async fn bug230_wave2a_audit_regressions_all_six_bugs_and_hardening() {
 
     // Invalid/secret source_program_id MUST fail closed instead of silently returning empty reports!
     assert!(
-        daemon
-            .blast_radius_scan(Some(&aws_upper))
-            .await
-            .is_err(),
+        daemon.blast_radius_scan(Some(&aws_upper)).await.is_err(),
         "secret-bearing source_program_id must fail closed"
     );
 
@@ -2512,4 +2517,923 @@ async fn bug230_wave2a_audit_regressions_all_six_bugs_and_hardening() {
     );
 
     daemon.graceful_shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn v02_backend_activity_stream_exclusions_exact_counts_cold_doctor_and_cli_mcp() {
+    use clap::{CommandFactory as _, Parser as _};
+    use lodestone_app::cli::{execute_cli, Cli};
+    use lodestone_app::control_plane::{MAX_ACTIVITY_RING_ENTRIES, MAX_SNAPSHOT_ACTIVITY_ENTRIES};
+    use lodestone_app::daemon::{LodestoneDaemon, FEED_CACHE_FILENAME};
+    use lodestone_core::{ChaosIndexEntry, ScopeEvaluator as _, ScopeRule};
+
+    let dir = tempdir().expect("tempdir");
+    let data_dir = dir.path().join("v02-data");
+    let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
+    cfg.data_dir = data_dir.clone();
+    cfg.scope.enable_bounty_targets_data = false;
+    cfg.scope.enable_disclose_io = false;
+    cfg.scope.enable_chaos_public = false;
+
+    let daemon = LodestoneDaemon::open(cfg.clone())
+        .await
+        .expect("open daemon");
+    assert!(!daemon.boot_id().is_empty());
+
+    // 1. Live activity ring buffer: secret-scrubbed, SSE broadcast (`kind: "activity"`), bounded to 200.
+    let mut rx = daemon.event_tx.subscribe();
+    let secret_tok = synth_aws_key();
+    let entry = daemon.record_activity(
+        "ok",
+        "stage",
+        Some("hackerone:clean"),
+        Some(&format!("https://api.clean.example/?k={secret_tok}")),
+        format!("httpx probed api.clean.example with token {secret_tok}\nnewline"),
+    );
+    assert_eq!(entry.level, "ok");
+    assert_eq!(entry.category, "stage");
+    assert!(!entry.summary.contains(&secret_tok));
+    assert!(!entry.summary.contains('\n'));
+    assert!(
+        entry
+            .target
+            .as_deref()
+            .is_some_and(|t| !t.contains(&secret_tok)),
+        "activity target must redact secrets"
+    );
+    let sse_ev = rx.try_recv().expect("SSE activity event");
+    assert_eq!(sse_ev.kind, "activity");
+    assert_eq!(sse_ev.payload["seq"].as_u64(), Some(entry.seq));
+
+    for i in 0..(MAX_ACTIVITY_RING_ENTRIES + 25) {
+        daemon.record_activity("info", "system", None, None, format!("burst event {i}"));
+    }
+    let all_act = daemon.recent_activity(MAX_ACTIVITY_RING_ENTRIES + 50);
+    assert_eq!(all_act.len(), MAX_ACTIVITY_RING_ENTRIES);
+    assert!(
+        all_act[0].seq > all_act[all_act.len() - 1].seq,
+        "recent_activity must be newest-first"
+    );
+
+    // 2. #383 #1: UnsupportedManual / unparseable exclusions on Program A NEVER poison Program B,
+    //    while concrete network exclusions on inactive Program C STILL block Program B!
+    let mut poisoned_a = make_program(
+        "hackerone:twilio_sim",
+        "twilio.example",
+        true,
+        AutomationPolicy::ActiveAllowed,
+        5.0,
+    );
+    poisoned_a.excludes.push(ScopeRule {
+        rule_id: "exc_manual_prose".into(),
+        raw_identifier: "github.com/sendgrid".into(),
+        kind: AssetKind::UnsupportedManual {
+            raw_type: "source_code".into(),
+        },
+        canonical: "unsupported:github.com/sendgrid".into(),
+        is_exclusion: true,
+        eligible_for_bounty: false,
+        eligible_for_submission: false,
+        max_severity: None,
+        instruction: None,
+    });
+    finalize_program_record(&mut poisoned_a).expect("finalize a");
+
+    let mut clean_b = make_program(
+        "hackerone:clean",
+        "clean.example",
+        true,
+        AutomationPolicy::ActiveAllowed,
+        5.0,
+    );
+    clean_b.includes.push(ScopeRule {
+        rule_id: "inc_manual_prose".into(),
+        raw_identifier: "Agent SDKs".into(),
+        kind: AssetKind::UnsupportedManual {
+            raw_type: "OTHER".into(),
+        },
+        canonical: "unsupported:Agent SDKs".into(),
+        is_exclusion: false,
+        eligible_for_bounty: true,
+        eligible_for_submission: true,
+        max_severity: None,
+        instruction: None,
+    });
+    finalize_program_record(&mut clean_b).expect("finalize b");
+
+    let mut inactive_c = make_program(
+        "hackerone:inactive_c",
+        "other.example",
+        true,
+        AutomationPolicy::ActiveAllowed,
+        5.0,
+    );
+    inactive_c.active = false;
+    inactive_c.excludes.push(ScopeRule {
+        rule_id: "exc_concrete_c".into(),
+        raw_identifier: "blocked.clean.example".into(),
+        kind: AssetKind::ApexDomain {
+            domain: "blocked.clean.example".into(),
+        },
+        canonical: "blocked.clean.example".into(),
+        is_exclusion: true,
+        eligible_for_bounty: false,
+        eligible_for_submission: false,
+        max_severity: None,
+        instruction: None,
+    });
+    finalize_program_record(&mut inactive_c).expect("finalize c");
+
+    for p in [poisoned_a, clean_b, inactive_c] {
+        daemon
+            .store
+            .scope_snapshot_swap(p, Vec::new(), Vec::new())
+            .await
+            .expect("swap");
+    }
+
+    let policy_dir = dir.path().join("policy-out");
+    let (caplock_path, lazarus_path) = daemon
+        .export_program_policies("hackerone:clean", &policy_dir)
+        .await
+        .expect("clean program policy export must succeed despite unrelated UnsupportedManual exclusion");
+    assert!(caplock_path.is_file());
+    assert!(lazarus_path.is_file());
+
+    let fleet_ast = daemon.compile_fleet_scope_ast().await.expect("fleet ast");
+    assert!(
+        !fleet_ast
+            .evaluate(
+                &ScopeCandidate::Host {
+                    host: "blocked.clean.example".into(),
+                },
+                ScopeAction::ActiveSafe,
+            )
+            .is_allowed(),
+        "inactive concrete exclusion must still deny blocked.clean.example"
+    );
+    assert!(
+        fleet_ast
+            .evaluate(
+                &ScopeCandidate::Host {
+                    host: "api.clean.example".into(),
+                },
+                ScopeAction::ActiveSafe,
+            )
+            .is_allowed(),
+        "unrelated UnsupportedManual exclusion must not deny api.clean.example"
+    );
+
+    // 3. Mute an asset -> verify `ProgramControlRow.muted_assets` exposes removable chips (#385 #15).
+    let mute_out = daemon
+        .apply_steering(SteeringCommand {
+            actor: "test".into(),
+            action: SteeringAction::MuteAsset {
+                program_id: "hackerone:clean".into(),
+                asset_canonical: "noisy.clean.example".into(),
+                muted: true,
+            },
+            reason: None,
+        })
+        .await
+        .expect("mute");
+    assert!(mute_out.accepted);
+
+    // 4. Seed 125 findings (> 100 snapshot slice cap!) to prove exact SQLite counts (#385 #20).
+    for i in 0..125_u32 {
+        let mut f = make_secret_finding("hackerone:clean", &format!("f{i}.clean.example"));
+        f.finding_key = format!("fk_exact_{i:03}");
+        f.target_url = format!("https://f{i}.clean.example/item");
+        f.status = if i < 110 {
+            FindingStatus::PendingHumanReview
+        } else {
+            FindingStatus::Corroborated
+        };
+        daemon
+            .store
+            .insert_finding_dedupe(f)
+            .await
+            .expect("insert finding");
+    }
+
+    // 5. Cold-start control_plane_snapshot returns IMMEDIATELY (< 1.5s, zero 2s doctor stall!)
+    //    with `doctor.probing == true` (when cold), exact DB counts, `boot_id`, `recent_activity`,
+    //    `muted_assets`, `EigPolicySummary.program_id`, clean labels, and zero `unsupported:*` targets!
+    let t0 = std::time::Instant::now();
+    let snap = daemon
+        .control_plane_snapshot_with_options(false, true)
+        .await
+        .expect("cold snapshot");
+    let cold_ms = t0.elapsed().as_millis();
+    assert!(
+        cold_ms < 1_500,
+        "cold snapshot must not stall 2.0s on doctor probe (took {cold_ms}ms)"
+    );
+    assert_eq!(snap.meta.boot_id, daemon.boot_id());
+    assert_eq!(snap.recent_activity.len(), MAX_SNAPSHOT_ACTIVITY_ENTRIES);
+    assert_eq!(snap.overview.findings_pending_review, 125);
+    assert_eq!(snap.overview.total_findings_in_db, 125);
+    assert_eq!(snap.findings_review.findings.len(), 100);
+    assert_eq!(snap.overview.total_programs_in_db, 2);
+    assert!(
+        snap.gatekeeper_and_health.doctor.probing
+            || snap.gatekeeper_and_health.doctor.cached_at_unix > 0
+    );
+
+    let clean_row = snap
+        .programs
+        .iter()
+        .find(|p| p.program_id == "hackerone:clean")
+        .expect("clean row");
+    assert_eq!(clean_row.muted_assets, vec!["noisy.clean.example"]);
+
+    // Verify ZERO `unsupported:` targets leaked into rankings, auth_lanes, or policy_matrix!
+    assert!(snap
+        .rankings
+        .iter()
+        .all(|r| !r.entry.asset_id.contains("unsupported:")));
+    assert!(snap
+        .auth_lanes
+        .plan
+        .immediate_unauth
+        .iter()
+        .all(|s| !s.asset_canonical.contains("unsupported:")));
+    assert!(snap
+        .frontiers
+        .eig_policy_summary
+        .iter()
+        .all(|e| !e.program_id.is_empty() && !e.target_id.contains("unsupported:")));
+
+    // Verify zero raw Rust Debug enum formatting in alerts (`PendingHumanReview` -> `Pending Human Review`).
+    assert!(snap
+        .alerts
+        .iter()
+        .any(|a| a.detail.contains("Pending Human Review")));
+    assert!(snap
+        .alerts
+        .iter()
+        .all(|a| !a.detail.contains("PendingHumanReview")
+            && !a.title.contains("PauseAndCheckpoint")
+            && !a.detail.contains("SelfServiceAccountQueue")));
+
+    // 6. #383 #13: `run_single_cycle` auto-seeds `Stage::PassiveRecon` on empty work queue -> processed > 0!
+    let cyc = daemon.run_single_cycle().await.expect("auto-seed cycle");
+    assert!(
+        cyc.work_units_processed > 0,
+        "empty queue with active shard-owned programs must auto-seed and process work units"
+    );
+
+    // 7. #383 #5: Atomic `0600` feed-cache.json persists & reloads across daemon restarts.
+    let feed_cache_path = data_dir.join(FEED_CACHE_FILENAME);
+    std::fs::write(
+        &feed_cache_path,
+        serde_json::json!({
+            "schema": "lodestone.feed_cache.v1",
+            "scope": {
+                "etags": { "https://example.test/feed.json": "\"etag-persist-1\"" },
+                "last_modified": {}
+            },
+            "chaos_etag": "\"chaos-etag-1\"",
+            "chaos_last_modified": null
+        })
+        .to_string(),
+    )
+    .expect("seed feed cache");
+
+    // 8. #384 #12: MCP `chaos_sync` accepts workspace-confined `fixture` & rejects traversal fail-closed.
+    let chaos_fixture = dir.path().join("chaos-fixture.json");
+    let entries = vec![ChaosIndexEntry {
+        name: "Clean".into(),
+        program_url: "https://hackerone.com/clean".into(),
+        url: "https://chaos-data.projectdiscovery.io/clean.zip".into(),
+        count: 10,
+        change: 2,
+        is_new: false,
+        platform: "hackerone".into(),
+        bounty: true,
+        last_updated: "2026-12-30".into(),
+        swag: false,
+    }];
+    std::fs::write(&chaos_fixture, serde_json::to_vec(&entries).unwrap()).expect("write fixture");
+    let mut mcp_srv = McpServer::new(daemon.clone(), McpProfile::Full, dir.path().to_path_buf());
+    let _ = mcp_srv
+        .handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+        .await;
+    let chaos_ok = mcp_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "chaos_sync",
+                "arguments": { "dry_run": true, "fixture": "chaos-fixture.json" }
+            }
+        }))
+        .await
+        .expect("mcp chaos_sync fixture");
+    assert_eq!(chaos_ok["result"]["isError"], false);
+    assert_eq!(
+        chaos_ok["result"]["structuredContent"]["index_entry_count"],
+        1
+    );
+    let chaos_trav = mcp_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "chaos_sync",
+                "arguments": { "dry_run": true, "fixture": "../../../etc/passwd" }
+            }
+        }))
+        .await
+        .expect("mcp traversal reject");
+    assert_eq!(chaos_trav["result"]["isError"], true);
+
+    daemon.graceful_shutdown().await.expect("shutdown");
+
+    // Verify second daemon mints distinct `boot_id` and preserves `feed-cache.json`.
+    let daemon2 = LodestoneDaemon::open(cfg).await.expect("reopen daemon");
+    assert_ne!(daemon2.boot_id(), snap.meta.boot_id);
+    daemon2.graceful_shutdown().await.expect("shutdown 2");
+
+    // 9. #384 #11, #384 #12, #383 #7, #383 #14, #383 #15, #381 #7: CLI checks!
+    let boost_low = Cli::try_parse_from([
+        "lodestone",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+        "steer",
+        "boost",
+        "--program",
+        "hackerone:clean",
+        "--multiplier",
+        "0.1",
+    ])
+    .expect("parse boost");
+    assert!(
+        execute_cli(boost_low).await.is_err(),
+        "steer boost --multiplier 0.1 must fail closed (no silent clamping to 0.25)"
+    );
+
+    // `chaos sync --program --limit`, `daemon --max-cycles 1 --json`, and human tables execute cleanly.
+    for argv in [
+        vec![
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "rank",
+            "--limit",
+            "5",
+        ],
+        vec![
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "footprint",
+            "--limit",
+            "5",
+        ],
+        vec![
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "race",
+            "--limit",
+            "5",
+        ],
+        vec![
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "policy-matrix",
+            "--limit",
+            "5",
+        ],
+        vec![
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "alerts",
+        ],
+        vec![
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "gatekeeper",
+        ],
+        vec![
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "chaos",
+            "status",
+        ],
+        vec![
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "chaos",
+            "sync",
+            "--dry-run",
+            "--program",
+            "hackerone:clean",
+            "--limit",
+            "5",
+            "--fixture",
+            chaos_fixture.to_str().unwrap(),
+        ],
+        vec![
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "daemon",
+            "--max-cycles",
+            "1",
+        ],
+    ] {
+        let parsed = Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("parse {argv:?}: {e}"));
+        assert_eq!(
+            execute_cli(parsed)
+                .await
+                .unwrap_or_else(|e| panic!("run {argv:?}: {e:#}")),
+            ExitCode::SUCCESS
+        );
+    }
+
+    // Verify updated help strings (`17 recon binaries (16 PD + massdns)`, `all 9 crates`).
+    let root_cmd = Cli::command();
+    let doctor_about = root_cmd
+        .find_subcommand("doctor")
+        .and_then(|c| c.get_about())
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    assert!(doctor_about.contains("17 recon binaries (16 PD + massdns)"));
+    let demo_about = root_cmd
+        .find_subcommand("demo")
+        .and_then(|c| c.get_about())
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    assert!(demo_about.contains("all 9 crates"));
+}
+
+#[tokio::test]
+async fn v02_high_scale_1500_programs_snapshot_bounds_priority_and_zero_unsupported_targets() {
+    use lodestone_app::daemon::LodestoneDaemon;
+    use lodestone_core::ScopeRule;
+
+    let dir = tempdir().expect("tempdir");
+    let mut cfg = LodestoneConfig::for_profile(PodProfile::Standard4Gb);
+    cfg.data_dir = dir.path().join("scale-1500");
+    cfg.scope.enable_bounty_targets_data = false;
+    cfg.scope.enable_disclose_io = false;
+    cfg.scope.enable_chaos_public = false;
+
+    let daemon = LodestoneDaemon::open(cfg).await.expect("open scale daemon");
+    let now = now_unix_secs();
+
+    // Seed 1,500 active programs: 1,490 low-payout `bugcrowd:vdp_*` programs (alphabetically first!)
+    // + 10 high-bounty `hackerone:whale_*` programs (alphabetically later) to prove priority ordering
+    // and compact bounded snapshot JSON (<= 600 KiB, never > 4 MiB!).
+    for i in 0..1_500_u32 {
+        let is_whale = i >= 1_490;
+        let pid = if is_whale {
+            format!("hackerone:whale_{i:04}")
+        } else {
+            format!("bugcrowd:vdp_{i:04}")
+        };
+        let domain = format!("p{i}.scale.example");
+        let kind = AssetKind::WildcardDomain {
+            base_domain: domain.clone(),
+            include_apex: true,
+        };
+        let mut includes = vec![
+            ScopeRule {
+                rule_id: compute_rule_id(&kind, &format!("*.{domain}"), false),
+                raw_identifier: format!("*.{domain}"),
+                kind,
+                canonical: format!("*.{domain}"),
+                is_exclusion: false,
+                eligible_for_bounty: is_whale,
+                eligible_for_submission: true,
+                max_severity: None,
+                instruction: None,
+            },
+            ScopeRule {
+                rule_id: format!("unsup_{i}"),
+                raw_identifier: "Non-Network Hardware Device".into(),
+                kind: AssetKind::UnsupportedManual {
+                    raw_type: "HARDWARE".into(),
+                },
+                canonical: "unsupported:Non-Network Hardware Device".into(),
+                is_exclusion: false,
+                eligible_for_bounty: is_whale,
+                eligible_for_submission: true,
+                max_severity: None,
+                instruction: None,
+            },
+        ];
+        if i % 5 == 0 {
+            let api_kind = AssetKind::ApexDomain {
+                domain: format!("api.{domain}"),
+            };
+            includes.push(ScopeRule {
+                rule_id: compute_rule_id(&api_kind, &format!("api.{domain}"), false),
+                raw_identifier: format!("api.{domain}"),
+                kind: api_kind,
+                canonical: format!("api.{domain}"),
+                is_exclusion: false,
+                eligible_for_bounty: is_whale,
+                eligible_for_submission: true,
+                max_severity: None,
+                instruction: None,
+            });
+        }
+        let mut rec = ProgramRecord {
+            program_id: pid,
+            platform: if is_whale {
+                Platform::HackerOne
+            } else {
+                Platform::Bugcrowd
+            },
+            name: format!("Scale Program {i}"),
+            url: format!("https://example.invalid/p/{i}"),
+            active: true,
+            offers_bounty: is_whale,
+            managed: is_whale,
+            policy: ProgramPolicy::default(),
+            payout_table: if is_whale {
+                PayoutTable {
+                    low: Some((500, 1_500)),
+                    medium: Some((2_500, 6_000)),
+                    high: Some((5_000, 15_000)),
+                    critical: Some((15_000, 50_000)),
+                }
+            } else {
+                PayoutTable::default()
+            },
+            includes,
+            excludes: Vec::new(),
+            scope_blake3: String::new(),
+            policy_blake3: String::new(),
+            fetched_at_unix: now,
+        };
+        finalize_program_record(&mut rec).expect("finalize");
+        daemon
+            .store
+            .scope_snapshot_swap(rec, Vec::new(), Vec::new())
+            .await
+            .expect("swap");
+    }
+
+    let snap = daemon
+        .control_plane_snapshot_with_options(false, true)
+        .await
+        .expect("1500-prog snapshot");
+    let encoded = serde_json::to_vec(&snap).expect("encode snapshot");
+
+    assert_eq!(snap.overview.total_programs_in_db, 1_500);
+    assert!(
+        snap.programs.len() <= 250,
+        "snapshot program rows must be capped at <= 250 (got {})",
+        snap.programs.len()
+    );
+    assert!(
+        encoded.len() <= 600 * 1024,
+        "1,500-program snapshot JSON must stay <= 600 KiB (got {} bytes)",
+        encoded.len()
+    );
+    // High-bounty HackerOne whales MUST rank ahead of alphabetical `bugcrowd:vdp_*` programs (#383 #12)!
+    assert!(
+        snap.programs
+            .iter()
+            .take(10)
+            .all(|p| p.program_id.starts_with("hackerone:whale_")),
+        "top 10 prioritized snapshot programs must be high-bounty HackerOne whales"
+    );
+    assert!(
+        snap.frontiers
+            .race_summary
+            .assessments
+            .iter()
+            .any(|a| a.program_id.starts_with("hackerone:whale_")),
+        "unfiltered Frontier 1 race must include high-bounty HackerOne programs (not bugcrowd:* starvation)"
+    );
+    assert!(
+        snap.frontiers
+            .eig_policy_summary
+            .iter()
+            .any(|e| e.program_id.starts_with("hackerone:whale_")),
+        "unfiltered Frontier 4 policy-matrix must include high-bounty HackerOne programs"
+    );
+    let json_text = String::from_utf8(encoded).expect("utf8");
+    assert!(
+        !json_text.contains("unsupported:Non-Network"),
+        "snapshot JSON must never contain UnsupportedManual prose targets"
+    );
+
+    daemon.graceful_shutdown().await.expect("shutdown scale");
+}
+
+#[tokio::test]
+async fn wave2c_search_ingest_har_ego_optional_doctor_and_cli_e2e() {
+    use clap::Parser as _;
+    use lodestone_app::cli::{execute_cli, Cli};
+    use lodestone_app::daemon::LodestoneDaemon;
+    use lodestone_evidence::EgoQuery;
+
+    let dir = tempdir().expect("tempdir");
+    let data_dir = dir.path().join("wave2c-data");
+    let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
+    cfg.data_dir = data_dir.clone();
+    cfg.scope.enable_bounty_targets_data = false;
+    cfg.scope.enable_disclose_io = false;
+    cfg.scope.enable_chaos_public = false;
+
+    // 1. Optional `blood-browser` doctor keeps core 17/17 recon & 11/11 sibling counts unchanged.
+    let doc = LodestoneDaemon::doctor_report_standalone(&cfg).await;
+    assert_eq!(doc.recon_binaries.len(), 17);
+    assert_eq!(doc.ecosystem.tools.len(), 11);
+    assert!(
+        doc.optional_adapters
+            .iter()
+            .any(|a| a.name == "blood-browser"),
+        "optional_adapters must report blood-browser separately"
+    );
+
+    let daemon = LodestoneDaemon::open(cfg).await.expect("open wave2c");
+    let prog_a = make_program(
+        "hackerone:har-alpha",
+        "haralpha.example",
+        true,
+        AutomationPolicy::ActiveAllowed,
+        5.0,
+    );
+    let prog_b = make_program(
+        "hackerone:har-beta",
+        "harbeta.example",
+        true,
+        AutomationPolicy::ActiveAllowed,
+        5.0,
+    );
+    daemon
+        .store
+        .scope_snapshot_swap(prog_a, Vec::new(), Vec::new())
+        .await
+        .expect("swap a");
+    daemon
+        .store
+        .scope_snapshot_swap(prog_b, Vec::new(), Vec::new())
+        .await
+        .expect("swap b");
+
+    // 2. Offline HAR 1.2 ingestion strips secrets/cookies/OOS and populates assets, graph, deltas & posture!
+    let secret_aws = synth_aws_key();
+    let har_path = dir.path().join("spa-capture.har");
+    let har_json = serde_json::json!({
+        "log": {
+            "version": "1.2",
+            "entries": [
+                {
+                    "request": {
+                        "method": "GET",
+                        "url": format!("https://app.haralpha.example/dashboard?token={secret_aws}"),
+                        "headers": [
+                            {"name": "Authorization", "value": format!("Bearer {secret_aws}")},
+                            {"name": "Cookie", "value": "session_id=topsecretvalue999"}
+                        ]
+                    },
+                    "response": {
+                        "status": 200,
+                        "headers": [
+                            {"name": "Content-Type", "value": "text/html"},
+                            {"name": "Set-Cookie", "value": "session_id=topsecretvalue999; HttpOnly; Secure; SameSite=Lax"}
+                        ],
+                        "content": {
+                            "mimeType": "text/html",
+                            "text": "<html><head><title>HarAlpha GraphQL Console</title></head><body><form action=\"/login\" method=\"POST\"><input name=\"csrf_token\" value=\"SUPERSECRETCSRF123\"><input type=\"password\" name=\"pass\" value=\"hunter2\"></form><a href=\"https://app.haralpha.example/graphql\">GraphQL</a></body></html>"
+                        }
+                    }
+                },
+                {
+                    "request": {
+                        "method": "GET",
+                        "url": "https://app.haralpha.example/api/v2/graphql",
+                        "headers": [{"name": "X-Requested-With", "value": "XMLHttpRequest"}]
+                    },
+                    "response": {
+                        "status": 200,
+                        "headers": [{"name": "Content-Type", "value": "application/json"}],
+                        "content": {"mimeType": "application/json", "text": "{\"ok\":true}"}
+                    }
+                },
+                {
+                    "serverIPAddress": "169.254.169.254",
+                    "request": {
+                        "method": "GET",
+                        "url": "http://169.254.169.254/latest/meta-data/"
+                    },
+                    "response": {"status": 200, "headers": [], "content": {"text": ""}}
+                },
+                {
+                    "request": {
+                        "method": "GET",
+                        "url": "https://evil.external.invalid/exfil"
+                    },
+                    "response": {"status": 200, "headers": [], "content": {"text": ""}}
+                }
+            ]
+        }
+    });
+    std::fs::write(&har_path, serde_json::to_vec(&har_json).unwrap()).expect("write har");
+
+    let har_report = daemon
+        .ingest_har_surface("hackerone:har-alpha", &har_path)
+        .await
+        .expect("ingest har");
+    assert_eq!(har_report.snapshots_parsed, 1);
+    assert!(har_report.assets_upserted >= 1);
+    assert!(har_report.graph_nodes_upserted >= 2);
+    assert!(har_report.graph_edges_upserted >= 1);
+    assert!(har_report.forms_detected >= 1);
+    assert!(har_report.xhr_endpoints >= 1);
+    assert!(har_report.deltas_emitted >= 1);
+    assert!(har_report.posture_captures_ingested >= 1);
+    assert_eq!(
+        har_report.dropped_out_of_scope, 2,
+        "exact OOS/IMDS HAR entry drops (169.254.169.254 + evil.external.invalid) must be surfaced"
+    );
+
+    // Verify ZERO out-of-scope URLs and ZERO raw secrets persisted into assets or FTS5!
+    let assets_a = daemon
+        .store
+        .list_assets("hackerone:har-alpha", true, 64)
+        .await
+        .expect("assets");
+    let assets_dump = serde_json::to_string(&assets_a).unwrap();
+    assert!(!assets_dump.contains("evil.external.invalid"));
+    assert!(!assets_dump.contains("169.254.169.254"));
+    assert!(!assets_dump.contains("topsecretvalue999"));
+    assert!(!assets_dump.contains("SUPERSECRETCSRF123"));
+    assert!(!assets_dump.contains(&secret_aws));
+
+    // Activity stream recorded the HAR ingest event.
+    assert!(daemon
+        .recent_activity(10)
+        .iter()
+        .any(|e| e.summary.contains("Ingested HAR 1.2")));
+
+    // 3. FTS5 `search_fts` ranks HAR-ingested assets & findings cleanly without secret leaks!
+    let mut f_a = make_secret_finding("hackerone:har-alpha", "app.haralpha.example");
+    f_a.title = "GraphQL Introspection Billing Leak".into();
+    f_a.finding_key = "fk_har_alpha_1".into();
+    daemon
+        .store
+        .insert_finding_dedupe(f_a)
+        .await
+        .expect("insert finding a");
+
+    let mut f_b = make_secret_finding("hackerone:har-beta", "app.harbeta.example");
+    f_b.title = "Beta Isolated Admin Panel".into();
+    f_b.finding_key = "fk_har_beta_1".into();
+    daemon
+        .store
+        .insert_finding_dedupe(f_b)
+        .await
+        .expect("insert finding b");
+
+    let hits_gql = daemon
+        .search_fts("graphql", None, Some("hackerone:har-alpha"), 20)
+        .await
+        .expect("search graphql");
+    assert!(
+        !hits_gql.is_empty(),
+        "FTS5 search must find HAR-ingested assets & findings for `graphql`"
+    );
+    assert!(hits_gql
+        .iter()
+        .all(|h| h.program_id == "hackerone:har-alpha"));
+    assert!(hits_gql
+        .iter()
+        .all(|h| !h.title.contains(&secret_aws) && !h.snippet.contains(&secret_aws)));
+    assert!(daemon
+        .search_fts("graphql", Some("bogus_kind"), None, 10)
+        .await
+        .is_err());
+
+    // 4. `chain_ego_neighborhood` returns graph neighborhood with strict program isolation!
+    let ego_a = daemon
+        .chain_ego_neighborhood(&EgoQuery {
+            program_id: "hackerone:har-alpha".into(),
+            hops: 2,
+            ..EgoQuery::default()
+        })
+        .await
+        .expect("ego a");
+    assert_eq!(ego_a.program_id, "hackerone:har-alpha");
+    assert!(!ego_a.nodes.is_empty());
+    assert!(ego_a
+        .nodes
+        .iter()
+        .all(|n| !n.canonical_key.contains("harbeta")));
+
+    let ego_b = daemon
+        .chain_ego_neighborhood(&EgoQuery {
+            program_id: "hackerone:har-beta".into(),
+            ..EgoQuery::default()
+        })
+        .await
+        .expect("ego b");
+    assert!(!ego_b.nodes.is_empty());
+    let beta_seed_id = ego_b.nodes[0].node_id.clone();
+
+    // Passing a Program B node_id as a seed into Program A MUST count as `dangling_nodes` and return 0 nodes!
+    let cross_iso = daemon
+        .chain_ego_neighborhood(&EgoQuery {
+            program_id: "hackerone:har-alpha".into(),
+            seeds: vec![beta_seed_id],
+            ..EgoQuery::default()
+        })
+        .await
+        .expect("cross iso");
+    assert!(cross_iso.nodes.is_empty());
+    assert_eq!(cross_iso.not_shown.dangling_nodes, 1);
+
+    // Temporal `as_of_unix` MUST filter persisted SQLite `graph_edges` using their `updated_at` (#424 P2)!
+    let persisted_nodes = daemon
+        .store
+        .list_graph_nodes("hackerone:har-alpha", None)
+        .await
+        .expect("persisted nodes");
+    let persisted_edges = daemon
+        .store
+        .list_graph_edges_with_timestamps("hackerone:har-alpha")
+        .await
+        .expect("persisted edges");
+    assert!(!persisted_edges.is_empty());
+    let seed_src = persisted_edges[0].0.src_node_id.clone();
+    let edge_ts = persisted_edges[0].1;
+    assert!(edge_ts > 0 && !persisted_nodes.is_empty());
+    let past_ego = daemon
+        .chain_ego_neighborhood(&EgoQuery {
+            program_id: "hackerone:har-alpha".into(),
+            seeds: vec![seed_src],
+            hops: 1,
+            as_of_unix: Some(edge_ts - 60),
+            ..EgoQuery::default()
+        })
+        .await
+        .expect("past ego");
+    assert!(
+        past_ego.not_shown.temporal_filtered_edges >= 1,
+        "as_of_unix before persisted SQLite graph_edge.updated_at must filter persisted edges"
+    );
+
+    daemon.graceful_shutdown().await.expect("shutdown");
+
+    // 5. CLI `search` + `ingest-har` + `blast-radius` + `--trace-jsonl` execute cleanly!
+    for argv in [
+        vec![
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "search",
+            "graphql",
+            "--kind",
+            "finding",
+        ],
+        vec![
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "--trace-jsonl",
+            "search",
+            "graphql",
+        ],
+        vec![
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "ingest-har",
+            "--program",
+            "hackerone:har-alpha",
+            "--file",
+            har_path.to_str().unwrap(),
+        ],
+        vec![
+            "lodestone",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "blast-radius",
+        ],
+    ] {
+        let parsed = Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("parse {argv:?}: {e}"));
+        assert_eq!(
+            execute_cli(parsed)
+                .await
+                .unwrap_or_else(|e| panic!("run {argv:?}: {e:#}")),
+            ExitCode::SUCCESS
+        );
+    }
 }

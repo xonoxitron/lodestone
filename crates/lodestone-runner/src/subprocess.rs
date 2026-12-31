@@ -199,6 +199,11 @@ pub const KNOWN_PASSIVE_BINARIES: &[&str] = &[
     "naabu",
 ];
 
+/// Optional external headless browser binaries auto-detected separately from the core recon
+/// inventory so `lodestone doctor` preserves its exact `17` core recon binary count while
+/// reporting optional SPA renderer readiness independently.
+pub const OPTIONAL_BROWSER_BINARIES: &[&str] = &["blood-browser"];
+
 /// Outcome of a single bounded [`read_line_capped`] read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CappedLine {
@@ -452,6 +457,31 @@ impl BinaryRegistry {
             path,
             version: None,
         })
+    }
+
+    /// Resolves an optional binary (such as `"blood-browser"` from [`OPTIONAL_BROWSER_BINARIES`])
+    /// across the registry's search directories without modifying [`Self::all`] or changing the
+    /// core recon binary inventory count.
+    #[must_use]
+    pub fn resolve_optional(&self, name: &str) -> Option<BinaryInfo> {
+        self.resolve(name)
+    }
+
+    /// Builds an optional-binary [`AdapterStatus`] report suitable for `lodestone doctor`
+    /// without marking missing optional binaries as hard failures.
+    #[must_use]
+    pub fn optional_adapter_status(&self, name: &str) -> AdapterStatus {
+        match self.resolve_optional(name) {
+            Some(info) => AdapterStatus::Ready {
+                location: info.path.display().to_string(),
+                version: info.version,
+            },
+            None => AdapterStatus::DegradedNative {
+                reason: format!(
+                    "optional binary `{name}` not installed in standard search directories"
+                ),
+            },
+        }
     }
 
     /// Returns all currently discovered binaries keyed by name.
@@ -1525,8 +1555,11 @@ printf '{"ok":2}\n'
 
         // 4. Non-zero exit binary must return None (never error text).
         let failing_bin = dir.path().join("badtool");
-        std::fs::write(&failing_bin, "#!/bin/sh\necho 'unknown flag -version' >&2\nexit 2\n")
-            .expect("write badtool");
+        std::fs::write(
+            &failing_bin,
+            "#!/bin/sh\necho 'unknown flag -version' >&2\nexit 2\n",
+        )
+        .expect("write badtool");
         std::fs::set_permissions(&failing_bin, std::fs::Permissions::from_mode(0o755))
             .expect("chmod");
         assert_eq!(
@@ -1536,8 +1569,11 @@ printf '{"ok":2}\n'
 
         // 5. Pure ASCII banner without version line returns None.
         let banner_only = dir.path().join("bannertool");
-        std::fs::write(&banner_only, "#!/bin/sh\necho '__'\necho '_____ _    _____  __'\nexit 0\n")
-            .expect("write bannertool");
+        std::fs::write(
+            &banner_only,
+            "#!/bin/sh\necho '__'\necho '_____ _    _____  __'\nexit 0\n",
+        )
+        .expect("write bannertool");
         std::fs::set_permissions(&banner_only, std::fs::Permissions::from_mode(0o755))
             .expect("chmod");
         assert_eq!(
@@ -1558,8 +1594,7 @@ printf '{"ok":2}\n'
             "#!/bin/sh\nprintf 'EXPLICIT=%s|CARGO_PKG=%s|HAS_PATH=%s\\n' \"$LODESTONE_EXPLICIT_TEST\" \"$CARGO_PKG_NAME\" \"$([ -n \"$PATH\" ] && echo yes || echo no)\"\n",
         )
         .expect("write dump_env");
-        std::fs::set_permissions(&dump_env, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
+        std::fs::set_permissions(&dump_env, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
         let exec = TokioCommandExecutor::new(PodProfile::Small2Gb.budget());
         let mut extra = BTreeMap::new();
@@ -1593,8 +1628,7 @@ printf '{"ok":2}\n'
         let dir = tempfile::TempDir::new().expect("tempdir");
         let slow_bin = dir.path().join("slowtool");
         std::fs::write(&slow_bin, "#!/bin/sh\nsleep 10\n").expect("write slowtool");
-        std::fs::set_permissions(&slow_bin, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
+        std::fs::set_permissions(&slow_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
         let started = std::time::Instant::now();
         let ver = probe_binary_version(&slow_bin, Duration::from_millis(80)).await;

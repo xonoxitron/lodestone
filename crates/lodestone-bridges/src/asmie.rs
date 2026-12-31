@@ -472,10 +472,16 @@ mod tests {
             .args
             .windows(2)
             .any(|w| w[0] == "--model" && w[1] == model.display().to_string()));
-        assert_eq!(spec.args.first().map(String::as_str), Some(sidecar.to_string_lossy().as_ref()));
+        assert_eq!(
+            spec.args.first().map(String::as_str),
+            Some(sidecar.to_string_lossy().as_ref())
+        );
 
         let artifacts = bridge.detect_artifacts();
-        assert_eq!(artifacts.sidecar_script_path.as_deref(), Some(sidecar.as_path()));
+        assert_eq!(
+            artifacts.sidecar_script_path.as_deref(),
+            Some(sidecar.as_path())
+        );
         assert!(artifacts.shared_lib_path.is_some());
     }
 

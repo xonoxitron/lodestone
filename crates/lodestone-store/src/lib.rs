@@ -20,12 +20,11 @@ pub use models::{
     decode_seen_hashes_zblob, encode_seen_hashes_zblob, ArtifactSnapshot, AssetRecord,
     AssetSnapshot, AuditLogEntry, BanditShardContribution, BanditShardDelta, BanditStateRecord,
     CalibrationSample, ChaosProgramState, ChaosProgramSummary, HypothesisEdge,
-    JepaCheckpointRecord, LatentPrototype, LeaseReclaimStats, ScopeSnapshotRecord,
-    ScopeSwapResult, StackCwePrior, StageWatermark, StoreConfig, StoreMetrics, SyncCursorRecord,
-    WalCheckpointMode, WalCheckpointStats,
-    DEFAULT_BATCH_FLUSH_INTERVAL, DEFAULT_BATCH_MAX_OPS, DEFAULT_CHECKPOINT_INTERVAL,
-    DEFAULT_MAX_IN_FLIGHT_WRITES, DEFAULT_WAL_TRUNCATE_THRESHOLD_BYTES,
-    MAX_CHAOS_HASH_BLOB_UNCOMPRESSED_BYTES, MAX_QUERY_LIMIT,
+    JepaCheckpointRecord, LatentPrototype, LeaseReclaimStats, ScopeSnapshotRecord, ScopeSwapResult,
+    SearchHit, StackCwePrior, StageWatermark, StoreConfig, StoreMetrics, SyncCursorRecord,
+    WalCheckpointMode, WalCheckpointStats, DEFAULT_BATCH_FLUSH_INTERVAL, DEFAULT_BATCH_MAX_OPS,
+    DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAX_IN_FLIGHT_WRITES,
+    DEFAULT_WAL_TRUNCATE_THRESHOLD_BYTES, MAX_CHAOS_HASH_BLOB_UNCOMPRESSED_BYTES, MAX_QUERY_LIMIT,
 };
 pub use sync::{
     DeltaBundleExporter, DeltaBundleImporter, DeltaImportReport, SyncDeltaRecord,

@@ -1501,11 +1501,15 @@ mod tests {
         assert_eq!(parsed_ok[0].entry_type, CtEntryType::X509Entry);
         assert_eq!(parsed_ok[1].entry_type, CtEntryType::PrecertEntry);
         assert_eq!(parsed_ok[1].issuer_key_hash, Some([0x22_u8; 32]));
-        assert!(parsed_ok[0].dns_names.contains(&"api.acme.example".to_owned()));
+        assert!(parsed_ok[0]
+            .dns_names
+            .contains(&"api.acme.example".to_owned()));
 
         // Checked precert chain_fingerprints overflow + delta conversion + max_decompressed_bytes builder.
         let too_many_fps = vec![[0_u8; 32]; 2049];
-        assert!(try_encode_c2sp_precert_tile_leaf(1, [0; 32], &[], &[], &[], &too_many_fps).is_err());
+        assert!(
+            try_encode_c2sp_precert_tile_leaf(1, [0; 32], &[], &[], &[], &too_many_fps).is_err()
+        );
         let custom_mon = StaticCtMonitor::new("h1:acme", DomainSuffixTrie::new())
             .with_max_decompressed_bytes(1024);
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());

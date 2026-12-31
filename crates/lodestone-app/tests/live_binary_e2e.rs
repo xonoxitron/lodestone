@@ -122,7 +122,9 @@ fn live_binary_version_init_readonly_doctor_steer_gatekeeper_alerts_and_collisio
         );
         let doc_json: Value = serde_json::from_slice(&ro_doc.stdout).expect("doctor json");
         assert_eq!(doc_json["data_dir_writable"], Value::Bool(false));
-        let tools = doc_json["ecosystem"]["tools"].as_object().expect("tools map");
+        let tools = doc_json["ecosystem"]["tools"]
+            .as_object()
+            .expect("tools map");
         assert_eq!(tools.len(), 11, "must report exact 11 public siblings");
         assert!(!tools.contains_key("proofrig"));
         let diags = doc_json["ecosystem"]["diagnostics"]
@@ -229,22 +231,28 @@ fn live_binary_version_init_readonly_doctor_steer_gatekeeper_alerts_and_collisio
     assert!(steer_ok.status.success());
 
     let gk = Command::new(lodestone_bin())
-        .args(["--data-dir", data_dir.to_str().unwrap(), "--json", "gatekeeper"])
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "gatekeeper",
+        ])
         .output()
         .expect("gatekeeper");
     assert!(gk.status.success());
     let gk_json: Value = serde_json::from_slice(&gk.stdout).expect("gk json");
     assert!(
-        gk_json["telemetry"]["total_evaluated"].as_u64().unwrap_or(0) >= 1,
+        gk_json["telemetry"]["total_evaluated"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
         "gatekeeper total_evaluated must persist across CLI invocations"
     );
     assert_eq!(gk_json["receipt_chain_valid"], Value::Bool(true));
-    assert!(
-        !gk_json["recent_receipts"]
-            .as_array()
-            .expect("recent_receipts")
-            .is_empty()
-    );
+    assert!(!gk_json["recent_receipts"]
+        .as_array()
+        .expect("recent_receipts")
+        .is_empty());
 
     // 7. One-shot `alerts --json` emits ZERO false-positive "probing ... in background..." alerts (#267 #4).
     let alerts = Command::new(lodestone_bin())
@@ -257,10 +265,7 @@ fn live_binary_version_init_readonly_doctor_steer_gatekeeper_alerts_and_collisio
     assert!(
         !alert_items.iter().any(|a| {
             a["kind"].as_str() == Some("dependency_degraded")
-                && a["title"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("probing")
+                && a["title"].as_str().unwrap_or("").contains("probing")
         }),
         "one-shot alerts must not emit probing placeholder dependency_degraded alerts"
     );
@@ -302,12 +307,7 @@ fn live_binary_demo_yields_nonzero_chains_risk_and_min_cut() {
     let dir = tempdir().expect("tempdir");
     let out_dir = dir.path().join("demo-out");
     let demo = Command::new(lodestone_bin())
-        .args([
-            "--json",
-            "demo",
-            "--out-dir",
-            out_dir.to_str().unwrap(),
-        ])
+        .args(["--json", "demo", "--out-dir", out_dir.to_str().unwrap()])
         .output()
         .expect("run demo");
     assert!(
@@ -435,7 +435,10 @@ fn live_binary_ui_sigterm_exits_zero_and_removes_csrf_file() {
     while !csrf_path.is_file() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(csrf_path.is_file(), "ui-session.csrf must be created by live UI");
+    assert!(
+        csrf_path.is_file(),
+        "ui-session.csrf must be created by live UI"
+    );
 
     // Send SIGTERM via pinned `/bin/kill` (safe Rust, zero unsafe).
     let kill_bin = if std::path::Path::new("/bin/kill").is_file() {
@@ -467,7 +470,8 @@ fn live_binary_daemon_periodic_sync_window_and_clean_sigterm() {
     let dir = tempdir().expect("tempdir");
     let data_dir = dir.path().join("daemon-data");
     let cfg_path = dir.path().join("daemon.toml");
-    let mut cfg = lodestone_app::config::LodestoneConfig::for_profile(lodestone_core::PodProfile::Small2Gb);
+    let mut cfg =
+        lodestone_app::config::LodestoneConfig::for_profile(lodestone_core::PodProfile::Small2Gb);
     cfg.data_dir = data_dir.clone();
     cfg.scope.sync_interval_secs = 1;
     cfg.scope.enable_bounty_targets_data = false;
@@ -477,11 +481,7 @@ fn live_binary_daemon_periodic_sync_window_and_clean_sigterm() {
     std::fs::write(&cfg_path, cfg.to_toml_string().expect("toml")).expect("write cfg");
 
     let mut child = Command::new(lodestone_bin())
-        .args([
-            "--config",
-            cfg_path.to_str().unwrap(),
-            "daemon",
-        ])
+        .args(["--config", cfg_path.to_str().unwrap(), "daemon"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -507,4 +507,99 @@ fn live_binary_daemon_periodic_sync_window_and_clean_sigterm() {
         exit.success(),
         "lodestone daemon must exit 0 cleanly on SIGTERM (got {exit:?})"
     );
+}
+
+#[test]
+fn live_binary_trace_jsonl_keeps_stdout_pure_and_doctor_shows_optional_spa_engine() {
+    let dir = tempdir().expect("tempdir");
+    let data_dir = dir.path().join("trace-data");
+
+    // 1. `--trace-jsonl --json doctor`: stdout MUST be 100% pure JSON, stderr MUST contain valid JSONL traces.
+    let doc_out = Command::new(lodestone_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "--trace-jsonl",
+            "doctor",
+        ])
+        .output()
+        .expect("run doctor --trace-jsonl");
+    assert!(
+        doc_out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_json: Value =
+        serde_json::from_slice(&doc_out.stdout).expect("stdout must remain 100% pure JSON");
+    assert_eq!(
+        doc_json["recon_binaries"].as_object().unwrap().len(),
+        17,
+        "core recon_binaries count must stay 17/17"
+    );
+    assert_eq!(
+        doc_json["ecosystem"]["tools"].as_object().unwrap().len(),
+        11,
+        "core sibling count must stay 11/11"
+    );
+    assert!(doc_json["optional_adapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["name"] == "blood-browser"));
+
+    let stderr_str = String::from_utf8(doc_out.stderr).expect("utf8 stderr");
+    let trace_lines: Vec<Value> = stderr_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).expect("every stderr line must be valid JSONL"))
+        .collect();
+    assert!(
+        trace_lines
+            .iter()
+            .any(|e| e["event"] == "command_start" && e["command"] == "doctor"),
+        "stderr must emit command_start JSONL trace: {trace_lines:?}"
+    );
+    assert!(
+        trace_lines
+            .iter()
+            .any(|e| e["event"] == "command_end" && e["command"] == "doctor" && e["ok"] == true),
+        "stderr must emit command_end JSONL trace: {trace_lines:?}"
+    );
+
+    // 2. Human `lodestone doctor` prints the optional SPA engine line cleanly without altering 17/17 or 11/11.
+    let human_doc = Command::new(lodestone_bin())
+        .args(["--data-dir", data_dir.to_str().unwrap(), "doctor"])
+        .output()
+        .expect("run human doctor");
+    assert!(human_doc.status.success());
+    let human_stdout = String::from_utf8_lossy(&human_doc.stdout);
+    assert!(
+        human_stdout.contains("Optional SPA Engine") && human_stdout.contains("blood-browser"),
+        "human doctor must show Optional SPA Engine : blood-browser line, got:\n{human_stdout}"
+    );
+
+    // 3. `--trace-jsonl --json search` keeps stdout pure JSON and emits JSONL to stderr.
+    let search_out = Command::new(lodestone_bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--json",
+            "--trace-jsonl",
+            "search",
+            "graphql",
+        ])
+        .output()
+        .expect("run search --trace-jsonl");
+    assert!(search_out.status.success());
+    let search_json: Value =
+        serde_json::from_slice(&search_out.stdout).expect("search stdout must be pure JSON");
+    assert_eq!(search_json["query"], "graphql");
+    assert!(search_json["hits"].is_array());
+    let s_stderr = String::from_utf8_lossy(&search_out.stderr);
+    assert!(s_stderr.lines().any(|l| {
+        serde_json::from_str::<Value>(l).ok().is_some_and(|v| {
+            v["event"] == "command_end" && v["command"] == "search" && v["ok"] == true
+        })
+    }));
 }

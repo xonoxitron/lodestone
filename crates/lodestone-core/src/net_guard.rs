@@ -1895,19 +1895,21 @@ mod tests {
             Err(ScopeDenyReason::HardBlockedInfra { .. })
         ));
 
-        assert!(validate_scoped_url(
-            &v6_url,
-            &AllowPublicV6Scope,
-            ScopeAction::ActiveSafe,
-            false
-        )
-        .is_ok());
+        assert!(
+            validate_scoped_url(&v6_url, &AllowPublicV6Scope, ScopeAction::ActiveSafe, false)
+                .is_ok()
+        );
         assert!(matches!(
             validate_scoped_url(&v6_url, &DenyAllScope, ScopeAction::ActiveSafe, false),
             Err(ScopeDenyReason::NotInScope)
         ));
         assert!(matches!(
-            validate_scoped_url("https://[::1]/", &DenyAllScope, ScopeAction::ActiveSafe, false),
+            validate_scoped_url(
+                "https://[::1]/",
+                &DenyAllScope,
+                ScopeAction::ActiveSafe,
+                false
+            ),
             Err(ScopeDenyReason::HardBlockedInfra { .. })
         ));
         assert!(matches!(

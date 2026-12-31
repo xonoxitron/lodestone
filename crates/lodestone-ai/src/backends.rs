@@ -489,66 +489,65 @@ impl StructuredLlmBackend for AsmieCliBackend {
             .take()
             .ok_or_else(|| AiError::Transport("asmie-cli stderr pipe unavailable".into()))?;
 
-        let run_result = tokio::time::timeout(self.timeout, async {
-            let read_stdout = async {
-                let mut out = Vec::new();
-                let mut chunk = [0_u8; 4096];
-                loop {
-                    let n = stdout_pipe
-                        .read(&mut chunk)
-                        .await
-                        .map_err(|e| AiError::Transport(format!("asmie-cli stdout read: {e}")))?;
-                    if n == 0 {
-                        break;
+        let run_result =
+            tokio::time::timeout(self.timeout, async {
+                let read_stdout = async {
+                    let mut out = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    loop {
+                        let n = stdout_pipe.read(&mut chunk).await.map_err(|e| {
+                            AiError::Transport(format!("asmie-cli stdout read: {e}"))
+                        })?;
+                        if n == 0 {
+                            break;
+                        }
+                        if out.len().saturating_add(n) > MAX_BACKEND_OUTPUT_BYTES {
+                            return Err(AiError::SchemaViolation(
+                                "asmie-cli stdout exceeded 256 KiB cap".into(),
+                            ));
+                        }
+                        out.extend_from_slice(&chunk[..n]);
                     }
-                    if out.len().saturating_add(n) > MAX_BACKEND_OUTPUT_BYTES {
-                        return Err(AiError::SchemaViolation(
-                            "asmie-cli stdout exceeded 256 KiB cap".into(),
-                        ));
-                    }
-                    out.extend_from_slice(&chunk[..n]);
-                }
-                Ok::<Vec<u8>, AiError>(out)
-            };
+                    Ok::<Vec<u8>, AiError>(out)
+                };
 
-            let read_stderr = async {
-                let mut kept = Vec::new();
-                let mut total = 0_usize;
-                let mut chunk = [0_u8; 4096];
-                loop {
-                    let n = stderr_pipe
-                        .read(&mut chunk)
-                        .await
-                        .map_err(|e| AiError::Transport(format!("asmie-cli stderr read: {e}")))?;
-                    if n == 0 {
-                        break;
+                let read_stderr = async {
+                    let mut kept = Vec::new();
+                    let mut total = 0_usize;
+                    let mut chunk = [0_u8; 4096];
+                    loop {
+                        let n = stderr_pipe.read(&mut chunk).await.map_err(|e| {
+                            AiError::Transport(format!("asmie-cli stderr read: {e}"))
+                        })?;
+                        if n == 0 {
+                            break;
+                        }
+                        total = total.saturating_add(n);
+                        if total > MAX_BACKEND_STDERR_DRAIN_BYTES {
+                            return Err(AiError::Transport(
+                                "asmie-cli stderr exceeded 1 MiB cap".into(),
+                            ));
+                        }
+                        if kept.len() < MAX_BACKEND_STDERR_KEEP_BYTES {
+                            let take = (MAX_BACKEND_STDERR_KEEP_BYTES - kept.len()).min(n);
+                            kept.extend_from_slice(&chunk[..take]);
+                        }
                     }
-                    total = total.saturating_add(n);
-                    if total > MAX_BACKEND_STDERR_DRAIN_BYTES {
-                        return Err(AiError::Transport(
-                            "asmie-cli stderr exceeded 1 MiB cap".into(),
-                        ));
-                    }
-                    if kept.len() < MAX_BACKEND_STDERR_KEEP_BYTES {
-                        let take = (MAX_BACKEND_STDERR_KEEP_BYTES - kept.len()).min(n);
-                        kept.extend_from_slice(&chunk[..take]);
-                    }
-                }
-                Ok::<Vec<u8>, AiError>(kept)
-            };
+                    Ok::<Vec<u8>, AiError>(kept)
+                };
 
-            let (stdout_bytes, stderr_bytes) = tokio::try_join!(read_stdout, read_stderr)?;
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| AiError::Transport(format!("asmie-cli wait failed: {e}")))?;
-            Ok::<(Vec<u8>, Vec<u8>, std::process::ExitStatus), AiError>((
-                stdout_bytes,
-                stderr_bytes,
-                status,
-            ))
-        })
-        .await;
+                let (stdout_bytes, stderr_bytes) = tokio::try_join!(read_stdout, read_stderr)?;
+                let status = child
+                    .wait()
+                    .await
+                    .map_err(|e| AiError::Transport(format!("asmie-cli wait failed: {e}")))?;
+                Ok::<(Vec<u8>, Vec<u8>, std::process::ExitStatus), AiError>((
+                    stdout_bytes,
+                    stderr_bytes,
+                    status,
+                ))
+            })
+            .await;
 
         let (stdout_bytes, stderr_bytes, status) = match run_result {
             Ok(Ok(tuple)) => tuple,
@@ -737,12 +736,13 @@ fn normalize_allowed_remote_host(raw: &str) -> Result<String, AiError> {
         .trim_end_matches('.')
         .to_ascii_lowercase();
     if norm.is_empty()
-        || norm
-            .bytes()
-            .any(|b| !b.is_ascii() || b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@'))
+        || norm.bytes().any(|b| {
+            !b.is_ascii() || b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@')
+        })
     {
         return Err(AiError::BackendUnavailable(
-            "allowed_remote_host is empty or contains invalid characters after normalization".into(),
+            "allowed_remote_host is empty or contains invalid characters after normalization"
+                .into(),
         ));
     }
     Ok(norm)
@@ -767,13 +767,18 @@ impl OpenAiCompatBackend {
                 )
             })?;
             let host = normalize_allowed_remote_host(raw_host)?;
-            build_feed_http_client([host], cfg.timeout, "lodestone-ai/0.1", false)
-                .map_err(|e| AiError::BackendUnavailable(e.to_string()))?
+            build_feed_http_client(
+                [host],
+                cfg.timeout,
+                concat!("lodestone-ai/", env!("CARGO_PKG_VERSION")),
+                false,
+            )
+            .map_err(|e| AiError::BackendUnavailable(e.to_string()))?
         } else {
             build_feed_http_client(
                 ["127.0.0.1", "localhost", "::1"],
                 cfg.timeout,
-                "lodestone-ai/0.1",
+                concat!("lodestone-ai/", env!("CARGO_PKG_VERSION")),
                 true,
             )
             .map_err(|e| AiError::BackendUnavailable(e.to_string()))?
@@ -843,9 +848,8 @@ impl StructuredLlmBackend for OpenAiCompatBackend {
         max_tokens: u32,
     ) -> Result<LlmRawResponse, AiError> {
         let t0 = Instant::now();
-        let raw_system = format!(
-            "{system_prompt}\nRespond strictly with JSON matching schema:\n{schema_json}"
-        );
+        let raw_system =
+            format!("{system_prompt}\nRespond strictly with JSON matching schema:\n{schema_json}");
         let (safe_system, _) = self.redactor.redact_str(&raw_system);
         let (safe_user, _) = self.redactor.redact_str(fenced_untrusted);
         let body = serde_json::json!({
@@ -1689,8 +1693,14 @@ mod tests {
             .as_ref()
             .expect("captured request")
             .to_string();
-        assert!(!sent_str.contains(&synth_aws), "system secret leaked: {sent_str}");
-        assert!(!sent_str.contains(&synth_ghp), "user secret leaked: {sent_str}");
+        assert!(
+            !sent_str.contains(&synth_aws),
+            "system secret leaked: {sent_str}"
+        );
+        assert!(
+            !sent_str.contains(&synth_ghp),
+            "user secret leaked: {sent_str}"
+        );
         server.abort();
 
         // #268: <think> stripping & strip_fenced_untrusted_blocks edge cases.
@@ -1773,11 +1783,13 @@ mod tests {
 
         let mock_bin = dir.path().join("mock-cli");
         std::fs::write(&mock_bin, b"#!/bin/sh\nexit 0\n").expect("write bin");
-        assert!(AsmieCliBackend::validate_paths(&mock_bin, &dir.path().join("missing.asmie")).is_err());
+        assert!(
+            AsmieCliBackend::validate_paths(&mock_bin, &dir.path().join("missing.asmie")).is_err()
+        );
         assert!(AsmieCliBackend::validate_paths(&mock_bin, dir.path()).is_err());
 
-        let asmie = AsmieCliBackend::new(&mock_bin, &real_model, Duration::from_secs(2), 1)
-            .expect("asmie");
+        let asmie =
+            AsmieCliBackend::new(&mock_bin, &real_model, Duration::from_secs(2), 1).expect("asmie");
         assert_eq!(asmie.tier(), AiTier::Tier2MicroSlm);
         assert_eq!(asmie.backend_name(), "asmie_cli");
         assert!(asmie.is_available());
@@ -1862,7 +1874,9 @@ mod tests {
             "#!/bin/sh\nif env | grep -q '^CARGO_'; then echo 'LEAKED_ENV' >&2; exit 9; fi\nif printf '%s' \"$*\" | grep -q 'IOSFODNN7EXAMPLE'; then echo 'LEAKED_SECRET' >&2; exit 10; fi\nprintf '%s\\n' '{\"text\":\"{\\\"verdict\\\":\\\"needs_recheck\\\",\\\"evidence_gaps\\\":[],\\\"confidence\\\":0.5}\"}'\n",
         )
         .expect("write env check cli");
-        let mut p4 = std::fs::metadata(&env_check_cli).expect("meta").permissions();
+        let mut p4 = std::fs::metadata(&env_check_cli)
+            .expect("meta")
+            .permissions();
         p4.set_mode(0o755);
         std::fs::set_permissions(&env_check_cli, p4).expect("chmod");
         let env_backend =

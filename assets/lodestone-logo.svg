@@ -141,7 +141,7 @@
     <rect x="210" y="112" width="516" height="2.8" rx="1.4" fill="url(#logoRule)"/>
 
     <text x="210" y="140" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="14.0" font-weight="500" fill="#B4C4D8">Autonomous pentesting, bug bounty valuation &amp; CVD framework.</text>
-    <text x="210" y="160" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="600" fill="#7D93AE">#![forbid(unsafe_code)]  ·  7.71 MiB Pod Peak  ·  6 SOTA Engines  ·  24-Tool MCP</text>
+    <text x="210" y="160" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="600" fill="#7D93AE">#![forbid(unsafe_code)]  ·  7.71 MiB Pod Peak  ·  6 SOTA Engines  ·  27-Tool MCP</text>
   </g>
 
   <rect x="1" y="1" width="758" height="178" rx="16" fill="none" stroke="#334E73" stroke-width="1.6"/>

@@ -624,6 +624,23 @@ pub struct StoreMetrics {
     pub read_pool_size: usize,
 }
 
+/// BM25-ranked full-text search hit returned by [`crate::LodestoneStore::search_fts`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    /// Indexed entity category (`"program"`, `"asset"`, `"finding"`, or `"hypothesis"`).
+    pub entity_kind: String,
+    /// Primary identifier of the matched entity (`program_id`, `asset_id`, `finding_key`, or `hypothesis_id`).
+    pub entity_id: String,
+    /// Owning program identifier.
+    pub program_id: String,
+    /// Secret-scrubbed display title.
+    pub title: String,
+    /// Secret-scrubbed FTS5 match snippet.
+    pub snippet: String,
+    /// Non-negative BM25 relevance score derived from SQLite FTS5 `-bm25()` (higher = more relevant).
+    pub bm25_score: f64,
+}
+
 /// Encodes a slice of 64-bit FQDN BLAKE3 prefixes into a canonical gzip-compressed
 /// sorted & deduplicated little-endian byte blob (`chaos_program_state.seen_hashes_zblob`).
 ///

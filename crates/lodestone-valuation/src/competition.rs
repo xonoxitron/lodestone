@@ -1365,8 +1365,7 @@ fn solve_remaining_half_life_hours(
 
     let delta_h = |tau0: f64, tau1: f64, dy0: f64, dy1: f64| -> f64 {
         let base = mu * (dy1 - dy0).max(0.0);
-        let burst =
-            e_now * integrate_hawkes_burst_unit_tau(a, tau0, tau1, a, beta_c, k_c, theta_c);
+        let burst = e_now * integrate_hawkes_burst_unit_tau(a, tau0, tau1, a, beta_c, k_c, theta_c);
         sanitize_nonneg(base + burst, 0.0)
     };
 
@@ -2094,11 +2093,10 @@ mod tests {
             serde_json::from_str(&raw_engine_json).expect("deser CompetitionEngine");
         assert_eq!(eng.tracked_program_count(), 1);
         assert!(eng.config().is_subcritical());
-        assert!(
-            eng.program_state("p1")
-                .map(|s| s.recursive_excitation <= MAX_HAWKES_EXCITATION)
-                .unwrap_or(false)
-        );
+        assert!(eng
+            .program_state("p1")
+            .map(|s| s.recursive_excitation <= MAX_HAWKES_EXCITATION)
+            .unwrap_or(false));
     }
 
     #[test]
@@ -2132,10 +2130,7 @@ mod tests {
         let mut eng = CompetitionEngine::default();
         eng.record_crowd_event("   ", CrowdEventKind::BountyUpgrade, 100);
         assert_eq!(eng.tracked_program_count(), 0);
-        assert_eq!(
-            eng.program_state("missing"),
-            None
-        );
+        assert_eq!(eng.program_state("missing"), None);
         let st_empty = HawkesProgramState::new("quiet");
         assert_eq!(st_empty.decayed_sum_at(10_000, 0.08), 0.0);
         assert_eq!(

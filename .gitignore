@@ -8,7 +8,10 @@
 *.sqlite-shm
 .env
 *.local.toml
+/lodestone.toml
+/lodestone-data/
 *.key
 *.pem
+/lodestone-out/
 lodestone-out/
 /tmp/

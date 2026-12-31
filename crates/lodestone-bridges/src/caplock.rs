@@ -11,6 +11,7 @@
 //! - Upstream LLM API keys are injected strictly via child env (`CAPLOCK_LLM_API_KEY`),
 //!   never on CLI argv.
 
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,9 +22,47 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::runner::{
-    extract_version_line, is_executable_file, parse_json_stdout, validate_cli_arg,
-    validate_cli_path, BridgeCommandRunner, BridgeInvocation, TokioBridgeRunner,
+    extract_version_line, is_executable_file, parse_json_stdout,
+    parse_json_stdout_allowing_exit_one, validate_cli_arg, validate_cli_path, BridgeCommandRunner,
+    BridgeInvocation, TokioBridgeRunner,
 };
+
+/// Maximum `caplock.toml` bytes inspected when checking `[upstreams]` in [`CaplockBridge::build_wrap_spec`].
+const MAX_POLICY_INSPECT_BYTES: u64 = 256 * 1024;
+
+/// Inspects an existing regular `caplock.toml` file (bounded to `256 KiB`) to check whether its
+/// `[upstreams]` table configures at least one upstream (`mcp_upstream`, `llm_upstream`,
+/// `api_upstream`, or non-empty `mcp_routes`).
+///
+/// Returns `None` if the file does not exist, is not a regular file, or cannot be read/parsed.
+fn policy_file_has_configured_upstream(policy_path: &Path) -> Option<bool> {
+    let meta = std::fs::metadata(policy_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(policy_path).ok()?;
+    let mut raw = String::new();
+    file.take(MAX_POLICY_INSPECT_BYTES)
+        .read_to_string(&mut raw)
+        .ok()?;
+    let doc: toml::Value = toml::from_str(&raw).ok()?;
+    let Some(upstreams) = doc.get("upstreams").and_then(toml::Value::as_table) else {
+        return Some(false);
+    };
+    let has_scalar = ["mcp_upstream", "llm_upstream", "api_upstream"]
+        .iter()
+        .any(|key| {
+            upstreams
+                .get(*key)
+                .and_then(toml::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        });
+    let has_routes = upstreams
+        .get("mcp_routes")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|t| !t.is_empty());
+    Some(has_scalar || has_routes)
+}
 
 /// Default loopback listen address for `caplock wrap` inside LODESTONE (`#14 §1`: avoids
 /// `boresight :8787`).
@@ -181,9 +220,18 @@ impl CaplockBridge {
 
     /// Builds a validated `caplock wrap` supervisor invocation (`127.0.0.1:8788` default).
     ///
+    /// Note: `caplock 0.5.0` exits `rc=1` unless at least one of `--upstream`, `--llm-upstream`,
+    /// or `--policy` with `[upstreams].{mcp_upstream,llm_upstream,api_upstream}` is configured.
+    /// If `policy_path` points to an existing readable `caplock.toml` lacking configured
+    /// `[upstreams]` and neither `--upstream` nor `--llm-upstream` is supplied, this method fails
+    /// closed with [`BridgeError::InvalidInput`]. When no policy file can be inspected yet and no
+    /// CLI upstream flags are given, it emits a clear warning so callers notice before launch.
+    ///
     /// # Errors
-    /// Returns [`BridgeError::InvalidInput`] if `listen_addr` is not a valid socket address or
-    /// binds a non-loopback IP without `allow_non_loopback == true`.
+    /// Returns [`BridgeError::InvalidInput`] if `listen_addr` is not a valid socket address,
+    /// binds a non-loopback IP without `allow_non_loopback == true`, contains invalid CLI args or
+    /// `spend_cap_usd`, or references an existing policy file that lacks any configured upstream
+    /// while `--upstream` and `--llm-upstream` are both omitted.
     pub fn build_wrap_spec(
         &self,
         config: &CaplockWrapConfig,
@@ -248,12 +296,60 @@ impl CaplockBridge {
             args.push(clamped.to_string());
         }
 
+        // Validate / warn clearly when neither CLI upstream flag nor policy `[upstreams]`
+        // provides an upstream (`caplock 0.5.0` exits `rc=1` without one).
+        if config.upstream.is_none() && config.llm_upstream.is_none() {
+            if let Some(policy) = &config.policy_path {
+                match policy_file_has_configured_upstream(policy) {
+                    Some(true) => {}
+                    Some(false) => {
+                        return Err(BridgeError::InvalidInput(format!(
+                            "caplock wrap policy `{}` defines no [upstreams] target (mcp_upstream/llm_upstream/api_upstream/mcp_routes) and neither --upstream nor --llm-upstream was provided",
+                            policy.display()
+                        )));
+                    }
+                    None => {
+                        tracing::warn!(
+                            policy_path = %policy.display(),
+                            listen_addr = %config.listen_addr,
+                            "caplock wrap built without --upstream or --llm-upstream; ensure policy [upstreams] defines at least one upstream or caplock will exit rc=1"
+                        );
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    listen_addr = %config.listen_addr,
+                    "caplock wrap built without --upstream, --llm-upstream, or --policy [upstreams]; caplock 0.5.0 requires at least one upstream to stay running"
+                );
+            }
+        }
+
         let mut inv = BridgeInvocation::new(&self.binary_path, args);
         if let Some(secret) = &config.llm_api_key_env_value {
             // Strictly env-only: never place secrets in argv!
             inv = inv.with_env("CAPLOCK_LLM_API_KEY", secret.as_str());
         }
         Ok(inv)
+    }
+
+    /// Strict pre-flight check verifying that `config` supplies at least one upstream via
+    /// `--upstream`, `--llm-upstream`, or an existing `--policy` TOML defining `[upstreams]`.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] if no upstream is configured.
+    pub fn validate_wrap_upstreams(config: &CaplockWrapConfig) -> Result<(), BridgeError> {
+        if config.upstream.is_some() || config.llm_upstream.is_some() {
+            return Ok(());
+        }
+        if let Some(policy) = &config.policy_path {
+            if policy_file_has_configured_upstream(policy) == Some(true) {
+                return Ok(());
+            }
+        }
+        Err(BridgeError::InvalidInput(
+            "caplock wrap requires at least one of --upstream, --llm-upstream, or --policy with [upstreams] (mcp_upstream/llm_upstream/api_upstream/mcp_routes)"
+                .to_string(),
+        ))
     }
 
     /// Runs `caplock policy validate --json --no-color -- <policy_path>`.
@@ -299,9 +395,13 @@ impl CaplockBridge {
 
     /// Verifies an `ActionReceipt/v1` NDJSON ledger offline via `caplock receipt verify`.
     ///
+    /// Accepts both `exit_code == 0` (valid ledger) and `exit_code == 1` (verification failure
+    /// emitting structured `{"valid":false,"failure":...}` JSON on stdout) when stdout is valid
+    /// non-truncated JSON.
+    ///
     /// # Errors
-    /// Returns [`BridgeError`] on invalid arguments, spawn failure, non-zero verification exit,
-    /// or invalid JSON.
+    /// Returns [`BridgeError`] on invalid arguments, spawn failure, unexpected exit code,
+    /// truncated stdout, or invalid JSON.
     pub async fn receipt_verify(
         &self,
         receipt_log: &Path,
@@ -327,7 +427,7 @@ impl CaplockBridge {
         args.push(receipt_log.display().to_string());
         let inv = BridgeInvocation::new(&self.binary_path, args);
         let out = self.runner.run(&inv).await?;
-        parse_json_stdout(&out, self.tool_id())
+        parse_json_stdout_allowing_exit_one(&out, self.tool_id())
     }
 
     /// Audits an MCP client configuration file offline via `caplock audit-mcp`.

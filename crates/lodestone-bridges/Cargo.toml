@@ -1,6 +1,6 @@
 [package]
 name = "lodestone-bridges"
-description = "Feature-detected and mockable adapters for all 12 sibling security suite tools including Boresight 2M Chaos seeder"
+description = "Feature-detected and mockable adapters for all 11 public sibling security suite tools including Boresight 2M Chaos seeder"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

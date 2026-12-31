@@ -18,6 +18,127 @@ use crate::hypothesis::{Hypothesis, OracleProofReceipt, ProbeAction};
 use crate::ifc::Trusted;
 use crate::net_guard::ScopeEvaluator;
 
+/// Explicit tri-state provenance wrapper for optional intelligence priors (e.g. EPSS, KEV,
+/// prior-art overlap, coverage) so missing measurements NEVER silently coerce to `0.0` or `false`
+/// (`#400` §4 Rank 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TelemetryValue<T> {
+    /// Measurement was explicitly observed from `source` at `fetched_at_unix`.
+    Present {
+        /// Originating corpus, feed, or tool identifier (e.g. `"first_epss_v3"`, `"cisa_kev"`).
+        source: String,
+        /// UNIX timestamp (seconds) when the measurement was fetched or observed.
+        fetched_at_unix: i64,
+        /// Observed telemetry value.
+        value: T,
+    },
+    /// Measurement was unavailable, skipped, or omitted for an explicit reason.
+    Absent {
+        /// Machine- and operator-readable explanation for why this value is absent.
+        reason: String,
+    },
+}
+
+impl<T> TelemetryValue<T> {
+    /// Constructs a [`Self::Present`] measurement with provenance.
+    #[must_use]
+    pub fn present(source: impl Into<String>, fetched_at_unix: i64, value: T) -> Self {
+        Self::Present {
+            source: source.into(),
+            fetched_at_unix,
+            value,
+        }
+    }
+
+    /// Constructs an [`Self::Absent`] measurement with an explicit reason.
+    #[must_use]
+    pub fn absent(reason: impl Into<String>) -> Self {
+        Self::Absent {
+            reason: reason.into(),
+        }
+    }
+
+    /// Returns `Some(&value)` if [`Self::Present`], or `None` if [`Self::Absent`].
+    #[must_use]
+    pub const fn value(&self) -> Option<&T> {
+        match self {
+            Self::Present { value, .. } => Some(value),
+            Self::Absent { .. } => None,
+        }
+    }
+
+    /// Consumes `self` and returns `Some(value)` if [`Self::Present`].
+    #[must_use]
+    pub fn into_value(self) -> Option<T> {
+        match self {
+            Self::Present { value, .. } => Some(value),
+            Self::Absent { .. } => None,
+        }
+    }
+
+    /// Returns `true` iff this telemetry field is [`Self::Present`].
+    #[must_use]
+    pub const fn is_present(&self) -> bool {
+        matches!(self, Self::Present { .. })
+    }
+
+    /// Returns `true` iff this telemetry field is [`Self::Absent`].
+    #[must_use]
+    pub const fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent { .. })
+    }
+
+    /// Returns the explicit absence reason when [`Self::Absent`], or `None` when present.
+    #[must_use]
+    pub fn absent_reason(&self) -> Option<&str> {
+        match self {
+            Self::Present { .. } => None,
+            Self::Absent { reason } => Some(reason.as_str()),
+        }
+    }
+
+    /// Returns the originating provenance `source` when [`Self::Present`].
+    #[must_use]
+    pub fn source(&self) -> Option<&str> {
+        match self {
+            Self::Present { source, .. } => Some(source.as_str()),
+            Self::Absent { .. } => None,
+        }
+    }
+
+    /// Returns the fetch timestamp when [`Self::Present`].
+    #[must_use]
+    pub const fn fetched_at_unix(&self) -> Option<i64> {
+        match self {
+            Self::Present {
+                fetched_at_unix, ..
+            } => Some(*fetched_at_unix),
+            Self::Absent { .. } => None,
+        }
+    }
+
+    /// Maps the inner value of [`Self::Present`] while preserving provenance or absence reason.
+    #[must_use]
+    pub fn map<U, F>(self, f: F) -> TelemetryValue<U>
+    where
+        F: FnOnce(T) -> U,
+    {
+        match self {
+            Self::Present {
+                source,
+                fetched_at_unix,
+                value,
+            } => TelemetryValue::Present {
+                source,
+                fetched_at_unix,
+                value: f(value),
+            },
+            Self::Absent { reason } => TelemetryValue::Absent { reason },
+        }
+    }
+}
+
 /// Supported bug bounty & VDP platforms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,6 +255,18 @@ pub struct ProgramPolicy {
     pub test_account_policy: Option<String>,
     /// Source policy URL.
     pub source_policy_url: Option<String>,
+    /// Optional platform-reported average time to first program response in hours
+    /// (e.g. HackerOne `average_time_to_first_program_response`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average_time_to_first_response_hours: Option<f64>,
+    /// Optional platform-reported average time to bounty awarded in hours
+    /// (e.g. HackerOne `average_time_to_bounty_awarded`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average_time_to_bounty_hours: Option<f64>,
+    /// Optional platform-reported response efficiency percentage (`0.0..=100.0`,
+    /// e.g. HackerOne `response_efficiency_percentage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_efficiency_percentage: Option<f64>,
 }
 
 impl Default for ProgramPolicy {
@@ -151,6 +284,9 @@ impl Default for ProgramPolicy {
             ],
             test_account_policy: None,
             source_policy_url: None,
+            average_time_to_first_response_hours: None,
+            average_time_to_bounty_hours: None,
+            response_efficiency_percentage: None,
         }
     }
 }
@@ -2019,12 +2155,21 @@ mod tests {
         let synthetic_key = ["pdcp", "live", "secret", "99887766"].join("_");
         let proxy_tok = ["proxy", "256bit", "tok", "deadbeef99"].join("_");
         let proxy_arg = format!("http://lodestone:{proxy_tok}@127.0.0.1:45555/");
-        let hdr_arg = format!("Authorization: Bearer {}", ["tok", "argv", "secret99"].join("_"));
+        let hdr_arg = format!(
+            "Authorization: Bearer {}",
+            ["tok", "argv", "secret99"].join("_")
+        );
         env.insert("PDCP_API_KEY".to_owned(), synthetic_key.clone());
         env.insert("GOMEMLIMIT".to_owned(), "256MiB".to_owned());
         let spec = CommandSpec {
             program: PathBuf::from("httpx"),
-            args: vec!["-silent".into(), "-proxy".into(), proxy_arg.clone(), "-H".into(), hdr_arg],
+            args: vec![
+                "-silent".into(),
+                "-proxy".into(),
+                proxy_arg.clone(),
+                "-H".into(),
+                hdr_arg,
+            ],
             env,
             timeout_secs: 60,
             max_stdout_line_bytes: 1024 * 1024,
@@ -2071,5 +2216,48 @@ mod tests {
         assert!(ctx_dbg.contains("[REDACTED]"));
         assert!(!ctx_dbg.contains(&proxy_tok));
         drop(ctx);
+    }
+
+    #[test]
+    fn telemetry_value_tri_state_preserves_provenance_and_never_coerces_absent() {
+        let epss: TelemetryValue<f64> =
+            TelemetryValue::present("first_epss_v3", 1_767_000_000, 0.87);
+        assert!(epss.is_present());
+        assert!(!epss.is_absent());
+        assert_eq!(epss.value(), Some(&0.87));
+        assert_eq!(epss.source(), Some("first_epss_v3"));
+        assert_eq!(epss.fetched_at_unix(), Some(1_767_000_000));
+        assert_eq!(epss.absent_reason(), None);
+
+        let present_json = serde_json::to_string(&epss).expect("ser present");
+        assert!(present_json.contains(r#""state":"present""#));
+        assert!(present_json.contains(r#""source":"first_epss_v3""#));
+        let rt_present: TelemetryValue<f64> =
+            serde_json::from_str(&present_json).expect("deser present");
+        assert_eq!(rt_present, epss);
+
+        let mapped = epss.map(|v| (v * 100.0).round() as u32);
+        assert_eq!(mapped.into_value(), Some(87));
+
+        let missing_kev: TelemetryValue<bool> = TelemetryValue::absent("offline_no_kev_feed");
+        assert!(!missing_kev.is_present());
+        assert!(missing_kev.is_absent());
+        assert_eq!(missing_kev.value(), None);
+        assert_eq!(missing_kev.source(), None);
+        assert_eq!(missing_kev.fetched_at_unix(), None);
+        assert_eq!(missing_kev.absent_reason(), Some("offline_no_kev_feed"));
+
+        let absent_json = serde_json::to_string(&missing_kev).expect("ser absent");
+        assert_eq!(
+            absent_json,
+            r#"{"state":"absent","reason":"offline_no_kev_feed"}"#
+        );
+        let rt_absent: TelemetryValue<bool> =
+            serde_json::from_str(&absent_json).expect("deser absent");
+        assert_eq!(rt_absent, missing_kev);
+        assert_eq!(
+            missing_kev.map(|b| !b).absent_reason(),
+            Some("offline_no_kev_feed")
+        );
     }
 }

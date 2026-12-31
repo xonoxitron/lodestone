@@ -1711,7 +1711,11 @@ impl CollisionAvoidanceEngine {
         let mut cand_rc_total_idf = 0.0_f64;
         for tok in &cand_rc_tokens {
             if let Some(&id) = self.rc_intern.get(tok) {
-                let ln_df = self.rc_ln_df_plus_1.get(id as usize).copied().unwrap_or(0.0);
+                let ln_df = self
+                    .rc_ln_df_plus_1
+                    .get(id as usize)
+                    .copied()
+                    .unwrap_or(0.0);
                 let raw_idf = idf_c - ln_df;
                 let w = if raw_idf.is_finite() && raw_idf > 0.0 {
                     raw_idf
@@ -2623,7 +2627,11 @@ impl CollisionAvoidanceEngine {
 
         let mut rec_total_idf = 0.0_f64;
         for &tid in rec_ids {
-            let ln_df = self.rc_ln_df_plus_1.get(tid as usize).copied().unwrap_or(0.0);
+            let ln_df = self
+                .rc_ln_df_plus_1
+                .get(tid as usize)
+                .copied()
+                .unwrap_or(0.0);
             let raw_idf = idf_c - ln_df;
             rec_total_idf += if raw_idf.is_finite() && raw_idf > 0.0 {
                 raw_idf
@@ -3200,7 +3208,12 @@ fn cmp_top_entry(
 ) -> std::cmp::Ordering {
     b.similarity_score
         .total_cmp(&a.similarity_score)
-        .then_with(|| cold[a.slot].record.report_id.cmp(&cold[b.slot].record.report_id))
+        .then_with(|| {
+            cold[a.slot]
+                .record
+                .report_id
+                .cmp(&cold[b.slot].record.report_id)
+        })
         .then_with(|| cold[a.slot].record.source.cmp(&cold[b.slot].record.source))
 }
 
@@ -5703,7 +5716,10 @@ mod tests {
             graph_node_id: None,
         };
         let orig_assessment = engine.assess_collision(&orig);
-        assert_eq!(orig_assessment.verdict, CollisionVerdict::HighCollisionDuplicate);
+        assert_eq!(
+            orig_assessment.verdict,
+            CollisionVerdict::HighCollisionDuplicate
+        );
 
         // Adversarial cosmetic duplicate omitting `target_cwe: None` with reworded title on the
         // EXACT same component + normalized endpoint.
@@ -5778,7 +5794,10 @@ mod tests {
         };
         let a_evicted = engine.assess_collision(&evicted_cand);
         assert_eq!(a_evicted.corpus_size_scanned, 5);
-        assert!(a_evicted.top_matches.iter().all(|m| m.report_id != "h1:0000"));
+        assert!(a_evicted
+            .top_matches
+            .iter()
+            .all(|m| m.report_id != "h1:0000"));
 
         let live_cand = CollisionCandidate {
             candidate_id: "c-live".into(),
@@ -5970,10 +5989,7 @@ mod tests {
             normalize_endpoint_template("HTTP://bad host/api/v2/orders/999"),
             "/api/v2/orders/{param}"
         );
-        assert_eq!(
-            normalize_endpoint_template("HtTpS://api.{env}.test"),
-            "/"
-        );
+        assert_eq!(normalize_endpoint_template("HtTpS://api.{env}.test"), "/");
         assert_eq!(
             normalize_endpoint_template("€€€malformed/path/123"),
             "/€€€malformed/path/{param}"

@@ -1,11 +1,11 @@
 //! Idempotent SQLite WAL schema migrations and pod-profile-scaled PRAGMA configuration.
 
-use lodestone_core::{now_unix_secs, PodProfile, StoreError};
-use rusqlite::{Connection, OpenFlags};
+use lodestone_core::{now_unix_secs, PodProfile, SecretRedactor, StoreError};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 
 /// Current schema migration version applied by [`run_migrations`].
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 /// SQLite busy timeout in milliseconds configured on writer and reader connections.
 pub const SQLITE_BUSY_TIMEOUT_MS: i64 = 15_000;
@@ -531,6 +531,249 @@ DROP INDEX IF EXISTS idx_assets_program_active_dist_id;
 DROP INDEX IF EXISTS idx_assets_program_dist_id;
 "#;
 
+/// Idempotent v5 DDL creating the zero-dep SQLite FTS5 full-text search index over
+/// secret-scrubbed programs, assets, findings, and hypotheses (`#400` §4 Rank 4) plus an
+/// `O(log N)` `(entity_kind, entity_id) -> fts_rowid` mapping table for fast upserts.
+const SCHEMA_V5_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS lodestone_search_fts_map (
+    entity_kind TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    fts_rowid INTEGER NOT NULL,
+    PRIMARY KEY (entity_kind, entity_id)
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS lodestone_search_fts USING fts5(
+    entity_kind UNINDEXED,
+    entity_id UNINDEXED,
+    program_id UNINDEXED,
+    title,
+    body,
+    tokenize = 'porter unicode61'
+);
+"#;
+
+const MAX_FTS_TITLE_BYTES: usize = 512;
+const MAX_FTS_BODY_BYTES: usize = 8_192;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Secret-scrubs and upserts a single entity into `lodestone_search_fts` using the `O(log N)`
+/// `lodestone_search_fts_map` rowid index so zero unredacted secrets ever enter FTS5 and bulk
+/// upserts never degrade to `O(N^2)`.
+///
+/// # Errors
+/// Returns [`StoreError::Sqlite`] if any SQLite statement fails.
+pub(crate) fn upsert_fts_document(
+    conn: &Connection,
+    entity_kind: &str,
+    entity_id: &str,
+    program_id: &str,
+    raw_title: &str,
+    raw_body: &str,
+) -> Result<(), StoreError> {
+    let redactor = SecretRedactor::new();
+    let title_scrubbed = redactor.scrub(raw_title);
+    let body_scrubbed = redactor.scrub(raw_body);
+    let title = truncate_utf8_bytes(&title_scrubbed, MAX_FTS_TITLE_BYTES);
+    let body = truncate_utf8_bytes(&body_scrubbed, MAX_FTS_BODY_BYTES);
+
+    let prev_rowid: Option<i64> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT fts_rowid FROM lodestone_search_fts_map \
+                 WHERE entity_kind = ?1 AND entity_id = ?2",
+            )
+            .map_err(|e| StoreError::Sqlite(format!("fts map lookup failed: {e}")))?;
+        stmt.query_row(params![entity_kind, entity_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| StoreError::Sqlite(format!("fts map query failed: {e}")))?
+    };
+
+    if let Some(old_rowid) = prev_rowid {
+        let mut del_stmt = conn
+            .prepare_cached("DELETE FROM lodestone_search_fts WHERE rowid = ?1")
+            .map_err(|e| StoreError::Sqlite(format!("fts delete prepare failed: {e}")))?;
+        del_stmt
+            .execute(params![old_rowid])
+            .map_err(|e| StoreError::Sqlite(format!("fts delete execute failed: {e}")))?;
+    }
+
+    {
+        let mut ins_stmt = conn
+            .prepare_cached(
+                "INSERT INTO lodestone_search_fts \
+                 (entity_kind, entity_id, program_id, title, body) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(|e| StoreError::Sqlite(format!("fts insert prepare failed: {e}")))?;
+        ins_stmt
+            .execute(params![entity_kind, entity_id, program_id, title, body])
+            .map_err(|e| StoreError::Sqlite(format!("fts insert execute failed: {e}")))?;
+    }
+    let new_rowid = conn.last_insert_rowid();
+
+    let mut map_stmt = conn
+        .prepare_cached(
+            "INSERT INTO lodestone_search_fts_map (entity_kind, entity_id, fts_rowid) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT(entity_kind, entity_id) DO UPDATE SET fts_rowid = excluded.fts_rowid",
+        )
+        .map_err(|e| StoreError::Sqlite(format!("fts map upsert prepare failed: {e}")))?;
+    map_stmt
+        .execute(params![entity_kind, entity_id, new_rowid])
+        .map_err(|e| StoreError::Sqlite(format!("fts map upsert execute failed: {e}")))?;
+    Ok(())
+}
+
+fn backfill_fts_from_existing_tables(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("DELETE FROM lodestone_search_fts; DELETE FROM lodestone_search_fts_map;")
+        .map_err(|e| StoreError::Sqlite(format!("fts backfill reset failed: {e}")))?;
+
+    // 1. Backfill `programs`.
+    let prog_rows: Vec<(String, String, String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT program_id, platform, name, url FROM programs")
+            .map_err(|e| StoreError::Sqlite(format!("fts backfill programs prepare: {e}")))?;
+        let iter = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| StoreError::Sqlite(format!("fts backfill programs query: {e}")))?;
+        let mut rows = Vec::new();
+        for item in iter {
+            rows.push(
+                item.map_err(|e| StoreError::Sqlite(format!("fts backfill program row: {e}")))?,
+            );
+        }
+        rows
+    };
+    for (pid, platform, name, url) in prog_rows {
+        let title = format!("{name} ({pid})");
+        let body = format!("{platform} {pid} {name} {url}");
+        upsert_fts_document(conn, "program", &pid, &pid, &title, &body)?;
+    }
+
+    // 2. Backfill `assets`.
+    let asset_rows: Vec<(String, String, String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT asset_id, program_id, canonical_value, asset_kind, metadata_json FROM assets",
+            )
+            .map_err(|e| StoreError::Sqlite(format!("fts backfill assets prepare: {e}")))?;
+        let iter = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(|e| StoreError::Sqlite(format!("fts backfill assets query: {e}")))?;
+        let mut rows = Vec::new();
+        for item in iter {
+            rows.push(
+                item.map_err(|e| StoreError::Sqlite(format!("fts backfill asset row: {e}")))?,
+            );
+        }
+        rows
+    };
+    for (aid, pid, canonical_value, asset_kind, metadata_json) in asset_rows {
+        let body = format!("{asset_kind} {canonical_value} {metadata_json}");
+        upsert_fts_document(conn, "asset", &aid, &pid, &canonical_value, &body)?;
+    }
+
+    // 3. Backfill `findings`.
+    struct BackfillFindingRow {
+        key: String,
+        pid: String,
+        title: String,
+        severity: String,
+        status: String,
+        target_url: String,
+        rule_id: String,
+        cwe: Option<String>,
+        cve: Option<String>,
+        evidence_json: String,
+    }
+    let finding_rows: Vec<BackfillFindingRow> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT finding_key, program_id, title, severity, status, target_url, rule_id, \
+                        cwe_id, cve_id, evidence_json \
+                 FROM findings",
+            )
+            .map_err(|e| StoreError::Sqlite(format!("fts backfill findings prepare: {e}")))?;
+        let iter = stmt
+            .query_map([], |r| {
+                Ok(BackfillFindingRow {
+                    key: r.get(0)?,
+                    pid: r.get(1)?,
+                    title: r.get(2)?,
+                    severity: r.get(3)?,
+                    status: r.get(4)?,
+                    target_url: r.get(5)?,
+                    rule_id: r.get(6)?,
+                    cwe: r.get(7)?,
+                    cve: r.get(8)?,
+                    evidence_json: r.get(9)?,
+                })
+            })
+            .map_err(|e| StoreError::Sqlite(format!("fts backfill findings query: {e}")))?;
+        let mut rows = Vec::new();
+        for item in iter {
+            rows.push(
+                item.map_err(|e| StoreError::Sqlite(format!("fts backfill finding row: {e}")))?,
+            );
+        }
+        rows
+    };
+    for row in finding_rows {
+        let cwe_s = row.cwe.as_deref().unwrap_or("");
+        let cve_s = row.cve.as_deref().unwrap_or("");
+        let evidence_excerpt = serde_json::from_str::<serde_json::Value>(&row.evidence_json)
+            .ok()
+            .and_then(|v| {
+                v.get("redacted_evidence")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        let body = format!(
+            "{} {} {} {} {} {} {}",
+            row.severity, row.status, row.target_url, row.rule_id, cwe_s, cve_s, evidence_excerpt
+        );
+        upsert_fts_document(conn, "finding", &row.key, &row.pid, &row.title, &body)?;
+    }
+
+    // 4. Backfill `hypotheses`.
+    let hyp_rows: Vec<(String, String, String, String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT hypothesis_id, program_id, target, vuln_class, state FROM hypotheses")
+            .map_err(|e| StoreError::Sqlite(format!("fts backfill hypotheses prepare: {e}")))?;
+        let iter = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(|e| StoreError::Sqlite(format!("fts backfill hypotheses query: {e}")))?;
+        let mut rows = Vec::new();
+        for item in iter {
+            rows.push(
+                item.map_err(|e| StoreError::Sqlite(format!("fts backfill hypothesis row: {e}")))?,
+            );
+        }
+        rows
+    };
+    for (hid, pid, target, vuln_class, state) in hyp_rows {
+        let title = format!("{vuln_class} {target}");
+        let body = format!("{state} {vuln_class} {target} {hid}");
+        upsert_fts_document(conn, "hypothesis", &hid, &pid, &title, &body)?;
+    }
+
+    Ok(())
+}
+
 /// Canonical list of all core tables guaranteed to exist after [`run_migrations`].
 pub const EXPECTED_TABLES: &[&str] = &[
     "schema_migrations",
@@ -557,6 +800,8 @@ pub const EXPECTED_TABLES: &[&str] = &[
     "jepa_checkpoints",
     "audit_log",
     "sync_cursors",
+    "lodestone_search_fts",
+    "lodestone_search_fts_map",
 ];
 
 /// Opens and configures the dedicated single-writer SQLite WAL connection scaled by [`PodProfile`].
@@ -700,8 +945,9 @@ pub fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
         }
 
         if current < 2 {
-            conn.execute_batch(SCHEMA_V2_DDL)
-                .map_err(|e| StoreError::Sqlite(format!("v2 index optimization DDL failed: {e}")))?;
+            conn.execute_batch(SCHEMA_V2_DDL).map_err(|e| {
+                StoreError::Sqlite(format!("v2 index optimization DDL failed: {e}"))
+            })?;
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description) \
                  VALUES (?1, ?2, ?3)",
@@ -718,8 +964,9 @@ pub fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
         }
 
         if current < 3 {
-            conn.execute_batch(SCHEMA_V3_DDL)
-                .map_err(|e| StoreError::Sqlite(format!("v3 index optimization DDL failed: {e}")))?;
+            conn.execute_batch(SCHEMA_V3_DDL).map_err(|e| {
+                StoreError::Sqlite(format!("v3 index optimization DDL failed: {e}"))
+            })?;
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description) \
                  VALUES (?1, ?2, ?3)",
@@ -742,13 +989,32 @@ pub fn run_migrations(conn: &Connection) -> Result<(), StoreError> {
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description) \
                  VALUES (?1, ?2, ?3)",
                 rusqlite::params![
-                    CURRENT_SCHEMA_VERSION,
+                    4_i64,
                     now,
                     "LODESTONE v4 drop unused asset scope_distance indexes"
                 ],
             )
             .map_err(|e| {
                 StoreError::Sqlite(format!("recording v4 schema_migrations failed: {e}"))
+            })?;
+            current = 4;
+        }
+
+        if current < 5 {
+            conn.execute_batch(SCHEMA_V5_DDL)
+                .map_err(|e| StoreError::Sqlite(format!("v5 FTS5 search DDL failed: {e}")))?;
+            backfill_fts_from_existing_tables(conn)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description) \
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    CURRENT_SCHEMA_VERSION,
+                    now,
+                    "LODESTONE v5 SQLite FTS5 secret-scrubbed full-text search index & backfill"
+                ],
+            )
+            .map_err(|e| {
+                StoreError::Sqlite(format!("recording v5 schema_migrations failed: {e}"))
             })?;
         }
         Ok(())
@@ -1009,5 +1275,100 @@ mod tests {
         let rollback_err =
             run_migrations(&bad_conn).expect_err("missing tables for v2 must fail & rollback");
         assert!(matches!(rollback_err, StoreError::Sqlite(_)));
+    }
+
+    #[test]
+    fn v4_database_upgrades_to_v5_fts5_with_secret_scrubbed_backfill() {
+        let dir = TempDir::new().expect("tempdir");
+        let v4_path = dir.path().join("upgrade_v4.db");
+        let conn = Connection::open(&v4_path).expect("open v4");
+        configure_writer_pragmas(&conn, PodProfile::Small2Gb).expect("pragmas");
+        conn.execute_batch(SCHEMA_V1_DDL).expect("v1");
+        conn.execute_batch(SCHEMA_V2_DDL).expect("v2");
+        conn.execute_batch(SCHEMA_V3_DDL).expect("v3");
+        conn.execute_batch(SCHEMA_V4_DDL).expect("v4");
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (4, 400, 'v4')",
+            [],
+        )
+        .expect("record v4");
+
+        // Seed v4 rows across programs, assets, findings (with raw Bearer secret!), and hypotheses.
+        let synthetic_tok = ["bearer", "live", "backfill", "secret999"].join("_");
+        let evidence_json = serde_json::json!({
+            "redacted_evidence": format!("Authorization: Bearer {synthetic_tok}\nGraphQL IDOR proof")
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO programs (program_id, platform, name, url, active, offers_bounty, managed, \
+                policy_json, payout_table_json, includes_json, excludes_json, scope_blake3, \
+                policy_blake3, fetched_at_unix, updated_at, sync_seq) \
+             VALUES ('hackerone:acme', 'hackerone', 'Acme Payments', 'https://hackerone.com/acme', \
+                     1, 1, 1, '{}', '{}', '[]', '[]', 's1', 'p1', 100, 100, 1)",
+            [],
+        )
+        .expect("seed program");
+        conn.execute(
+            "INSERT INTO assets (asset_id, program_id, canonical_value, asset_kind, scope_distance, \
+                hop_depth, active, first_seen_at, last_seen_at, metadata_json, updated_at, sync_seq) \
+             VALUES ('ast_1', 'hackerone:acme', 'checkout.acme.example', 'fqdn', 0, 0, 1, 100, 100, \
+                     '{\"tech\":\"nextjs\"}', 100, 2)",
+            [],
+        )
+        .expect("seed asset");
+        conn.execute(
+            "INSERT INTO findings (finding_key, program_id, platform, target_url, rule_id, matcher_name, \
+                title, severity, status, cwe_id, cve_id, cvss_vector, cvss_score, evidence_json, \
+                first_seen_unix, last_seen_unix, updated_at, sync_seq) \
+             VALUES ('fk_1', 'hackerone:acme', 'hackerone', 'https://checkout.acme.example/api', \
+                     'idor-graphql', 'body', 'GraphQL IDOR on Billing', 'high', 'pending_human_review', \
+                     'CWE-639', NULL, NULL, 8.2, ?1, 100, 100, 100, 3)",
+            params![evidence_json],
+        )
+        .expect("seed finding");
+        conn.execute(
+            "INSERT INTO hypotheses (hypothesis_id, program_id, target, vuln_class, state, log_odds, \
+                probe_budget_remaining, stagnant_probe_streak, hypothesis_json, created_at_unix, \
+                updated_at_unix, sync_seq) \
+             VALUES ('hyp_1', 'hackerone:acme', 'https://checkout.acme.example/graphql', 'CWE-639', \
+                     'probing', 1.2, 6, 0, '{}', 100, 100, 4)",
+            [],
+        )
+        .expect("seed hypothesis");
+
+        run_migrations(&conn).expect("upgrade v4 -> v5");
+
+        let max_ver: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .expect("ver");
+        assert_eq!(max_ver, 5);
+
+        let fts_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM lodestone_search_fts", [], |r| {
+                r.get(0)
+            })
+            .expect("fts count");
+        assert_eq!(fts_count, 4);
+
+        // Verify raw secret was scrubbed before entering FTS5!
+        let leaked_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM lodestone_search_fts WHERE lodestone_search_fts MATCH ?1",
+                params![format!("\"{synthetic_tok}\"")],
+                |r| r.get(0),
+            )
+            .expect("leak check");
+        assert_eq!(leaked_hits, 0, "unredacted secret must never enter FTS5");
+
+        let idor_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM lodestone_search_fts WHERE lodestone_search_fts MATCH '\"graphql\"* \"idor\"*'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("idor match");
+        assert_eq!(idor_hits, 1);
     }
 }

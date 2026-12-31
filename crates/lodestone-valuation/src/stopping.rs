@@ -777,7 +777,10 @@ mod tests {
         }
         assert_eq!(tracker.tracked_sketch_count(), MAX_STOPPING_STREAMS);
         assert!(tracker
-            .get_sketch(&StoppingKey::new("host-0.example", Stage::CrawlAndArtifactDiff))
+            .get_sketch(&StoppingKey::new(
+                "host-0.example",
+                Stage::CrawlAndArtifactDiff
+            ))
             .is_none());
         assert!(tracker
             .get_sketch(&StoppingKey::new(

@@ -5997,7 +5997,7 @@ async fn wal_checkpoint_never_starves_under_sustained_concurrent_write_storm() {
                     metadata_json: format!(r#"{{"pad":"{}"}}"#, "x".repeat(256)),
                     updated_at: 1_700_000_000 + seq as i64,
                 };
-                if seq % 2 == 0 {
+                if seq.is_multiple_of(2) {
                     s.upsert_asset(asset).await.expect("imm upsert");
                 } else {
                     s.enqueue_asset_upsert(asset).await.expect("batched upsert");
@@ -6121,11 +6121,7 @@ async fn bulk_upsert_assets_handles_pk_collision_and_coalesced_bandit_batch_reco
     // Enqueue 64 bandit deltas across 2 keys inside one batch; coalesced recompute must yield
     // exact totals in a single flush!
     for i in 0..64_u64 {
-        let key = if i % 2 == 0 {
-            "arm:alpha"
-        } else {
-            "arm:beta"
-        };
+        let key = if i % 2 == 0 { "arm:alpha" } else { "arm:beta" };
         store
             .enqueue_bandit_update(BanditShardDelta {
                 bandit_key: key.into(),
@@ -6192,14 +6188,20 @@ async fn scope_revocation_cancels_scheme_case_matrix_bare_host_wildcard_url_glob
     let targets = [
         ("wu_http_admin", "http://api.acme.test/admin"),
         ("wu_upper_admin", "https://api.acme.test/ADMIN/users"),
-        ("wu_matrix_admin", "https://api.acme.test/admin;jsessionid=1/x"),
+        (
+            "wu_matrix_admin",
+            "https://api.acme.test/admin;jsessionid=1/x",
+        ),
         ("wu_bare_root", "root-excl.acme.test"),
         ("wu_wild_url", "https://sub.wild.test/admin/panel"),
         ("wu_glob_host", "https://staging-eu.acme.test/v1"),
         ("wu_psl_wild", "acme.github.io"),
         ("wu_cidr_ip", "http://203.0.113.42:8080/health"),
         // Controls that MUST stay queued:
-        ("wu_keep_administrator", "https://api.acme.test/administrator"),
+        (
+            "wu_keep_administrator",
+            "https://api.acme.test/administrator",
+        ),
         ("wu_keep_public", "https://api.acme.test/public"),
         ("wu_keep_prod", "https://prod-eu.acme.test/v1"),
     ];
@@ -6373,9 +6375,13 @@ async fn full_15_table_crdt_export_since_to_import_bundle_and_not_found_errors()
 
     // Seed ALL 15 syncable CRDT tables on shard 0:
     // 1. programs
-    s0.scope_snapshot_swap(sample_program(pid, vec![], vec![], 1_700_000_000), vec![], vec![])
-        .await
-        .expect("1. program");
+    s0.scope_snapshot_swap(
+        sample_program(pid, vec![], vec![], 1_700_000_000),
+        vec![],
+        vec![],
+    )
+    .await
+    .expect("1. program");
     // 2. assets
     s0.upsert_asset(AssetRecord {
         asset_id: aid.clone(),
@@ -6608,8 +6614,18 @@ async fn full_15_table_crdt_export_since_to_import_bundle_and_not_found_errors()
     assert_eq!(rep1.bandit_keys_recomputed, 1);
 
     assert!(s1.get_program(pid).await.expect("p").is_some());
-    assert!(s1.get_asset(pid, "app.e2e15.test").await.expect("a").is_some());
-    assert_eq!(s1.list_asset_snapshots(pid, &aid, 10).await.expect("as").len(), 1);
+    assert!(s1
+        .get_asset(pid, "app.e2e15.test")
+        .await
+        .expect("a")
+        .is_some());
+    assert_eq!(
+        s1.list_asset_snapshots(pid, &aid, 10)
+            .await
+            .expect("as")
+            .len(),
+        1
+    );
     assert!(s1
         .latest_artifact_snapshot(pid, "https://app.e2e15.test", "openapi")
         .await
@@ -6623,8 +6639,16 @@ async fn full_15_table_crdt_export_since_to_import_bundle_and_not_found_errors()
     assert_eq!(s1.list_graph_nodes(pid, None).await.expect("gn").len(), 2);
     assert_eq!(s1.list_graph_edges(pid).await.expect("ge").len(), 1);
     assert!(s1.get_finding("fk_e2e15").await.expect("f").is_some());
-    assert!(s1.get_hypothesis("hyp_e2e15_parent").await.expect("hp").is_some());
-    assert!(s1.get_hypothesis("hyp_e2e15_child").await.expect("hc").is_some());
+    assert!(s1
+        .get_hypothesis("hyp_e2e15_parent")
+        .await
+        .expect("hp")
+        .is_some());
+    assert!(s1
+        .get_hypothesis("hyp_e2e15_child")
+        .await
+        .expect("hc")
+        .is_some());
     assert_eq!(
         s1.list_hypothesis_edges("hyp_e2e15_parent")
             .await
@@ -6693,8 +6717,15 @@ async fn full_15_table_crdt_export_since_to_import_bundle_and_not_found_errors()
         Err(StoreError::NotFound(_))
     ));
     assert!(matches!(
-        s1.finish_work_unit_fenced(missing, "w1", Some(1), WorkUnitStatus::Completed, None, None)
-            .await,
+        s1.finish_work_unit_fenced(
+            missing,
+            "w1",
+            Some(1),
+            WorkUnitStatus::Completed,
+            None,
+            None
+        )
+        .await,
         Err(StoreError::NotFound(_))
     ));
     assert!(matches!(
@@ -6704,4 +6735,476 @@ async fn full_15_table_crdt_export_since_to_import_bundle_and_not_found_errors()
 
     s0.shutdown().await.expect("shutdown s0");
     s1.shutdown().await.expect("shutdown s1");
+}
+
+#[tokio::test]
+async fn v02_noop_scope_snapshot_swap_skips_bloat_and_sync_seq_bump() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = LodestoneStore::open(StoreConfig::new(
+        dir.path().join("noop_snap.db"),
+        PodProfile::Small2Gb,
+    ))
+    .expect("open");
+
+    let pid = "hackerone:idempotent";
+    let mut prog = sample_program(
+        pid,
+        vec![sample_rule(
+            "r1",
+            "*.idem.example",
+            AssetKind::WildcardDomain {
+                base_domain: "idem.example".into(),
+                include_apex: true,
+            },
+            "*.idem.example",
+            false,
+        )],
+        vec![],
+        1_700_000_000,
+    );
+    let swap1 = store
+        .scope_snapshot_swap(prog.clone(), vec![], vec![])
+        .await
+        .expect("swap 1");
+    let seq_after_1 = store.current_sync_seq().await.expect("seq 1");
+    assert_eq!(
+        store
+            .list_scope_snapshots(pid, 10)
+            .await
+            .expect("snaps 1")
+            .len(),
+        1
+    );
+
+    // Second identical upsert (even with newer `fetched_at_unix`) MUST NOT grow `scope_snapshots`
+    // and MUST NOT bump `sync_seq` (`#383 #6`).
+    let mut prog_same = prog.clone();
+    prog_same.fetched_at_unix = 1_700_000_500;
+    let swap2 = store
+        .scope_snapshot_swap(prog_same, vec![], vec![])
+        .await
+        .expect("swap 2");
+    let seq_after_2 = store.current_sync_seq().await.expect("seq 2");
+    assert_eq!(swap2.snapshot_id, swap1.snapshot_id);
+    assert_eq!(
+        seq_after_2, seq_after_1,
+        "no-op swap must not bump sync_seq"
+    );
+    assert_eq!(
+        store
+            .list_scope_snapshots(pid, 10)
+            .await
+            .expect("snaps 2")
+            .len(),
+        1,
+        "no-op swap must not bloat scope_snapshots"
+    );
+
+    // Changing metadata (`offers_bounty`) or scope digests MUST update row, insert snapshot, and bump sync_seq.
+    prog.offers_bounty = false;
+    prog.fetched_at_unix = 1_700_001_000;
+    let swap3 = store
+        .scope_snapshot_swap(prog, vec![], vec![])
+        .await
+        .expect("swap 3");
+    let seq_after_3 = store.current_sync_seq().await.expect("seq 3");
+    assert_ne!(swap3.snapshot_id, swap1.snapshot_id);
+    assert!(seq_after_3 > seq_after_2);
+    assert_eq!(
+        store
+            .list_scope_snapshots(pid, 10)
+            .await
+            .expect("snaps 3")
+            .len(),
+        2
+    );
+    let stored = store.get_program(pid).await.expect("get").expect("exists");
+    assert!(!stored.offers_bounty);
+
+    store.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn v02_bulk_read_helpers_and_eqp_zero_temp_btree() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("bulk_reads.db");
+    let store = LodestoneStore::open(StoreConfig::new(db_path.clone(), PodProfile::Small2Gb))
+        .expect("open");
+
+    for (i, pid) in ["hackerone:p1", "hackerone:p2", "bugcrowd:p3"]
+        .iter()
+        .enumerate()
+    {
+        let idx = i as i64;
+        store
+            .scope_snapshot_swap(
+                sample_program(pid, vec![], vec![], 1_700_000_000 + idx),
+                vec![],
+                vec![],
+            )
+            .await
+            .expect("seed prog");
+        for a in 0..3_i64 {
+            let active = a < 2;
+            let host = format!("sub-{a}.p{i}.example");
+            store
+                .upsert_asset(AssetRecord {
+                    asset_id: AssetRecord::deterministic_id(pid, &host),
+                    program_id: (*pid).into(),
+                    canonical_value: host,
+                    asset_kind: "fqdn".into(),
+                    scope_distance: 0,
+                    hop_depth: 0,
+                    active,
+                    first_seen_at: 1_700_000_000 + a,
+                    last_seen_at: 1_700_000_000 + a + idx * 10,
+                    metadata_json: "{}".into(),
+                    updated_at: 1_700_000_000 + a,
+                })
+                .await
+                .expect("asset");
+        }
+        let mut h = Hypothesis::new(*pid, format!("https://p{i}.example/api"), "CWE-639", 0.7, 6);
+        h.id = format!("hyp_bulk_{i}");
+        h.state = if i == 0 {
+            HypothesisState::Probing
+        } else {
+            HypothesisState::Candidate
+        };
+        store.upsert_hypothesis(h).await.expect("hyp");
+    }
+
+    // Findings across statuses.
+    store
+        .insert_finding_dedupe(sample_finding(
+            "fk_pending_1",
+            "hackerone:p1",
+            "https://p0.example/a",
+            FindingSeverity::High,
+            FindingStatus::PendingHumanReview,
+            1_700_000_010,
+            true,
+        ))
+        .await
+        .expect("f1");
+    store
+        .insert_finding_dedupe(sample_finding(
+            "fk_pending_2",
+            "hackerone:p2",
+            "https://p1.example/b",
+            FindingSeverity::Critical,
+            FindingStatus::PendingHumanReview,
+            1_700_000_020,
+            true,
+        ))
+        .await
+        .expect("f2");
+    store
+        .insert_finding_dedupe(sample_finding(
+            "fk_cand_1",
+            "bugcrowd:p3",
+            "https://p2.example/c",
+            FindingSeverity::Medium,
+            FindingStatus::Candidate,
+            1_700_000_030,
+            false,
+        ))
+        .await
+        .expect("f3");
+
+    // 1. Verify bulk asset queries & bounds.
+    let active_4 = store
+        .list_all_assets_bounded(true, 4)
+        .await
+        .expect("active 4");
+    assert_eq!(active_4.len(), 4);
+    assert!(active_4.iter().all(|a| a.active));
+    let all_assets = store.list_all_assets_bounded(false, 20).await.expect("all");
+    assert_eq!(all_assets.len(), 9);
+    assert!(store
+        .list_all_assets_bounded(true, 0)
+        .await
+        .expect("zero")
+        .is_empty());
+
+    let pids = vec![
+        "hackerone:p1".to_owned(),
+        "hackerone:p2".to_owned(),
+        "bugcrowd:p3".to_owned(),
+    ];
+    let grouped = store
+        .list_assets_for_programs_bounded(&pids, true, 2, 3)
+        .await
+        .expect("grouped");
+    let grouped_total: usize = grouped.values().map(Vec::len).sum();
+    assert_eq!(grouped_total, 3);
+    assert_eq!(grouped["hackerone:p1"].len(), 2);
+    assert_eq!(grouped["hackerone:p2"].len(), 1);
+
+    // 2. Verify bulk hypothesis queries & state filter.
+    let all_hyps = store
+        .list_all_hypotheses_bounded(None, 10)
+        .await
+        .expect("all hyps");
+    assert_eq!(all_hyps.len(), 3);
+    let probing_hyps = store
+        .list_all_hypotheses_bounded(Some(HypothesisState::Probing), 10)
+        .await
+        .expect("probing");
+    assert_eq!(probing_hyps.len(), 1);
+    assert_eq!(probing_hyps[0].id, "hyp_bulk_0");
+    assert!(store
+        .list_all_hypotheses_bounded(None, 0)
+        .await
+        .expect("zero hyps")
+        .is_empty());
+
+    // 3. Verify indexed pending-review & status counts.
+    assert_eq!(
+        store
+            .count_findings_pending_review()
+            .await
+            .expect("pending"),
+        2
+    );
+    assert_eq!(
+        store
+            .count_findings_by_status(FindingStatus::Candidate)
+            .await
+            .expect("cand"),
+        1
+    );
+    assert_eq!(
+        store
+            .count_findings_by_status(FindingStatus::Corroborated)
+            .await
+            .expect("corr"),
+        0
+    );
+
+    store.shutdown().await.expect("shutdown");
+
+    // 4. Verify EXPLAIN QUERY PLAN for all new bulk queries: 0 TEMP B-TREE, 0 unindexed table SCAN!
+    let conn = Connection::open(&db_path).expect("open raw");
+    conn.execute_batch("ANALYZE;").expect("ANALYZE");
+    let new_queries: &[(&str, &str)] = &[
+        (
+            "list_all_assets_bounded_active",
+            "SELECT asset_id FROM assets WHERE sync_seq >= 0 AND active = 1 ORDER BY sync_seq DESC LIMIT 50",
+        ),
+        (
+            "list_all_assets_bounded_all",
+            "SELECT asset_id FROM assets WHERE sync_seq >= 0 ORDER BY sync_seq DESC LIMIT 50",
+        ),
+        (
+            "list_all_hypotheses_bounded_state",
+            "SELECT hypothesis_json FROM hypotheses WHERE sync_seq >= 0 AND state = 'probing' ORDER BY sync_seq DESC LIMIT 50",
+        ),
+        (
+            "list_all_hypotheses_bounded_all",
+            "SELECT hypothesis_json FROM hypotheses WHERE sync_seq >= 0 ORDER BY sync_seq DESC LIMIT 50",
+        ),
+        (
+            "count_findings_pending_review",
+            "SELECT COUNT(*) FROM findings WHERE status = 'pending_human_review'",
+        ),
+    ];
+    for (name, sql) in new_queries {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare eqp");
+        let details: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .expect("query eqp")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect eqp");
+        let joined = details.join(" | ");
+        assert!(
+            !joined.contains("USE TEMP B-TREE"),
+            "query `{name}` unexpectedly used TEMP B-TREE: {joined}"
+        );
+        for line in &details {
+            if line.starts_with("SCAN ") {
+                assert!(
+                    line.contains("USING INDEX")
+                        || line.contains("USING COVERING INDEX")
+                        || line.contains("USING INTEGER PRIMARY KEY"),
+                    "query `{name}` performed unindexed full table scan: {line}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn v02_fts5_search_indexes_all_entities_scrubs_secrets_and_sanitizes_adversarial_queries() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = LodestoneStore::open(StoreConfig::new(
+        dir.path().join("fts5_search.db"),
+        PodProfile::Small2Gb,
+    ))
+    .expect("open");
+
+    let p1 = "hackerone:fintech";
+    let p2 = "bugcrowd:logistics";
+    let mut prog1 = sample_program(p1, vec![], vec![], 1_767_000_000);
+    prog1.name = "Fintech Checkout Platform".into();
+    let mut prog2 = sample_program(p2, vec![], vec![], 1_767_000_001);
+    prog2.name = "Logistics Warehouse API".into();
+    store
+        .scope_snapshot_swap(prog1, vec![], vec![])
+        .await
+        .expect("p1");
+    store
+        .scope_snapshot_swap(prog2, vec![], vec![])
+        .await
+        .expect("p2");
+
+    // Assets (including bulk upsert path).
+    store
+        .upsert_assets(vec![
+            AssetRecord {
+                asset_id: AssetRecord::deterministic_id(p1, "billing-graphql.fintech.example"),
+                program_id: p1.into(),
+                canonical_value: "billing-graphql.fintech.example".into(),
+                asset_kind: "fqdn".into(),
+                scope_distance: 0,
+                hop_depth: 0,
+                active: true,
+                first_seen_at: 1_767_000_010,
+                last_seen_at: 1_767_000_010,
+                metadata_json: r#"{"stack":"apollo-graphql"}"#.into(),
+                updated_at: 1_767_000_010,
+            },
+            AssetRecord {
+                asset_id: AssetRecord::deterministic_id(p2, "tracking.logistics.example"),
+                program_id: p2.into(),
+                canonical_value: "tracking.logistics.example".into(),
+                asset_kind: "fqdn".into(),
+                scope_distance: 0,
+                hop_depth: 0,
+                active: true,
+                first_seen_at: 1_767_000_011,
+                last_seen_at: 1_767_000_011,
+                metadata_json: r#"{"stack":"spring-boot"}"#.into(),
+                updated_at: 1_767_000_011,
+            },
+        ])
+        .await
+        .expect("assets");
+
+    // Finding containing an accidental unredacted credential in evidence -> MUST be scrubbed before FTS5!
+    let leaked_tok = ["bearer", "tok", "never", "index", "me999"].join("_");
+    let mut f1 = sample_finding(
+        "fk_fts_idor",
+        p1,
+        "https://billing-graphql.fintech.example/graphql",
+        FindingSeverity::High,
+        FindingStatus::PendingHumanReview,
+        1_767_000_020,
+        true,
+    );
+    f1.title = "Cross-Tenant GraphQL IDOR on Invoices".into();
+    f1.cwe_id = Some("CWE-639".into());
+    f1.redacted_evidence = format!(
+        "Authorization: Bearer {leaked_tok}\nReturned tenant B invoice total via GraphQL mutation"
+    );
+    store.insert_finding_dedupe(f1).await.expect("finding");
+
+    // Hypothesis.
+    let mut h1 = Hypothesis::new(
+        p1,
+        "https://billing-graphql.fintech.example/v2/invoices",
+        "CWE-639",
+        1.1,
+        6,
+    );
+    h1.id = "hyp_fts_1".into();
+    h1.state = HypothesisState::Probing;
+    store.upsert_hypothesis(h1).await.expect("hyp");
+
+    // 1. Cross-entity search matches finding + asset + hypothesis for "graphql" / "invoice".
+    let hits = store
+        .search_fts("graphql", None, None, 10)
+        .await
+        .expect("search graphql");
+    assert!(
+        hits.len() >= 3,
+        "expected finding + asset + hyp hits, got {hits:?}"
+    );
+    assert!(hits
+        .iter()
+        .all(|h| h.bm25_score.is_finite() && h.bm25_score >= 0.0));
+    assert!(hits.iter().all(|h| !h.snippet.is_empty()));
+
+    // 2. Entity-kind filter + program_id filter + prefix/hyphen matching (`CWE-639`).
+    let finding_only = store
+        .search_fts("CWE-639", Some("finding"), Some(p1), 10)
+        .await
+        .expect("cwe finding");
+    assert_eq!(finding_only.len(), 1);
+    assert_eq!(finding_only[0].entity_kind, "finding");
+    assert_eq!(finding_only[0].entity_id, "fk_fts_idor");
+    assert_eq!(finding_only[0].program_id, p1);
+    assert!(
+        !finding_only[0].snippet.contains(&leaked_tok),
+        "snippet must never contain unredacted token"
+    );
+
+    let wrong_prog = store
+        .search_fts("CWE-639", None, Some(p2), 10)
+        .await
+        .expect("wrong prog");
+    assert!(wrong_prog.is_empty());
+
+    // 3. Searching directly for the raw unredacted Bearer token MUST return 0 hits!
+    let leak_search = store
+        .search_fts(&leaked_tok, None, None, 10)
+        .await
+        .expect("leak search");
+    assert!(
+        leak_search.is_empty(),
+        "scrubbed secret must never be searchable in FTS5: {leak_search:?}"
+    );
+
+    // 4. Updating an entity updates its FTS5 entry cleanly without duplicate hits.
+    let mut h1_upd = store
+        .get_hypothesis("hyp_fts_1")
+        .await
+        .expect("get hyp")
+        .expect("exists");
+    h1_upd.vuln_class = "CWE-918-SSRF".into();
+    h1_upd.updated_at_unix = 1_767_000_050;
+    store.upsert_hypothesis(h1_upd).await.expect("upd hyp");
+    let ssrf_hits = store
+        .search_fts("SSRF", Some("hypothesis"), Some(p1), 10)
+        .await
+        .expect("ssrf");
+    assert_eq!(ssrf_hits.len(), 1);
+    assert_eq!(ssrf_hits[0].entity_id, "hyp_fts_1");
+
+    // 5. Adversarial FTS5 operator / syntax injection inputs NEVER error!
+    for tricky in [
+        "",
+        "   ",
+        "\"\"\" *** ^^^ () :",
+        "\"unclosed quote NEAR/5 (graphql OR NOT)",
+        "NOT",
+        "OR AND NEAR",
+        "title:graphql ^invoice* +ssrf -idor",
+        &"a".repeat(1_000),
+    ] {
+        let res = store.search_fts(tricky, None, None, 10).await;
+        assert!(
+            res.is_ok(),
+            "adversarial FTS5 query `{tricky}` must never error: {res:?}"
+        );
+    }
+    assert!(store
+        .search_fts("graphql", None, None, 0)
+        .await
+        .expect("lim 0")
+        .is_empty());
+
+    store.shutdown().await.expect("shutdown");
 }

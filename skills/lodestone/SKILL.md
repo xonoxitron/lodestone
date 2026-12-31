@@ -1,9 +1,9 @@
 ---
 name: lodestone
-description: Master orchestrator skill for LODESTONE v0.1.0 — single-binary pure-safe-Rust (#![forbid(unsafe_code)]) authorized autonomous pentest and bug bounty framework featuring fail-closed Scope AST & SSRF proxy, zero-key Chaos diff, BehavioralGatekeeper (7 non-overridable invariants + BLAKE3 hash-chained receipts), EV/Whittle/Rarity/ValuePerStep/STADS quantitative planning, all 6 Non-Overlapping SOTA Frontier Engines (Hawkes/Weibull Race + SLA Liquidity, 6-Axis Posture Lattice Drift, FIDES Cross-Program Blast-Radius + HHI, Joint Shannon EIG + Role-Policy Matrix, Shapley Attribution + 5-Signal Root-Cause CVD Clusterer, Anytime-Valid ONS e-Processes / e-BH / e-CUSUM), CPU-first LeJEPA+SIGReg + Conformal Risk Control + opt-in Frontier API-Key LLMs, Dual CLI (lodestone tui) + Web (lodestone ui, 57.7 KB) 6-tab control plane, 24-tool stdio MCP 2025-11-25 server (19 read-only core / 5 full), 27 top-level / 47 leaf CLI commands, and offline bounty-report-studio CVD handoff halting strictly at PendingHumanReview.
+description: Master orchestrator skill for LODESTONE v0.2.0 — single-binary pure-safe-Rust (#![forbid(unsafe_code)]) authorized autonomous pentest and bug bounty framework featuring fail-closed Scope AST & SSRF proxy, zero-key Chaos diff, BehavioralGatekeeper (7 non-overridable invariants + BLAKE3 hash-chained receipts), XERJ FIDES lockout & 5-encoding secret masker, EV/Whittle/Rarity/ValuePerStep/STADS quantitative planning, all 6 Non-Overlapping SOTA Frontier Engines, CPU-first LeJEPA+SIGReg + Conformal Risk Control + opt-in Frontier API-Key LLMs, Dual CLI (flicker-free DEC 2026 lodestone tui) + Web (lodestone ui, 59.3 KB, 16 routes, SVG Attack-Chain Ego Graph) 6-tab control plane, SQLite WAL v5 + FTS5 BM25 search, optional blood-browser SPA & offline HAR 1.2 ingestion, 27-tool stdio MCP 2025-11-25 server (22 read-only core / 5 full with LEANE compact format & exact 3-tier max_tokens), 29 top-level / 49 leaf CLI commands, and offline bounty-report-studio CVD handoff halting strictly at PendingHumanReview.
 ---
 
-# LODESTONE: Master Orchestrator Skill (`v0.1.0`)
+# LODESTONE: Master Orchestrator Skill (`v0.2.0`)
 
 Use this skill as the primary entry point for operating **LODESTONE** across CLI, stdio MCP `2025-11-25`, Terminal TUI (`lodestone tui`), and Loopback Web Console (`lodestone ui`). For specialized operational loops, load the two companion skills in this repository:
 - **Live Triage, Stuck-Bounty Steering & 4-Lane Auth Batching:** [`skills/lodestone-triage-and-steering/SKILL.md`](../lodestone-triage-and-steering/SKILL.md)
@@ -17,11 +17,11 @@ Use this skill as the primary entry point for operating **LODESTONE** across CLI
 
 | Surface | Entrypoint | Mutates State? | Best For |
 | :--- | :--- | :---: | :--- |
-| **Stdio MCP (`core`)** *(default for AI agents)* | `lodestone --config deploy/pod-4gb.toml mcp --profile core --workspace-root .` | **No** (`19` read-only tools) | Antigravity, Claude Code, Cursor, Codex, OpenCode: diagnostics, scope eval, alerts, EV/Rarity/VoS rankings, auth batch footprinting, collision checks, Gatekeeper audit, all 5 SOTA Frontier queries, scorecard, offline Merkle verification |
+| **Stdio MCP (`core`)** *(default for AI agents)* | `lodestone --config deploy/pod-4gb.toml mcp --profile core --workspace-root .` | **No** (`22` read-only tools) | Antigravity, Claude Code, Cursor, Codex, OpenCode: diagnostics, scope eval, FTS5 `state_search`, temporal `chain_ego`, `mcp_batch`, alerts, EV/Rarity/VoS rankings, auth batch footprinting, collision checks, Gatekeeper audit, all 5 SOTA Frontier queries, scorecard, offline Merkle verification (with LEANE `format: "compact"` & `max_tokens`) |
 | **Stdio MCP (`full`)** | `lodestone --config deploy/pod-4gb.toml mcp --profile full --workspace-root .` | Local DB / confined files only (**0** auto-submit) | Adds `scope_sync`, `chaos_sync`, `export_policy`, `prepare_cvd_draft`, and Gatekeeper-gated `steer_program` |
-| **Terminal TUI (`lodestone tui`)** | `lodestone tui [--once] [--plain] [--attach http://127.0.0.1:8420]` | Live steering via `SteeringController` | Interactive 6-tab SSH/terminal control plane (`crossterm 0.29`, CWE-150 sanitized, Unicode width-aligned, all 6 SOTA Frontiers, hotkeys `1–6`, `p/u/f/b/a/v/s/x/?/q`) |
-| **Loopback Web Console (`lodestone ui`)** | `lodestone ui --bind 127.0.0.1:8420 [--read-only]` | `POST /api/steer` (403 in `--read-only`) | `57.7 KB (< 60 KB)` zero-CDN `.textContent`-only 6-tab dark web console (`14` routes incl. `GET /api/frontiers`), 1-click alert remediation & live SSE |
-| **CLI (`lodestone`)** | `lodestone [--profile 2gb\|4gb\|8gb] <subcommand> --json` | Per subcommand (`27` top / `47` leaf) | Zero-network `demo`, `bench`, `init`, `chaos seed-boresight`, `run`, `daemon`, `replay`, `sync`, `race`, `drift`, `blast-radius`, `policy-matrix`, `findings cluster`, `scorecard --fdr`, `steer` (`10` leaves), `export` |
+| **Terminal TUI (`lodestone tui`)** | `lodestone tui [--once] [--plain] [--attach http://127.0.0.1:8420]` | Live steering via `SteeringController` | Interactive 6-tab SSH/terminal control plane (`crossterm 0.29`, DEC 2026 flicker-free frames, `< 10 ms` async PTY, CWE-150 sanitized, CJK width-aligned, Live Activity feed, all 6 SOTA Frontiers, hotkeys `1–6`, `p/u/f/b/a/v/s/x/?/q`) |
+| **Loopback Web Console (`lodestone ui`)** | `lodestone ui --bind 127.0.0.1:8420 [--read-only]` | `POST /api/steer` (403 in `--read-only`) | `59.3 KB (< 60 KB)` zero-CDN zero-`innerHTML` 6-tab Live Pentest Web Console (`16` routes incl. `GET /api/frontiers`, `GET /api/graph/ego` SVG Ego Graph, `GET /favicon.ico` `204`), 1-click alert remediation & `BroadcastChannel` live SSE |
+| **CLI (`lodestone`)** | `lodestone [--profile 2gb\|4gb\|8gb] [--trace-jsonl] <subcommand> --json` | Per subcommand (`29` top / `49` leaf) | Zero-network `demo`, `bench`, `init`, `search`, `ingest-har`, `chaos seed-boresight`, `run`, `daemon`, `replay`, `sync`, `race`, `drift`, `blast-radius`, `policy-matrix`, `findings cluster`, `scorecard --fdr`, `steer` (`10` leaves), `export` |
 
 ---
 
@@ -43,9 +43,9 @@ Use this skill as the primary entry point for operating **LODESTONE** across CLI
 }
 ```
 
-### Complete `24`-Tool MCP Matrix (`19` Read-Only `core` + `5` `full`-Only)
+### Complete `27`-Tool MCP Matrix (`22` Read-Only `core` + `5` `full`-Only)
 
-Always send `initialize` (+ `notifications/initialized`) first (`-32600` pre-init, batch-array & primitive gate, `MAX_MCP_QUERY_LIMIT = 500`, `MAX_MCP_JSON_DEPTH = 64`, `\u0000` NUL ban `-32602`, pre-creation ancestor `--workspace-root` jail).
+Always send `initialize` (+ `notifications/initialized`) first (`-32600` pre-init, batch-array & primitive gate, `MAX_MCP_QUERY_LIMIT = 500`, `MAX_MCP_JSON_DEPTH = 64`, `\u0000` NUL ban `-32602`, pre-creation ancestor `--workspace-root` jail). Every tool supports universal `format: "compact"` (LEANE `61%–93%` token savings) and exact 3-tier `max_tokens` (`bytes/4` cap, error payloads never truncated).
 
 | # | Tool | Profile | Purpose |
 | :-: | :--- | :---: | :--- |
@@ -68,11 +68,14 @@ Always send `initialize` (+ `notifications/initialized`) first (`-32600` pre-ini
 | 17 | `blast_radius_scan` | `core` | Frontier 3 FIDES public-only cross-program blast-radius opportunities + portfolio vendor `HHI` (`auto_submit_prohibited: true`) |
 | 18 | `policy_matrix_audit` | `core` | Frontier 4 per-program Shannon `EIG_ROI` plans, passive RBAC/ABAC/BOLA anomalies & marginal `TestAccountRoiPlan` |
 | 19 | `chain_shapley_cluster` | `core` | Frontier 5 exact/MC Shapley chain attribution, Grabisch-Roubens synergy & 5-signal root-cause CVD clusters preventing self-duplicates |
-| 20 | `scope_sync` | `full` | Refresh local/public scopes, persist diffs & cancel revoked `work_units` |
-| 21 | `chaos_sync` | `full` | Zero-key conditional Chaos index/ZIP streaming diff |
-| 22 | `export_policy` | `full` | Compile verified `caplock.toml` & `L.A.Z.A.R.U.S.` `allow.txt` (+ optional HMAC `allow.sig`) |
-| 23 | `prepare_cvd_draft` | `full` | Run offline 6-step `bounty-report-studio` pipeline halting at `PendingHumanReview` |
-| 24 | `steer_program` | `full` | Execute any of the `10` Gatekeeper-audited `SteeringAction`s (refused `-32601` in `core`) |
+| 20 | `state_search` | `core` | SQLite WAL v5 FTS5 BM25 full-text search across programs, assets, findings & hypotheses (hostile-query sanitized + honest abstention) |
+| 21 | `chain_ego` | `core` | Bounded 1–2 hop temporal attack-chain ego neighborhood (`direction`, `as_of_unix`, cross-program isolated, `not_shown` counters) |
+| 22 | `mcp_batch` | `core` | Batch up to 8 read-only tool calls in one round-trip (rejects mutating tools & nested `mcp_batch` fail-closed even in `full`) |
+| 23 | `scope_sync` | `full` | Refresh local/public scopes (`0o600` `feed-cache.json` ETag `304`), persist diffs & cancel revoked `work_units` |
+| 24 | `chaos_sync` | `full` | Zero-key conditional Chaos index/ZIP streaming diff (`fixture`/`program_id`/`limit`, unfiltered-only ETag caching) |
+| 25 | `export_policy` | `full` | Compile verified `caplock.toml` & `L.A.Z.A.R.U.S.` `allow.txt` (+ optional HMAC `allow.sig`) |
+| 26 | `prepare_cvd_draft` | `full` | Run offline 6-step `bounty-report-studio` pipeline halting at `PendingHumanReview` |
+| 27 | `steer_program` | `full` | Execute any of the `10` Gatekeeper-audited `SteeringAction`s (refused `-32601` in `core`) |
 
 ---
 

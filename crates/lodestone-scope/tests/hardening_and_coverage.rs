@@ -23,20 +23,22 @@ use lodestone_core::{
     ScopeDenyReason, ScopeEvaluator,
 };
 use lodestone_scope::{
-    canonicalize_domain, canonicalize_scope_identifier, canonicalize_source_repo,
-    cidr_overlaps_hard_blocked, compute_lazarus_allow_sig, compute_policy_blake3,
-    decode_seen_hashes_zblob, deterministic_event_id, diff_program_catalogs, diff_program_records,
-    encode_seen_hashes_zblob, export_caplock_toml, export_lazarus_allow_txt,
-    extract_and_diff_chaos_zip, extract_policy_from_text, finalize_program_record, hash_fqdn_u64,
-    ipnets_overlap, is_chaos_timestamp_newer, normalize_url_path,
+    canonical_chaos_program_id, canonicalize_domain, canonicalize_scope_identifier,
+    canonicalize_source_repo, canonicalize_source_repo_org, cidr_overlaps_hard_blocked,
+    compute_lazarus_allow_sig, compute_policy_blake3, decode_seen_hashes_zblob,
+    deterministic_event_id, diff_program_catalogs, diff_program_records, encode_seen_hashes_zblob,
+    export_caplock_toml, export_lazarus_allow_txt, extract_and_diff_chaos_zip,
+    extract_policy_from_text, finalize_program_record, hash_fqdn_u64, ipnets_overlap,
+    is_chaos_timestamp_newer, is_concrete_network_exclusion, normalize_url_path,
     parse_bounty_targets_platform_json, parse_disclose_io_json, parse_security_txt,
-    sanitize_chaos_line, url_path_matches_prefix_norm, write_caplock_toml_atomic,
-    write_lazarus_scope_atomic, BountyTargetsDataConnector, BugcrowdDirectConnector,
-    CaplockExportOptions, ChaosProgramWatermark, ChaosPublicDatasetConnector, ChaosZipLimits,
-    CompiledScopeAst, DiscloseIoConnector, FeedFetchResult, FeedFetchState,
-    HackenProofDirectConnector, HackerOneDirectConnector, ImmunefiDirectConnector,
-    IntigritiDirectConnector, LocalFixtureConnector, ScopeConnector, ScopeGovError,
-    SecurityTxtFetcher, YesWeHackDirectConnector, MAX_CHAOS_SUBDOMAIN_EVENTS_PER_PROGRAM,
+    sanitize_chaos_line, url_path_matches_prefix_norm, validate_chaos_zip_url,
+    write_caplock_toml_atomic, write_lazarus_scope_atomic, BountyTargetsDataConnector,
+    BugcrowdDirectConnector, CaplockExportOptions, ChaosProgramWatermark,
+    ChaosPublicDatasetConnector, ChaosSyncConfig, ChaosZipLimits, CompiledScopeAst,
+    DiscloseIoConnector, FeedFetchResult, FeedFetchState, HackenProofDirectConnector,
+    HackerOneDirectConnector, ImmunefiDirectConnector, IntigritiDirectConnector,
+    LocalFixtureConnector, ScopeConnector, ScopeGovError, SecurityTxtFetcher, SharedExclusions,
+    YesWeHackDirectConnector, MAX_CHAOS_SUBDOMAIN_EVENTS_PER_PROGRAM,
     MAX_SEEN_HASHES_DECOMPRESSED_BYTES,
 };
 use proptest::prelude::*;
@@ -1180,8 +1182,30 @@ async fn bounty_targets_data_all_five_platforms_schemas() {
         let _ = axum::serve(listener, app).await;
     });
 
+    // Default platform set fetches the 4 active upstream datasets (H1, Bugcrowd, Intigriti, YWH).
+    let conn_default =
+        BountyTargetsDataConnector::with_base_url(&base, Duration::from_secs(5), true)
+            .expect("connector");
+    let mut state_default = FeedFetchState::default();
+    let FeedFetchResult::Updated(default_progs) = conn_default
+        .fetch_programs(&mut state_default)
+        .await
+        .expect("fetch default 4 platforms")
+    else {
+        panic!("expected Updated");
+    };
+    assert_eq!(default_progs.len(), 4);
+
+    // Explicit 5-platform override still supports mirrors serving federacy_data.json.
     let conn = BountyTargetsDataConnector::with_base_url(&base, Duration::from_secs(5), true)
-        .expect("connector");
+        .expect("connector")
+        .with_platforms(vec![
+            Platform::HackerOne,
+            Platform::Bugcrowd,
+            Platform::Intigriti,
+            Platform::YesWeHack,
+            Platform::Federacy,
+        ]);
     let mut state = FeedFetchState::default();
     let FeedFetchResult::Updated(progs) = conn.fetch_programs(&mut state).await.expect("fetch")
     else {
@@ -1194,6 +1218,36 @@ async fn bounty_targets_data_all_five_platforms_schemas() {
     assert!(ids.contains(&"intigriti:inticorp"));
     assert!(ids.contains(&"yeswehack:ywhcorp"));
     assert!(ids.contains(&"federacy:fedcorp"));
+
+    // Resilient per-platform isolation: a single HTTP 404 platform (e.g. removed federacy_data.json)
+    // must NOT abort the other working platforms.
+    let partial_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let partial_addr = partial_listener.local_addr().expect("addr");
+    let partial_base = format!("http://127.0.0.1:{}", partial_addr.port());
+    let partial_app = Router::new().route(
+        "/hackerone_data.json",
+        get(|| async {
+            r#"[{"name":"H1 Live","handle":"h1live","url":"https://hackerone.com/h1live","offers_bounty":true,"targets":{"in_scope":[{"asset_identifier":"api.h1live.example","asset_type":"URL"}],"out_of_scope":[]}}]"#
+        }),
+    );
+    let partial_server = tokio::spawn(async move {
+        let _ = axum::serve(partial_listener, partial_app).await;
+    });
+    let conn_partial =
+        BountyTargetsDataConnector::with_base_url(&partial_base, Duration::from_secs(5), true)
+            .expect("partial connector")
+            .with_platforms(vec![Platform::HackerOne, Platform::Federacy]);
+    let mut partial_state = FeedFetchState::default();
+    let FeedFetchResult::Updated(partial_progs) = conn_partial
+        .fetch_programs(&mut partial_state)
+        .await
+        .expect("partial fetch should succeed despite 1 platform 404")
+    else {
+        panic!("expected Updated");
+    };
+    assert_eq!(partial_progs.len(), 1);
+    assert_eq!(partial_progs[0].program_id, "hackerone:h1live");
+    partial_server.abort();
 
     // Also direct call check for malformed JSON on `parse_bounty_targets_platform_json`.
     assert!(parse_bounty_targets_platform_json(Platform::Bugcrowd, b"{not-array", 1).is_err());
@@ -2543,7 +2597,9 @@ fn scope_connect_target_trait_idna_wildcard_url_inactive_ip_and_whatwg_hygiene()
             reason: ScopeDenyReason::ExplicitlyExcluded { .. }
         }
     ));
-    assert!(eval.evaluate_ip(v6_ok, ScopeAction::ActiveSafe).is_allowed());
+    assert!(eval
+        .evaluate_ip(v6_ok, ScopeAction::ActiveSafe)
+        .is_allowed());
     assert!(matches!(
         eval.evaluate_ip(v6_ex, ScopeAction::ActiveSafe),
         ScopeDecision::Deny {
@@ -3026,7 +3082,9 @@ out_of_scope = ["admin.simple-toml.example"]
     )
     .expect("imm");
     let imm_res = imm.fetch_programs(&mut state).await.expect("imm fetch");
-    assert!(matches!(imm_res, FeedFetchResult::Updated(ref v) if v.len() == 1 && !v[0].offers_bounty));
+    assert!(
+        matches!(imm_res, FeedFetchResult::Updated(ref v) if v.len() == 1 && !v[0].offers_bounty)
+    );
 
     let hp = HackenProofDirectConnector::new(
         Some(&format!("{base}/hackenproof.json")),
@@ -3035,7 +3093,9 @@ out_of_scope = ["admin.simple-toml.example"]
     )
     .expect("hp");
     let hp_res = hp.fetch_programs(&mut state).await.expect("hp fetch");
-    assert!(matches!(hp_res, FeedFetchResult::Updated(ref v) if v.len() == 1 && v[0].excludes.len() == 1));
+    assert!(
+        matches!(hp_res, FeedFetchResult::Updated(ref v) if v.len() == 1 && v[0].excludes.len() == 1)
+    );
 
     let dio = DiscloseIoConnector::new(
         Some(&format!("{base}/disclose.json")),
@@ -3102,7 +3162,10 @@ async fn unanchored_host_glob_and_chaos_zero_count_and_archive_ratio_coverage() 
 
     let mut tracked = BTreeMap::new();
     tracked.insert(prog.program_id.clone(), (&prog, &ast));
-    tracked.insert(inactive_prog.program_id.clone(), (&inactive_prog, &ast_inactive));
+    tracked.insert(
+        inactive_prog.program_id.clone(),
+        (&inactive_prog, &ast_inactive),
+    );
     let mut watermarks = BTreeMap::new();
     let entries = vec![
         ChaosIndexEntry {
@@ -3454,7 +3517,10 @@ fn ast_and_exporters_deep_branch_coverage_for_wave_d1() {
         }
     ));
     assert!(matches!(
-        ast.evaluate_cname_chain(&["metadata.google.internal".into()], ScopeAction::ActiveSafe),
+        ast.evaluate_cname_chain(
+            &["metadata.google.internal".into()],
+            ScopeAction::ActiveSafe
+        ),
         ScopeDecision::Deny {
             reason: ScopeDenyReason::HardBlockedInfra { .. }
         }
@@ -3637,7 +3703,11 @@ fn ast_and_exporters_deep_branch_coverage_for_wave_d1() {
     finalize_program_record(&mut passive_prog).expect("fin passive");
     let passive_ast = CompiledScopeAst::from_program(&passive_prog);
     assert!(matches!(
-        passive_ast.evaluate_connect_target("passive-host.edge.example", 443, ScopeAction::ActiveSafe),
+        passive_ast.evaluate_connect_target(
+            "passive-host.edge.example",
+            443,
+            ScopeAction::ActiveSafe
+        ),
         ScopeDecision::Deny {
             reason: ScopeDenyReason::PolicyDisallowed { .. }
         }
@@ -3730,10 +3800,1043 @@ fn ast_and_exporters_deep_branch_coverage_for_wave_d1() {
         &ChaosZipLimits::default()
     )
     .is_err());
-    assert!(extract_and_diff_chaos_zip(b"not-a-zip", &ast, &[], &ChaosZipLimits::default()).is_err());
+    assert!(
+        extract_and_diff_chaos_zip(b"not-a-zip", &ast, &[], &ChaosZipLimits::default()).is_err()
+    );
     let tiny_limits = ChaosZipLimits {
         max_compressed_bytes: 4,
         ..ChaosZipLimits::default()
     };
     assert!(extract_and_diff_chaos_zip(dir_zip_cur.get_ref(), &ast, &[], &tiny_limits).is_err());
+}
+
+#[test]
+fn v02_git_forge_org_exclusions_and_shared_exclusions_prevent_poisoning() {
+    // 1. 2-segment GitHub/GitLab/Bitbucket organization URLs parse as SourceRepo (repo="*")
+    //    and NEVER poison network evaluation as UnparseableNetwork (`#383 #1`).
+    assert_eq!(
+        canonicalize_source_repo_org("github.com/sendgrid").expect("gh org"),
+        ("github.com".into(), "sendgrid".into())
+    );
+    assert_eq!(
+        canonicalize_source_repo_org("https://github.com/supabase-community/").expect("gh url"),
+        ("github.com".into(), "supabase-community".into())
+    );
+    assert_eq!(
+        canonicalize_source_repo_org("https://gitlab.com/acme-group").expect("gl org"),
+        ("gitlab.com".into(), "acme-group".into())
+    );
+    assert_eq!(
+        canonicalize_source_repo_org("bitbucket.org/team-x").expect("bb org"),
+        ("bitbucket.org".into(), "team-x".into())
+    );
+    assert!(canonicalize_source_repo_org("https://example.com/onlyorg").is_err());
+    assert!(canonicalize_source_repo_org("github.com/org/repo").is_err());
+
+    let twilio = build_program(
+        "hackerone:twilio",
+        Platform::HackerOne,
+        vec![
+            ("*.twilio.com", None, true),
+            (
+                "repo:github.com/twilio/twilio-node",
+                Some("SOURCE_CODE"),
+                false,
+            ),
+            (
+                "repo:github.com/sendgrid/sendgrid-go",
+                Some("SOURCE_CODE"),
+                false,
+            ),
+            ("https://github.com/facebook", None, false),
+        ],
+        vec![
+            ("github.com/sendgrid", Some("SOURCE_CODE")),
+            (
+                "https://github.com/supabase-community/",
+                Some("SOURCE_CODE"),
+            ),
+            ("gitlab.com/excluded-org", Some("SOURCE_CODE")),
+            ("bitbucket.org/excluded-bb", None),
+        ],
+    );
+    assert!(matches!(
+        twilio.excludes[0].kind,
+        AssetKind::SourceRepo { ref repo, .. } if repo == "*"
+    ));
+    let twilio_ast = CompiledScopeAst::from_program(&twilio);
+    assert!(
+        !twilio_ast.has_unparseable_network_exclusion(),
+        "github.com/sendgrid org exclusion must not poison twilio AST"
+    );
+    assert!(twilio_ast
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "api.twilio.com".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    assert!(twilio_ast
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "twilio.com".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    // https://github.com/facebook must NEVER be allowed as an active web target!
+    assert!(!twilio_ast
+        .evaluate(
+            &ScopeCandidate::Url {
+                url: "https://github.com/facebook".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    // Org exclusion `github.com/sendgrid` excludes repos inside `sendgrid` while keeping `twilio`.
+    assert!(matches!(
+        twilio_ast.evaluate(
+            &ScopeCandidate::SourceRepo {
+                repo: "repo:github.com/sendgrid/sendgrid-go".into()
+            },
+            ScopeAction::WhiteboxRepo
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(twilio_ast
+        .evaluate(
+            &ScopeCandidate::SourceRepo {
+                repo: "repo:github.com/twilio/twilio-node".into()
+            },
+            ScopeAction::WhiteboxRepo
+        )
+        .is_allowed());
+
+    // Caplock & L.A.Z.A.R.U.S. exports succeed for twilio (no unparseable exclusion withholding).
+    let cap = export_caplock_toml(
+        &twilio,
+        &["api.twilio.com".into()],
+        PodProfile::Standard4Gb.budget(),
+        &CaplockExportOptions::default(),
+    )
+    .expect("caplock export");
+    assert!(
+        !cap.allow_domains.is_empty() || !cap.forward_allowlist.is_empty(),
+        "twilio caplock export must retain positive scope"
+    );
+
+    // 2. Legacy persisted UnsupportedManual `github.com/sendgrid` exclusion also never poisons AST.
+    let mut legacy = build_program(
+        "hackerone:legacy-twilio",
+        Platform::HackerOne,
+        vec![("api.legacy.example", None, false)],
+        vec![],
+    );
+    legacy.excludes.push(lodestone_core::ScopeRule {
+        rule_id: "legacy_gh_org".into(),
+        raw_identifier: "github.com/sendgrid".into(),
+        kind: AssetKind::UnsupportedManual {
+            raw_type: "source_code".into(),
+        },
+        canonical: "unsupported:github.com/sendgrid".into(),
+        is_exclusion: true,
+        eligible_for_bounty: false,
+        eligible_for_submission: false,
+        max_severity: None,
+        instruction: None,
+    });
+    let legacy_ast = CompiledScopeAst::from_program(&legacy);
+    assert!(!legacy_ast.has_unparseable_network_exclusion());
+    assert!(legacy_ast
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "api.legacy.example".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+
+    // 3. `is_concrete_network_exclusion` strictly classifies concrete network vs non-network/unparseable.
+    let concrete_cases = [
+        canonicalize_scope_identifier(
+            "bad.example.com",
+            None,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        canonicalize_scope_identifier(
+            "*.bad.example.com",
+            None,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        canonicalize_scope_identifier(
+            "https://bad.example.com/admin",
+            None,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        canonicalize_scope_identifier("203.0.113.5", None, true, false, false, false, None, None),
+        canonicalize_scope_identifier(
+            "203.0.113.0/24",
+            None,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        canonicalize_scope_identifier(
+            "*.amazonaws.com",
+            None,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        canonicalize_scope_identifier(
+            "https://*.bad.example.com/secret",
+            None,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        canonicalize_scope_identifier(
+            "staging-*.bad.example.com",
+            None,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+    ];
+    for rule in &concrete_cases {
+        assert!(
+            is_concrete_network_exclusion(rule),
+            "expected concrete network exclusion for `{}` ({:?})",
+            rule.raw_identifier,
+            rule.kind
+        );
+    }
+    let non_concrete_cases = [
+        canonicalize_scope_identifier("ok.example.com", None, false, false, true, true, None, None),
+        canonicalize_scope_identifier(
+            "github.com/sendgrid",
+            Some("SOURCE_CODE"),
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        canonicalize_scope_identifier(
+            "repo:github.com/acme/repo",
+            Some("SOURCE_CODE"),
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        canonicalize_scope_identifier(
+            "android:com.acme.app",
+            None,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        canonicalize_scope_identifier("AS13335", None, true, false, false, false, None, None),
+        canonicalize_scope_identifier(
+            "weird[[[broken.example",
+            None,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        canonicalize_scope_identifier(
+            "Social engineering",
+            None,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+    ];
+    for rule in &non_concrete_cases {
+        assert!(
+            !is_concrete_network_exclusion(rule),
+            "expected NON-concrete exclusion for `{}` ({:?})",
+            rule.raw_identifier,
+            rule.kind
+        );
+    }
+
+    // 4. SharedExclusions + `from_program_with_shared_exclusions` enforces cross-program concrete
+    //    network exclusions WITHOUT poisoning unrelated programs with unparseable exclusions.
+    let poisoned_prog = build_program(
+        "hackerone:poisoned",
+        Platform::HackerOne,
+        vec![("app.poisoned.example", None, false)],
+        vec![
+            ("weird[[[broken.example", None),
+            ("secret.clean.example", None),
+            ("*.blocked.clean.example", None),
+            ("https://app.clean.example/admin", None),
+            ("staging-*.clean.example", None),
+            ("203.0.113.55", None),
+            ("github.com/sendgrid", Some("SOURCE_CODE")),
+        ],
+    );
+    let clean_prog = build_program(
+        "hackerone:clean",
+        Platform::HackerOne,
+        vec![
+            ("*.clean.example", None, true),
+            ("203.0.113.0/24", None, false),
+        ],
+        vec![],
+    );
+    let shared = SharedExclusions::from_programs(&[poisoned_prog, clean_prog.clone()]);
+    assert_eq!(shared.rule_count(), 5);
+
+    let clean_ast = CompiledScopeAst::from_program_with_shared_exclusions(&clean_prog, shared);
+    assert!(!clean_ast.has_unparseable_network_exclusion());
+    assert!(clean_ast
+        .evaluate(
+            &ScopeCandidate::Host {
+                host: "api.clean.example".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    assert!(clean_ast
+        .evaluate(
+            &ScopeCandidate::Url {
+                url: "https://app.clean.example/public".into()
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+    assert!(clean_ast
+        .evaluate(
+            &ScopeCandidate::Ip {
+                ip: "203.0.113.10".parse().expect("ip")
+            },
+            ScopeAction::ActiveSafe
+        )
+        .is_allowed());
+
+    for denied_host in [
+        "secret.clean.example",
+        "sub.blocked.clean.example",
+        "staging-42.clean.example",
+    ] {
+        assert!(
+            matches!(
+                clean_ast.evaluate(
+                    &ScopeCandidate::Host {
+                        host: denied_host.into()
+                    },
+                    ScopeAction::ActiveSafe
+                ),
+                ScopeDecision::Deny {
+                    reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+                }
+            ),
+            "shared exclusion must block `{denied_host}`"
+        );
+    }
+    assert!(matches!(
+        clean_ast.evaluate(
+            &ScopeCandidate::Url {
+                url: "https://app.clean.example/ADMIN/panel".into()
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(matches!(
+        clean_ast.evaluate(
+            &ScopeCandidate::Ip {
+                ip: "203.0.113.55".parse().expect("ip")
+            },
+            ScopeAction::ActiveSafe
+        ),
+        ScopeDecision::Deny {
+            reason: ScopeDenyReason::ExplicitlyExcluded { .. }
+        }
+    ));
+    assert!(clean_ast.wildcard_has_overlapping_exclusion("clean.example"));
+
+    // Scale check: compiling 500 programs against 1,000 shared exclusions stays O(total_rules) & fast.
+    let global_rules: Vec<lodestone_core::ScopeRule> = (0..1_000)
+        .map(|i| {
+            canonicalize_scope_identifier(
+                &format!("excl-{i}.global.example"),
+                None,
+                true,
+                false,
+                false,
+                false,
+                None,
+                None,
+            )
+        })
+        .collect();
+    let t0 = Instant::now();
+    let shared_large = SharedExclusions::from_rules(&global_rules);
+    assert_eq!(shared_large.rule_count(), 1_000);
+    let asts: Vec<CompiledScopeAst> = (0..500)
+        .map(|i| {
+            let p = build_program(
+                &format!("hackerone:scale-{i}"),
+                Platform::HackerOne,
+                vec![(&format!("*.prog-{i}.example"), None, true)],
+                vec![],
+            );
+            CompiledScopeAst::from_program_with_shared_exclusions(&p, Arc::clone(&shared_large))
+        })
+        .collect();
+    assert_eq!(asts.len(), 500);
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "500 programs with 1,000 shared exclusions took {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn v02_third_party_app_stores_and_block_explorers_never_url_prefix() {
+    let play_1 = canonicalize_scope_identifier(
+        "https://play.google.com/store/apps/details?id=com.bitoasis&hl=en",
+        Some("GOOGLE_PLAY_APP_ID"),
+        false,
+        false,
+        true,
+        true,
+        None,
+        None,
+    );
+    assert_eq!(
+        play_1.kind,
+        AssetKind::MobileAppId {
+            store: "android".into(),
+            app_id: "com.bitoasis".into(),
+        }
+    );
+    assert_eq!(play_1.canonical, "android:com.bitoasis");
+
+    let play_schemeless = canonicalize_scope_identifier(
+        "play.google.com/store/apps/details?id=br.com.xp.carteira",
+        None,
+        false,
+        false,
+        true,
+        true,
+        None,
+        None,
+    );
+    assert_eq!(
+        play_schemeless.kind,
+        AssetKind::MobileAppId {
+            store: "android".into(),
+            app_id: "br.com.xp.carteira".into(),
+        }
+    );
+
+    let play_dev = canonicalize_scope_identifier(
+        "https://play.google.com/store/apps/developer?id=AcmeCorp",
+        None,
+        false,
+        false,
+        true,
+        true,
+        None,
+        None,
+    );
+    assert!(matches!(play_dev.kind, AssetKind::UnsupportedManual { .. }));
+
+    let apple_1 = canonicalize_scope_identifier(
+        "https://apps.apple.com/br/app/clear/id6447694643",
+        Some("APPLE_STORE_APP_ID"),
+        false,
+        false,
+        true,
+        true,
+        None,
+        None,
+    );
+    assert_eq!(
+        apple_1.kind,
+        AssetKind::MobileAppId {
+            store: "ios".into(),
+            app_id: "id6447694643".into(),
+        }
+    );
+    assert_eq!(apple_1.canonical, "ios:id6447694643");
+
+    let itunes_1 = canonicalize_scope_identifier(
+        "https://itunes.apple.com/us/app/my-app/id987654321?mt=8",
+        None,
+        false,
+        false,
+        true,
+        true,
+        None,
+        None,
+    );
+    assert_eq!(
+        itunes_1.kind,
+        AssetKind::MobileAppId {
+            store: "ios".into(),
+            app_id: "id987654321".into(),
+        }
+    );
+
+    let apple_dev = canonicalize_scope_identifier(
+        "https://apps.apple.com/us/developer/acme/id123456",
+        None,
+        false,
+        false,
+        true,
+        true,
+        None,
+        None,
+    );
+    assert!(matches!(
+        apple_dev.kind,
+        AssetKind::UnsupportedManual { .. }
+    ));
+
+    let explorer_urls = [
+        "https://etherscan.io/address/0x1be98ff2d1fb66abcb9809c6dc90dede1f97eec8",
+        "https://bscscan.com/address/0x1234",
+        "https://polygonscan.com/token/0x1234",
+        "https://arbiscan.io/address/0x1234",
+        "https://basescan.org/address/0xf469eC9dEBf7F0adEBA4d1Db2FF5c70707bEeB30",
+        "https://optimistic.etherscan.io/address/0x1234",
+        "https://snowtrace.io/address/0x1234",
+        "https://solscan.io/account/B2RFzpckwjtHXHMrPMKarg6Cj6xkSdT6mru4gJiJE87L",
+        "https://ftmscan.com/address/0x1234",
+        "https://celoscan.io/address/0x1234",
+        "https://gnosisscan.io/address/0x1234",
+        "etherscan.io/address/0x1234",
+    ];
+    for url in explorer_urls {
+        let rule = canonicalize_scope_identifier(url, None, false, false, true, true, None, None);
+        assert!(
+            matches!(rule.kind, AssetKind::UnsupportedManual { .. }),
+            "block explorer `{url}` must be UnsupportedManual, got {:?}",
+            rule.kind
+        );
+    }
+
+    // None of these third-party store or block-explorer URLs may be allowed as active web URLs!
+    let prog = build_program(
+        "hackerone:third-party",
+        Platform::HackerOne,
+        vec![
+            (
+                "https://play.google.com/store/apps/details?id=com.bitoasis&hl=en",
+                None,
+                false,
+            ),
+            (
+                "https://apps.apple.com/br/app/clear/id6447694643",
+                None,
+                false,
+            ),
+            (
+                "https://etherscan.io/address/0x1be98ff2d1fb66abcb9809c6dc90dede1f97eec8",
+                None,
+                false,
+            ),
+            (
+                "https://optimistic.etherscan.io/address/0x1234",
+                None,
+                false,
+            ),
+        ],
+        vec![],
+    );
+    let ast = CompiledScopeAst::from_program(&prog);
+    for forbidden_web in [
+        "https://play.google.com/store/apps/details",
+        "https://play.google.com/store/apps/details?id=com.bitoasis",
+        "https://apps.apple.com/br/app/clear/id6447694643",
+        "https://etherscan.io/address/0x1be98ff2d1fb66abcb9809c6dc90dede1f97eec8",
+        "https://optimistic.etherscan.io/address/0x1234",
+    ] {
+        assert!(
+            !ast.evaluate(
+                &ScopeCandidate::Url {
+                    url: forbidden_web.into()
+                },
+                ScopeAction::ActiveSafe
+            )
+            .is_allowed(),
+            "third-party URL `{forbidden_web}` must NEVER be authorized as active web target"
+        );
+    }
+    assert!(ast.contains_mobile_app("android", "com.bitoasis"));
+    assert!(ast.contains_mobile_app("ios", "id6447694643"));
+}
+
+#[test]
+fn v02_connectors_bounty_targets_schema_parity_intigriti_slugs_and_sla() {
+    // 1. HackerOne live schema: plural `offers_bounties` + SLA metrics into ProgramPolicy (`#383 #2`, `#9`).
+    let h1_json = serde_json::json!([
+        {
+            "name": "Omarchy",
+            "handle": "omarchy",
+            "url": "https://hackerone.com/omarchy",
+            "offers_bounties": true,
+            "managed_program": false,
+            "submission_state": "open",
+            "average_time_to_first_program_response": 54.0,
+            "average_time_to_bounty_awarded": 120.5,
+            "response_efficiency_percentage": 83,
+            "targets": {
+                "in_scope": [{"asset_identifier": "app.omarchy.example", "asset_type": "URL"}],
+                "out_of_scope": [{"asset_identifier": "github.com/sendgrid", "asset_type": "SOURCE_CODE"}]
+            }
+        },
+        {
+            "name": "H1 VDP",
+            "handle": "h1-vdp",
+            "url": "https://hackerone.com/h1-vdp",
+            "offers_bounties": false,
+            "submission_state": "open",
+            "targets": {"in_scope": [], "out_of_scope": []}
+        }
+    ]);
+    let h1_recs = parse_bounty_targets_platform_json(
+        Platform::HackerOne,
+        h1_json.to_string().as_bytes(),
+        1_767_000_000,
+    )
+    .expect("parse h1");
+    assert_eq!(h1_recs.len(), 2);
+    assert!(h1_recs[0].offers_bounty);
+    assert_eq!(
+        h1_recs[0].policy.average_time_to_first_response_hours,
+        Some(54.0)
+    );
+    assert_eq!(h1_recs[0].policy.average_time_to_bounty_hours, Some(120.5));
+    assert_eq!(h1_recs[0].policy.response_efficiency_percentage, Some(83.0));
+    assert!(!h1_recs[1].offers_bounty);
+    assert_eq!(h1_recs[1].policy.average_time_to_first_response_hours, None);
+
+    // 2. Intigriti live schema: nested `max_bounty`/`min_bounty` objects + `company_handle` slugging (`#383 #2`, `#3`).
+    let ig_json = serde_json::json!([
+        {
+            "name": "1Password Bug Bounty Program",
+            "company_handle": "onepassword",
+            "handle": "1passwordbugbountyprogram",
+            "url": "https://www.intigriti.com/programs/onepassword/1passwordbugbountyprogram/detail",
+            "status": "open",
+            "min_bounty": {"value": 50, "currency": "USD"},
+            "max_bounty": {"value": 30000, "currency": "USD"},
+            "targets": {"in_scope": [], "out_of_scope": []}
+        },
+        {
+            "name": "Posten Bring Responsible Disclosure",
+            "company_handle": "postenbringas",
+            "handle": "vdp",
+            "url": "https://www.intigriti.com/programs/postenbringas/vdp/detail",
+            "status": "open",
+            "min_bounty": {"value": 0, "currency": "EUR"},
+            "max_bounty": {"value": 0, "currency": "EUR"},
+            "targets": {"in_scope": [], "out_of_scope": []}
+        },
+        {
+            "name": "Showpad VDP",
+            "company_handle": "showpad",
+            "handle": "vdp",
+            "url": "https://www.intigriti.com/programs/showpad/vdp/detail",
+            "status": "open",
+            "max_bounty": {"value": 0, "currency": "USD"},
+            "targets": {"in_scope": [], "out_of_scope": []}
+        },
+        {
+            "name": "Aikido",
+            "company_handle": "aikido",
+            "handle": "aikido",
+            "status": "open",
+            "max_bounty": {"value": 5000.5, "currency": "EUR"},
+            "targets": {"in_scope": [], "out_of_scope": []}
+        }
+    ]);
+    let ig_recs = parse_bounty_targets_platform_json(
+        Platform::Intigriti,
+        ig_json.to_string().as_bytes(),
+        1_767_000_000,
+    )
+    .expect("parse intigriti");
+    assert_eq!(ig_recs.len(), 4);
+    assert_eq!(
+        ig_recs[0].program_id,
+        "intigriti:onepassword-1passwordbugbountyprogram"
+    );
+    assert!(ig_recs[0].offers_bounty);
+    assert_eq!(ig_recs[0].payout_table.critical, Some((15_000, 30_000)));
+    assert_eq!(ig_recs[0].payout_table.low, Some((50, 3_000)));
+    // Zero collision between postenbringas/vdp and showpad/vdp!
+    assert_eq!(ig_recs[1].program_id, "intigriti:postenbringas-vdp");
+    assert!(!ig_recs[1].offers_bounty);
+    assert_eq!(ig_recs[2].program_id, "intigriti:showpad-vdp");
+    assert!(!ig_recs[2].offers_bounty);
+    assert_eq!(ig_recs[3].program_id, "intigriti:aikido");
+    assert!(ig_recs[3].offers_bounty);
+    assert_eq!(ig_recs[3].payout_table.critical, Some((2_500, 5_000)));
+
+    // 3. Bugcrowd `managed_by_bugcrowd` & YesWeHack `disabled` (`#383 #9`).
+    let bc_json = serde_json::json!([{
+        "name": "CoinDesk Data",
+        "url": "https://bugcrowd.com/engagements/ccdata",
+        "managed_by_bugcrowd": true,
+        "safe_harbor": "full",
+        "max_payout": 7500,
+        "targets": {"in_scope": [], "out_of_scope": []}
+    }]);
+    let bc_recs = parse_bounty_targets_platform_json(
+        Platform::Bugcrowd,
+        bc_json.to_string().as_bytes(),
+        1_767_000_000,
+    )
+    .expect("parse bc");
+    assert!(bc_recs[0].managed);
+    assert!(bc_recs[0].offers_bounty);
+
+    let ywh_json = serde_json::json!([
+        {"id": "enabled-ywh", "name": "Enabled", "disabled": false, "max_bounty": 2000, "targets": {"in_scope": [], "out_of_scope": []}},
+        {"id": "disabled-ywh", "name": "Disabled", "disabled": true, "max_bounty": 2000, "targets": {"in_scope": [], "out_of_scope": []}}
+    ]);
+    let ywh_recs = parse_bounty_targets_platform_json(
+        Platform::YesWeHack,
+        ywh_json.to_string().as_bytes(),
+        1_767_000_000,
+    )
+    .expect("parse ywh");
+    assert!(ywh_recs[0].active);
+    assert!(!ywh_recs[1].active);
+
+    // 4. DEFAULT_FEED_USER_AGENT dynamically tracks CARGO_PKG_VERSION (`#381`).
+    assert_eq!(
+        lodestone_scope::connectors::DEFAULT_FEED_USER_AGENT,
+        format!(
+            "lodestone-scope/{} (+https://github.com/xonoxitron/lodestone)",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+}
+
+#[tokio::test]
+async fn v02_chaos_zip_url_validation_retained_count_and_bounded_concurrent_sync() {
+    // 1. Live Chaos filenames with `&`, `!`, `(`, `)`, non-ASCII UTF-8, and `..zip` pass validation (`#383 #11`).
+    for ok_url in [
+        "https://chaos-data.projectdiscovery.io/abercrombie_&_fitch_management_co..zip",
+        "https://chaos-data.projectdiscovery.io/at&t.zip",
+        "https://chaos-data.projectdiscovery.io/h&m_group.zip",
+        "https://chaos-data.projectdiscovery.io/engel_&_völkers.zip",
+        "https://chaos-data.projectdiscovery.io/mon_espace_santé.zip",
+        "https://chaos-data.projectdiscovery.io/walla!_communication.zip",
+        "https://chaos-data.projectdiscovery.io/u.s._dept_of_health_&_human_services_(hhs).zip",
+    ] {
+        assert!(
+            validate_chaos_zip_url(ok_url).is_ok(),
+            "expected valid live Chaos URL `{ok_url}`"
+        );
+    }
+    for bad_url in [
+        "https://chaos-data.projectdiscovery.io/../secret.zip",
+        "https://chaos-data.projectdiscovery.io/sub/foo.zip",
+        "https://chaos-data.projectdiscovery.io/foo\\bar.zip",
+        "https://chaos-data.projectdiscovery.io/..zip",
+        "https://chaos-data.projectdiscovery.io/.hidden.zip",
+        "https://chaos-data.projectdiscovery.io/.zip",
+        "https://chaos-data.projectdiscovery.io/foo%2fbar.zip",
+        "https://chaos-data.projectdiscovery.io/foo?a=1.zip",
+        "https://chaos-data.projectdiscovery.io/foo#bar.zip",
+        "https://chaos-data.projectdiscovery.io/foo bar.zip",
+        "https://chaos-data.projectdiscovery.io/foo\nbar.zip",
+        "http://chaos-data.projectdiscovery.io/at&t.zip",
+        "https://evil.example/at&t.zip",
+    ] {
+        assert!(
+            validate_chaos_zip_url(bad_url).is_err(),
+            "expected rejected Chaos URL `{bad_url}`"
+        );
+    }
+
+    // Intigriti Chaos program_id aligns with `company-handle`!
+    let ig_entry = ChaosIndexEntry {
+        name: "Tweakers".into(),
+        program_url: "https://app.intigriti.com/programs/dpgm/tweakers/detail".into(),
+        url: "https://chaos-data.projectdiscovery.io/tweakers.zip".into(),
+        count: 10,
+        change: 1,
+        is_new: false,
+        platform: "intigriti".into(),
+        bounty: true,
+        last_updated: "2026-01-01T00:00:00Z".into(),
+        swag: false,
+    };
+    assert_eq!(
+        canonical_chaos_program_id(&ig_entry),
+        "intigriti:dpgm-tweakers"
+    );
+
+    // 2. Live loopback concurrent sync verifying retained `last_count`, `max_archives`, `program_filter`.
+    let make_zip = |lines: &[&str]| -> Vec<u8> {
+        let mut cur = Cursor::new(Vec::new());
+        {
+            let mut w = ZipWriter::new(&mut cur);
+            w.start_file(
+                "subs.txt",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .expect("start");
+            let body = lines.join("\n");
+            w.write_all(body.as_bytes()).expect("write");
+            w.finish().expect("fin");
+        }
+        cur.into_inner()
+    };
+
+    let zip_alpha = make_zip(&[
+        "a1.alpha.example",
+        "a2.alpha.example",
+        "oos.other.example",
+        "u003ebad.alpha.example",
+    ]);
+    let zip_beta = make_zip(&["b1.beta.example", "b2.beta.example", "b3.beta.example"]);
+    let zip_gamma = make_zip(&["g1.gamma.example"]);
+
+    let app = Router::new()
+        .route(
+            "/alpha.zip",
+            get({
+                let z = zip_alpha.clone();
+                move || {
+                    let z = z.clone();
+                    async move { (StatusCode::OK, z) }
+                }
+            }),
+        )
+        .route(
+            "/beta.zip",
+            get({
+                let z = zip_beta.clone();
+                move || {
+                    let z = z.clone();
+                    async move { (StatusCode::OK, z) }
+                }
+            }),
+        )
+        .route(
+            "/gamma.zip",
+            get({
+                let z = zip_gamma.clone();
+                move || {
+                    let z = z.clone();
+                    async move { (StatusCode::OK, z) }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+
+    let prog_a = build_program(
+        "hackerone:alpha",
+        Platform::HackerOne,
+        vec![("*.alpha.example", None, true)],
+        vec![],
+    );
+    let prog_b = build_program(
+        "hackerone:beta",
+        Platform::HackerOne,
+        vec![("*.beta.example", None, true)],
+        vec![],
+    );
+    let prog_g = build_program(
+        "hackerone:gamma",
+        Platform::HackerOne,
+        vec![("*.gamma.example", None, true)],
+        vec![],
+    );
+    let ast_a = CompiledScopeAst::from_program(&prog_a);
+    let ast_b = CompiledScopeAst::from_program(&prog_b);
+    let ast_g = CompiledScopeAst::from_program(&prog_g);
+
+    let mut tracked: BTreeMap<String, (&ProgramRecord, &CompiledScopeAst)> = BTreeMap::new();
+    tracked.insert(prog_a.program_id.clone(), (&prog_a, &ast_a));
+    tracked.insert(prog_b.program_id.clone(), (&prog_b, &ast_b));
+    tracked.insert(prog_g.program_id.clone(), (&prog_g, &ast_g));
+
+    let entries = vec![
+        ChaosIndexEntry {
+            name: "Alpha".into(),
+            program_url: "https://hackerone.com/alpha".into(),
+            url: format!("{base}/alpha.zip"),
+            count: 999, // Upstream raw count deliberately far larger than 2 in-scope hashes!
+            change: 2,
+            is_new: false,
+            platform: "hackerone".into(),
+            bounty: true,
+            last_updated: "2026-06-01T00:00:00Z".into(),
+            swag: false,
+        },
+        ChaosIndexEntry {
+            name: "Beta".into(),
+            program_url: "https://hackerone.com/beta".into(),
+            url: format!("{base}/beta.zip"),
+            count: 500,
+            change: 3,
+            is_new: false,
+            platform: "hackerone".into(),
+            bounty: true,
+            last_updated: "2026-06-01T00:00:00Z".into(),
+            swag: false,
+        },
+        ChaosIndexEntry {
+            name: "Gamma".into(),
+            program_url: "https://hackerone.com/gamma".into(),
+            url: format!("{base}/gamma.zip"),
+            count: 100,
+            change: 1,
+            is_new: false,
+            platform: "hackerone".into(),
+            bounty: true,
+            last_updated: "2026-06-01T00:00:00Z".into(),
+            swag: false,
+        },
+    ];
+
+    let connector =
+        ChaosPublicDatasetConnector::with_loopback_test_base(&base, Duration::from_secs(5))
+            .expect("connector");
+
+    // A. `program_filter` matches only `beta` and stores retained hash count `3` (NOT `500`!).
+    let mut wm_filtered: BTreeMap<String, ChaosProgramWatermark> = BTreeMap::new();
+    let (_, stats_f) = connector
+        .sync_tracked_programs_with_config(
+            &entries,
+            &tracked,
+            &mut wm_filtered,
+            PodProfile::Standard4Gb.budget(),
+            1_767_000_000,
+            &ChaosSyncConfig {
+                max_archives: None,
+                program_filter: Some("beta".into()),
+                max_concurrency: 4,
+            },
+        )
+        .await
+        .expect("filtered sync");
+    assert_eq!(stats_f.archives_streamed, 1);
+    assert_eq!(stats_f.new_subdomains_emitted, 3);
+    assert_eq!(wm_filtered.len(), 1);
+    assert_eq!(wm_filtered["hackerone:beta"].last_count, 3);
+
+    // B. `max_archives: Some(1)` caps archive streaming to 1 even with 3 eligible entries!
+    let mut wm_capped: BTreeMap<String, ChaosProgramWatermark> = BTreeMap::new();
+    let (_, stats_c) = connector
+        .sync_tracked_programs_with_config(
+            &entries,
+            &tracked,
+            &mut wm_capped,
+            PodProfile::Standard4Gb.budget(),
+            1_767_000_000,
+            &ChaosSyncConfig {
+                max_archives: Some(1),
+                program_filter: None,
+                max_concurrency: 4,
+            },
+        )
+        .await
+        .expect("capped sync");
+    assert_eq!(stats_c.archives_streamed, 1);
+    assert_eq!(wm_capped.len(), 1);
+    assert_eq!(wm_capped["hackerone:alpha"].last_count, 2); // 2 in-scope hashes, NOT 999!
+
+    // C. Full concurrent sync streams all 3 with deterministic ordering & exact retained counts.
+    let mut wm_all: BTreeMap<String, ChaosProgramWatermark> = BTreeMap::new();
+    let (events_all, stats_all) = connector
+        .sync_tracked_programs_with_config(
+            &entries,
+            &tracked,
+            &mut wm_all,
+            PodProfile::Standard4Gb.budget(),
+            1_767_000_000,
+            &ChaosSyncConfig::default(),
+        )
+        .await
+        .expect("all sync");
+    assert_eq!(stats_all.archives_streamed, 3);
+    assert_eq!(stats_all.new_subdomains_emitted, 6);
+    assert_eq!(stats_all.out_of_scope_dropped, 1);
+    assert_eq!(stats_all.dirty_lines_dropped, 1);
+    assert_eq!(wm_all["hackerone:alpha"].last_count, 2);
+    assert_eq!(wm_all["hackerone:beta"].last_count, 3);
+    assert_eq!(wm_all["hackerone:gamma"].last_count, 1);
+    // Deterministic order: alpha events precede beta events which precede gamma events.
+    let sub_progs: Vec<&str> = events_all
+        .iter()
+        .filter(|e| e.kind == DeltaEventKind::SubdomainNewlyResolved)
+        .map(|e| e.program_id.as_str())
+        .collect();
+    assert_eq!(
+        sub_progs,
+        vec![
+            "hackerone:alpha",
+            "hackerone:alpha",
+            "hackerone:beta",
+            "hackerone:beta",
+            "hackerone:beta",
+            "hackerone:gamma",
+        ]
+    );
+
+    server.abort();
 }

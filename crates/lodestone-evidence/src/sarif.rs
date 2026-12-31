@@ -209,9 +209,8 @@ fn find_json_escaped_quote_end(
                         return (close_idx, (close_idx + 2).min(line_end), false, true);
                     }
                 }
-                let ends_with_escaped = i >= val_start + 2
-                    && bytes[i - 2] == b'\\'
-                    && bytes[i - 1] == b'"';
+                let ends_with_escaped =
+                    i >= val_start + 2 && bytes[i - 2] == b'\\' && bytes[i - 1] == b'"';
                 let val_end = if ends_with_escaped { i - 2 } else { i };
                 return (val_end, i, was_concatenated, ends_with_escaped);
             } else if b == b'\\' && i + 1 < line_end {
@@ -221,9 +220,8 @@ fn find_json_escaped_quote_end(
                             return (close_idx, (close_idx + 2).min(line_end), false, true);
                         }
                     }
-                    let ends_with_escaped = i >= val_start + 2
-                        && bytes[i - 2] == b'\\'
-                        && bytes[i - 1] == b'"';
+                    let ends_with_escaped =
+                        i >= val_start + 2 && bytes[i - 2] == b'\\' && bytes[i - 1] == b'"';
                     let val_end = if ends_with_escaped { i - 2 } else { i };
                     return (val_end, i, was_concatenated, ends_with_escaped);
                 }
@@ -407,15 +405,18 @@ fn classify_header_redaction<'a>(
     }
 
     if !was_concatenated
-        && (trimmed.is_empty()
-            || matches!(trimmed, "<REDACTED_HEADER>" | "<REDACTED_API_KEY>"))
+        && (trimmed.is_empty() || matches!(trimmed, "<REDACTED_HEADER>" | "<REDACTED_API_KEY>"))
     {
         return None;
     }
     Some(HeaderRedaction::ApiKey)
 }
 
-fn emit_masked_header_placeholder(buf: &mut String, headers: &mut Vec<String>, header_text: String) {
+fn emit_masked_header_placeholder(
+    buf: &mut String,
+    headers: &mut Vec<String>,
+    header_text: String,
+) {
     let idx = headers.len();
     headers.push(header_text);
     buf.push('\0');
@@ -487,12 +488,7 @@ fn scrub_extra_disclosure_headers_inner<'a>(
         };
         let match_start = full.start();
         let val_start = full.end();
-        let hdr_name = full
-            .as_str()
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .trim_end();
+        let hdr_name = full.as_str().split(':').next().unwrap_or("").trim_end();
 
         let line_end = input[val_start..]
             .find(['\r', '\n'])
@@ -674,7 +670,9 @@ pub fn scrub_for_disclosure(input: &str) -> String {
         restore_masked_headers(redacted_cow.as_ref(), &masked_headers)
     };
     if redactor_hits > 0 {
-        if let std::borrow::Cow::Owned(updated) = scrub_extra_disclosure_headers_inner(&scrubbed, None) {
+        if let std::borrow::Cow::Owned(updated) =
+            scrub_extra_disclosure_headers_inner(&scrubbed, None)
+        {
             scrubbed = updated;
         }
     }
@@ -1194,9 +1192,7 @@ mod tests {
             cve_id: None,
             cvss_vector: Some("CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N".into()),
             cvss_score: Some(6.5),
-            redacted_evidence: format!(
-                "{aws_tok} Cookie: session=secret_cookie_1234567890"
-            ),
+            redacted_evidence: format!("{aws_tok} Cookie: session=secret_cookie_1234567890"),
             oracle_receipt: Some(receipt),
             duplicate_risk: None,
             first_seen_unix: 1_700_000_000,
@@ -1739,7 +1735,8 @@ mod tests {
     }
 
     #[test]
-    fn scrub_for_disclosure_is_linear_on_repeated_escaped_and_unclosed_quotes_and_preserves_json_escaped_curl() {
+    fn scrub_for_disclosure_is_linear_on_repeated_escaped_and_unclosed_quotes_and_preserves_json_escaped_curl(
+    ) {
         // 1. JSON-escaped curl header preserves trailing `https://ex.com` and valid JSON structure.
         let json_escaped =
             r#"{"cmd":"curl -H \"Authorization: Bearer SECRET_TOKEN_999\" https://ex.com"}"#;

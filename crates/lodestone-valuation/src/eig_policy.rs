@@ -229,10 +229,7 @@ pub fn shannon_entropy_bits(probs: &[f64]) -> f64 {
 /// Zero-allocation EIG calculation when `b` is already normalized and each row of `likelihoods`
 /// is already normalized (stack fast path for `h <= MAX_JOINT_HYPOTHESES`).
 #[inline]
-fn compute_eig_bits_from_normalized(
-    b: &[f64],
-    rows: &[[f64; NUM_OUTCOME_BUCKETS]],
-) -> f64 {
+fn compute_eig_bits_from_normalized(b: &[f64], rows: &[[f64; NUM_OUTCOME_BUCKETS]]) -> f64 {
     let h = b.len().min(rows.len());
     if h <= 1 {
         return 0.0;
@@ -770,7 +767,9 @@ impl ExpectedInformationGainPlanner {
                     remaining_entropy_bits: remaining_h,
                     reason: format!(
                         "eig_roi_below_floor (best={:.3} < {:.3}, eig={:.4} bits)",
-                        best.eig_roi_usd_bits_per_step, self.config.min_eig_roi_floor, best.eig_bits
+                        best.eig_roi_usd_bits_per_step,
+                        self.config.min_eig_roi_floor,
+                        best.eig_bits
                     ),
                 },
                 ranked,
@@ -1218,6 +1217,9 @@ pub struct TestAccountRoiPlan {
 /// Complete Control-Plane / CLI / MCP / TUI / Web UI DTO combining EIG planning and role-policy analysis.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EigPolicySummary {
+    /// Canonical owning program identifier (e.g. `"hackerone:acme"`) for exact cross-frontier joins.
+    #[serde(default)]
+    pub program_id: String,
     /// Canonical target identifier.
     pub target_id: String,
     /// Actionable EIG sequential decision.
@@ -1234,6 +1236,16 @@ pub struct EigPolicySummary {
     pub passive_analysis_only: bool,
     /// Attests that automated disclosure submission is strictly prohibited.
     pub auto_submit_prohibited: bool,
+}
+
+impl EigPolicySummary {
+    /// Attaches the owning canonical `program_id` (scrubbed via [`SecretRedactor`]) to this summary.
+    #[must_use]
+    pub fn with_program_id(mut self, program_id: impl Into<String>) -> Self {
+        let raw = program_id.into();
+        self.program_id = SecretRedactor::new().scrub(raw.trim());
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1495,7 +1507,10 @@ impl RolePolicyMatrixSolver {
     /// Evaluates all algebraic access-control invariants using a precomputed role partial-order
     /// `hierarchy` (avoiding duplicate `infer_role_hierarchy()` work inside [`Self::summarize_with_eig`]).
     #[must_use]
-    pub fn detect_anomalies_with_hierarchy(&self, hierarchy: &[RoleOrderEdge]) -> Vec<PolicyAnomaly> {
+    pub fn detect_anomalies_with_hierarchy(
+        &self,
+        hierarchy: &[RoleOrderEdge],
+    ) -> Vec<PolicyAnomaly> {
         let mut anomalies = Vec::new();
 
         // Index observed cells by (resource_template, verb) for O(R) pairwise comparison.
@@ -1875,6 +1890,7 @@ impl RolePolicyMatrixSolver {
         );
 
         EigPolicySummary {
+            program_id: String::new(),
             target_id: self.redactor.scrub(target_id),
             eig_decision,
             top_action_rankings,
@@ -2717,11 +2733,9 @@ mod tests {
         });
 
         let hierarchy = solver.infer_role_hierarchy();
-        assert!(hierarchy
-            .iter()
-            .any(|e| e.lower_role == "member_basic"
-                && e.higher_role == "member_power"
-                && e.basis == "allow_set_inclusion"));
+        assert!(hierarchy.iter().any(|e| e.lower_role == "member_basic"
+            && e.higher_role == "member_power"
+            && e.basis == "allow_set_inclusion"));
 
         let anomalies = solver.detect_anomalies_with_hierarchy(&hierarchy);
         assert_eq!(anomalies, solver.detect_anomalies());
@@ -2751,7 +2765,10 @@ mod tests {
             2,
             true,
         );
-        assert!(matches!(summary.eig_decision, EigPlanDecision::OptimalStop { .. }));
+        assert!(matches!(
+            summary.eig_decision,
+            EigPlanDecision::OptimalStop { .. }
+        ));
         assert!(!summary.top_action_rankings.is_empty());
 
         // 4. Enum & utility branch coverage (PolicyVerb, PolicyAnomalyKind, TestAccountTier, >32 hyps)
@@ -2771,7 +2788,10 @@ mod tests {
             assert_eq!(parsed, expected);
             assert!(!parsed.as_str().is_empty());
         }
-        assert_eq!(PolicyAnomalyKind::PrivilegeInversion.as_str(), "privilege_inversion");
+        assert_eq!(
+            PolicyAnomalyKind::PrivilegeInversion.as_str(),
+            "privilege_inversion"
+        );
         assert_eq!(
             PolicyAnomalyKind::CrossTenantSymmetryGap.as_str(),
             "cross_tenant_symmetry_gap"
@@ -2780,7 +2800,10 @@ mod tests {
             PolicyAnomalyKind::VerbMethodSymmetryGap.as_str(),
             "verb_method_symmetry_gap"
         );
-        assert_eq!(TestAccountTier::SingleUserAccount.as_str(), "single_user_account");
+        assert_eq!(
+            TestAccountTier::SingleUserAccount.as_str(),
+            "single_user_account"
+        );
         assert_eq!(
             TestAccountTier::DualPeerTenantAccounts.as_str(),
             "dual_peer_tenant_accounts"
@@ -2804,11 +2827,20 @@ mod tests {
         assert_eq!(compute_joint_eig_bits(&[0.5, 0.5], &[]), 0.0);
         assert_eq!(compute_joint_eig_bits(&[0.5, 0.5], &[vec![[0.5; 4]]]), 0.0);
         assert_eq!(
-            parameterize_resource_template("http://user:pass@host.test/api/:orgId/550e8400-e29b-41d4-a716-446655440000"),
+            parameterize_resource_template(
+                "http://user:pass@host.test/api/:orgId/550e8400-e29b-41d4-a716-446655440000"
+            ),
             "/api/{id}/{id}"
         );
         assert_eq!(parameterize_resource_template("   "), "");
         assert_eq!(parameterize_resource_template("user@host/"), "/");
-        assert!(planner.update_belief(&[], ProbeAction::PassiveInspect, ProbeOutcomeBucket::NoSignal).posterior.is_empty());
+        assert!(planner
+            .update_belief(
+                &[],
+                ProbeAction::PassiveInspect,
+                ProbeOutcomeBucket::NoSignal
+            )
+            .posterior
+            .is_empty());
     }
 }

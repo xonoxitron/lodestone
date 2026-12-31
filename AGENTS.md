@@ -22,12 +22,12 @@ This document defines the non-negotiable engineering invariants, authorized pent
    - Never add active exploitation payloads, live `metamorph` counter-deception subcommands (`pow`, `trap-bypass`, `stealth`, `trap`, `exposure`), or bug bounty platform submission HTTP calls.
    - Every verified finding MUST carry a validated anti-forgery `OracleProofReceipt` (`>= 2/3` strict-majority positive replays + rejected negative control) and MUST halt strictly at `FindingStatus::PendingHumanReview`.
 4. **FIDES/CaMeL Information-Flow Control & Secret Hygiene:**
-   - Wrap all untrusted remote HTTP/DNS/artifact inputs in `Untrusted<T>`, maintain monotone `FidesLabel::join`, pass through deterministic `declassify_http_response`, enforce `CapabilitySinkPolicy::evaluate_sink`, and wrap Tier 1.5/2/3 prompt excerpts in per-call CSPRNG `nonce_fence_untrusted`.
-   - Pass all secrets (`PDCP_API_KEY`, `CHAOS_KEY`, `CAPLOCK_LLM_API_KEY`, `LAZARUS_SCOPE_KEY`) strictly via environment variables (never CLI `argv`), use `Zeroizing` where appropriate, and redact all logs/receipts/SARIF/dossiers with `SecretRedactor` + `sanitize_ansi_cwe150`.
+   - Wrap all untrusted remote HTTP/DNS/artifact inputs in `Untrusted<T>`, maintain monotone `FidesLabel::join` + XERJ post-secret lockout latch, pass through deterministic `declassify_http_response`, enforce `CapabilitySinkPolicy::evaluate_sink`, and wrap Tier 1.5/2/3 prompt excerpts in per-call CSPRNG `nonce_fence_untrusted`.
+   - Pass all secrets (`PDCP_API_KEY`, `CHAOS_KEY`, `CAPLOCK_LLM_API_KEY`, `LAZARUS_SCOPE_KEY`) strictly via environment variables (never CLI `argv`), use `0o600` ephemeral YAML proxy configs for `httpx`/`katana`/`nuclei`, use `Zeroizing` where appropriate, and redact all logs/receipts/SARIF/dossiers with `SecretRedactor` (including 5-encoding registered-secret masking) + `sanitize_ansi_cwe150`.
 5. **Scientific Calibration, SOTA Frontier Isolation, Graph & Small-Pod Memory Discipline:**
    - Preserve finite-sample `ConformalRiskController` bounds, `WhittleRescanIndex` `[1.0, 3.0]` bounds, `AutoDemotionGuard` fail-closed `NaN` behavior, `BayesianRiskPropagator`/`ChokePointMinCutAnalyzer` convergence, OWASP OAM (`OamEntityKind`/`OamRelation`) schema validation, and all 6 SOTA Frontier mathematical/isolation invariants (Hawkes sub-criticality `<= 0.95`, zero raw cookie values in `PostureDriftEngine`, FIDES public-only + pre-lowercasing secret gate in `BlastRadiusCorrelator`, per-program isolation in `RolePolicyMatrixSolver` & `RootCauseClusterer`, stopping-time `e_value()` in `FleetEbhController`, and `auto_submit_prohibited = true` everywhere).
    - Keep the embedded Axum + SSE dashboard strictly loopback-only (`IpAddr::is_loopback()`, default `127.0.0.1:8420`), with hardened `Host`-header DNS-rebinding defense, constant-time `X-Lodestone-Csrf`, and per-response CSPRNG CSP nonces.
-   - Preserve `PodProfile` (`Small2Gb`/`Standard4Gb`/`Performance8Gb`) ceilings, `read_line_capped` (`1 MiB`), Chaos/CT decompression bomb caps, SQLite Schema v2 covering indexes, and the `75%`/`85%`/`92%` cgroup watchdog.
+   - Preserve `PodProfile` (`Small2Gb`/`Standard4Gb`/`Performance8Gb`) ceilings, `read_line_capped` (`1 MiB`), Chaos/CT decompression bomb caps, SQLite WAL Schema v5 covering indexes + FTS5 (`lodestone_search_fts`), and the `75%`/`85%`/`92%` cgroup watchdog.
    - Keep `lodestone-core` independent of sibling crates and never introduce cycles between the 7 Wave-1 library crates (`scope`, `valuation`, `ai`, `store`, `runner`, `evidence`, `bridges`).
 
 ---
@@ -37,9 +37,10 @@ This document defines the non-negotiable engineering invariants, authorized pent
 When operating LODESTONE via stdio JSON-RPC 2.0 MCP (`2025-11-25`, detailed in [`docs/MCP_AND_AGENTS.md`](docs/MCP_AND_AGENTS.md)):
 
 1. **Handshake First:** Always send `initialize` (and `notifications/initialized`) before `tools/list` or `tools/call`; pre-initialization tool requests, JSON-RPC batch arrays, JSON primitives, and `id: null`/composite IDs fail closed with `-32600`. Frames use async non-blocking incremental bounded reads (`16 MiB` NDJSON / `8 KiB` LSP headers, unsigned-digit `Content-Length`), iterative depth `> 64` and `\u0000` NUL bytes are rejected with `-32602`, query `limit`s are clamped to `1..=500`, `findings_list` scrubs via `SecretRedactor`, `verify_evidence` blocks `.db*`/`lodestone-signing.key`, and file paths are ancestor-verified inside `--workspace-root` before directory creation.
-2. **Start Read-Only (`--profile core`, `19` tools):**
-   - `doctor`, `scope_list`, `scope_eval`, `chaos_status`, `rank_targets`, `scorecard`, `hypotheses_list`, `findings_list`, `verify_evidence`, `sync_status`, `alerts_list`, `footprint_batch`, `collision_check`, `gatekeeper_status`, `competition_race`, `posture_drift`, `blast_radius_scan`, `policy_matrix_audit`, `chain_shapley_cluster`.
-3. **Controlled State Updates (`--profile full`, `24` tools, ZERO auto-submit):**
+2. **Start Read-Only (`--profile core`, `22` tools):**
+   - `doctor`, `scope_list`, `scope_eval`, `chaos_status`, `rank_targets`, `scorecard`, `hypotheses_list`, `findings_list`, `verify_evidence`, `sync_status`, `alerts_list`, `footprint_batch`, `collision_check`, `gatekeeper_status`, `competition_race`, `posture_drift`, `blast_radius_scan`, `policy_matrix_audit`, `chain_shapley_cluster`, `state_search`, `chain_ego`, `mcp_batch`.
+   - All tools support universal `format: "compact"` (LEANE) and exact 3-tier `max_tokens` (`bytes/4` cap, error payloads never truncated); `mcp_batch` enforces a strict read-only allowlist (rejecting mutating tools and nested `mcp_batch` even under `--profile full`).
+3. **Controlled State Updates (`--profile full`, `27` tools, ZERO auto-submit):**
    - Adds `scope_sync`, `chaos_sync`, `export_policy`, `prepare_cvd_draft` (strictly local offline `bounty-report-studio` dossier halted at `PendingHumanReview`), and Gatekeeper-audited `steer_program`.
 
 ---

@@ -33,12 +33,17 @@
 //! - [`posture_drift`]: Passive 6-axis monotone security-posture lattice, behavioral
 //!   distribution divergence (`JSD`, 16-bin 1D Wasserstein-1, medoid SimHash), and
 //!   Page-Hinkley slow-drift "boiling-frog" change-point engine ([`PostureDriftEngine`]).
+//! - [`browser_surface`]: Read-only SPA & offline HAR 1.2 surface ingestion
+//!   ([`BrowserSurfaceSnapshot`], [`parse_har_1_2_surface`],
+//!   [`ingest_browser_surface_snapshots`], and optional proxy-pinned [`BrowserRenderStage`]
+//!   for `blood-browser`).
 
 #![forbid(unsafe_code)]
 
 pub mod artifact_diff;
 pub mod auth_diff;
 pub mod baseline;
+pub mod browser_surface;
 pub mod dangling_dns;
 pub mod excavator;
 pub mod footprint;
@@ -53,6 +58,12 @@ pub use artifact_diff::{ArtifactDiffEngine, ArtifactDiffOutput, MAX_ARTIFACT_SPE
 pub use auth_diff::{AuthDiffInput, AuthResponseDiffer, RoleResponseSnapshot};
 pub use baseline::{
     json_structural_key_hash, BaselineCalibrator, CapturedResponseSnapshot, Soft404Verdict,
+};
+pub use browser_surface::{
+    ingest_browser_surface_snapshots, parse_har_1_2_surface, parse_har_1_2_surface_with_stats,
+    BrowserCookieFlags, BrowserFormSummary, BrowserRenderStage, BrowserSurfaceIngestBatch,
+    BrowserSurfaceSnapshot, BrowserXhrEndpoint, HarParseResult, MAX_HAR_ENTRIES,
+    MAX_HAR_INPUT_BYTES,
 };
 pub use dangling_dns::{DanglingRecordAnalyzer, DnsAuditInput};
 pub use excavator::PassiveExcavator;
@@ -94,4 +105,5 @@ pub use subprocess::{
     build_budgeted_command_spec, probe_binary_version, read_line_capped, BinaryInfo,
     BinaryRegistry, CappedLine, TokioCommandExecutor, DEFAULT_MAX_STDERR_BYTES,
     DEFAULT_MAX_TOTAL_STDOUT_BYTES, KNOWN_PASSIVE_BINARIES, MAX_JSONL_LINE_BYTES,
+    OPTIONAL_BROWSER_BINARIES,
 };

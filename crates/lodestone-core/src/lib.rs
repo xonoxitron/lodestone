@@ -69,6 +69,6 @@ pub use types::{
     FeatureVector160, Finding, FindingOracle, FindingSeverity, FindingStatus, GraphEdge, GraphNode,
     OamEntityKind, OamRelation, PayoutTable, Platform, PodBudget, PodProfile, ProgramMetrics,
     ProgramPolicy, ProgramRecord, SafeHarborTier, ScopeRule, Stage, StageAdapter, StageContext,
-    StageInput, StageOutput, StageStats, StateStore, TakeoverAuditResult, ValuationBreakdown,
-    ValuationScorer, WorkUnit, WorkUnitStatus,
+    StageInput, StageOutput, StageStats, StateStore, TakeoverAuditResult, TelemetryValue,
+    ValuationBreakdown, ValuationScorer, WorkUnit, WorkUnitStatus,
 };

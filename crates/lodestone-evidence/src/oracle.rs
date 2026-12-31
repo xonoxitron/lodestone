@@ -656,15 +656,11 @@ impl BlindOracleVerifier {
         scope: Arc<dyn ScopeEvaluator>,
     ) -> Result<OracleVerificationReport, EvidenceError> {
         let norm_rule = finding.rule_id.trim().to_ascii_lowercase();
-        let spec = match self
-            .rule_specs
-            .get(&norm_rule)
-            .cloned()
-            .or_else(|| {
-                self.spec_builder
-                    .as_ref()
-                    .and_then(|b| b.build_spec(finding))
-            }) {
+        let spec = match self.rule_specs.get(&norm_rule).cloned().or_else(|| {
+            self.spec_builder
+                .as_ref()
+                .and_then(|b| b.build_spec(finding))
+        }) {
             Some(explicit) => explicit,
             None => derive_default_probe_spec(finding)?,
         };
@@ -2414,7 +2410,9 @@ mod tests {
             .insert("Host".into(), "api.acme.test".into());
         assert!(matches!(
             validate_probe_headers(&non_default_https),
-            Err(EvidenceError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+            Err(EvidenceError::ScopeDenied(
+                ScopeDenyReason::PolicyDisallowed { .. }
+            ))
         ));
 
         // Non-default explicit HTTP port :8080 MUST reject portless Host header.
@@ -2424,7 +2422,9 @@ mod tests {
             .insert("Host".into(), "api.acme.test".into());
         assert!(matches!(
             validate_probe_headers(&non_default_http),
-            Err(EvidenceError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+            Err(EvidenceError::ScopeDenied(
+                ScopeDenyReason::PolicyDisallowed { .. }
+            ))
         ));
 
         // Non-default explicit IPv6 port :8443 MUST reject portless Host header.
@@ -2434,7 +2434,9 @@ mod tests {
             .insert("Host".into(), "[2001:db8::1]".into());
         assert!(matches!(
             validate_probe_headers(&non_default_v6),
-            Err(EvidenceError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+            Err(EvidenceError::ScopeDenied(
+                ScopeDenyReason::PolicyDisallowed { .. }
+            ))
         ));
 
         // Explicit scheme default ports (:443 for https, :80 for http) accept portless Host.
@@ -2457,7 +2459,9 @@ mod tests {
             .insert("Host".into(), "api.acme.test:+443".into());
         assert!(matches!(
             validate_probe_headers(&signed_port),
-            Err(EvidenceError::ScopeDenied(ScopeDenyReason::PolicyDisallowed { .. }))
+            Err(EvidenceError::ScopeDenied(
+                ScopeDenyReason::PolicyDisallowed { .. }
+            ))
         ));
     }
 
@@ -2472,8 +2476,9 @@ mod tests {
 
         let tok_a = ["live", "transport", "secret", "999988887777"].join("_");
         let tok_b = ["live", "apikey", "secret", "666655554444"].join("_");
-        let secret_url =
-            format!("http://127.0.0.1:{closed_port}/v1/export?access_token={tok_a}&api_key={tok_b}");
+        let secret_url = format!(
+            "http://127.0.0.1:{closed_port}/v1/export?access_token={tok_a}&api_key={tok_b}"
+        );
         let f = base_finding(secret_url);
         let verifier = BlindOracleVerifier::new(OracleConfig {
             min_jitter_ms: 0,
@@ -2604,12 +2609,16 @@ mod tests {
         let bad_url = HttpProbeSpec::get("not a valid url");
         assert!(matches!(
             validate_probe_headers(&bad_url),
-            Err(EvidenceError::ScopeDenied(ScopeDenyReason::MalformedCandidate { .. }))
+            Err(EvidenceError::ScopeDenied(
+                ScopeDenyReason::MalformedCandidate { .. }
+            ))
         ));
         let no_host = HttpProbeSpec::get("data:text/plain,hello");
         assert!(matches!(
             validate_probe_headers(&no_host),
-            Err(EvidenceError::ScopeDenied(ScopeDenyReason::MalformedCandidate { .. }))
+            Err(EvidenceError::ScopeDenied(
+                ScopeDenyReason::MalformedCandidate { .. }
+            ))
         ));
 
         // 2. Empty header name & NUL header value rejected; non-http scheme with explicit port.
@@ -2676,8 +2685,14 @@ mod tests {
             .matches(&resp)
             .expect_err("invalid regex must error")
             .to_string();
-        assert!(!re_err.contains(&aws_tok), "AWS key leaked in regex err: {re_err}");
-        assert!(!re_err.contains(&q_tok), "query secret leaked in regex err: {re_err}");
+        assert!(
+            !re_err.contains(&aws_tok),
+            "AWS key leaked in regex err: {re_err}"
+        );
+        assert!(
+            !re_err.contains(&q_tok),
+            "query secret leaked in regex err: {re_err}"
+        );
 
         // 5. map_core_err scrubs EVERY ScopeDenyReason variant AND CoreError::Http.
         let secret_bearer = format!("Authorization: Bearer {q_tok}");
@@ -2708,7 +2723,10 @@ mod tests {
             let rendered = mapped.to_string();
             assert!(!rendered.contains(&q_tok), "leaked q_tok in {rendered}");
             assert!(!rendered.contains(&aws_tok), "leaked aws_tok in {rendered}");
-            assert!(!rendered.contains("user:pass"), "leaked creds in {rendered}");
+            assert!(
+                !rendered.contains("user:pass"),
+                "leaked creds in {rendered}"
+            );
         }
         let http_mapped = map_core_err(CoreError::Http(secret_bearer));
         assert!(!http_mapped.to_string().contains(&q_tok));

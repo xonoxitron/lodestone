@@ -4,9 +4,9 @@
   <img src="../assets/lodestone-logo.svg" alt="LODESTONE Brand Lockup" width="640" />
 </div>
 
-> **Complete visual engineering reference for LODESTONE (`v0.1.0`) — Authorized Autonomous Pentest & Bug Bounty Framework**: every actor, trust boundary, pure-safe-Rust (`#![forbid(unsafe_code)]`) crate block, quantitative decision pipeline, adaptive 4-tier AI escalation loop, auth-footprint batch partitioner, prior-art collision pivoter, Bayesian/Dinic attack-graph engine, SQLite WAL v2 ER schema, state machines, dual CLI/Web/MCP control plane, 11-tool zero-overlap sibling delegation matrix, autonomous heartbeat, small-pod fleet topology, and all **6 non-overlapping SOTA Frontier engines**—combining **5 publication-grade bespoke vector SVG schematics (`assets/diagrams/*.svg`)** alongside **20 self-contained GitHub-Flavored Markdown (GFM) Mermaid diagrams** grounded 100% in live source code.
+> **Complete visual engineering reference for LODESTONE (`v0.2.0`) — Authorized Autonomous Pentest & Bug Bounty Framework**: every actor, trust boundary, pure-safe-Rust (`#![forbid(unsafe_code)]`) crate block, quantitative decision pipeline, adaptive 4-tier AI escalation loop, auth-footprint batch partitioner, prior-art collision pivoter, Bayesian/Dinic attack-graph engine, SQLite WAL v5 + FTS5 ER schema, state machines, dual CLI/Web/MCP control plane, 11-tool zero-overlap sibling delegation matrix, autonomous heartbeat, small-pod fleet topology, and all **6 non-overlapping SOTA Frontier engines**—combining **5 publication-grade bespoke vector SVG schematics (`assets/diagrams/*.svg`)** alongside **20 self-contained GitHub-Flavored Markdown (GFM) Mermaid diagrams** grounded 100% in live source code.
 
-> **Verified Final Release Envelope:** `1,067 / 1,067` workspace tests PASS (debug & `--release`, 30 suites, `0` warnings, `0` `unsafe`, `0` panics, `0` banned crates, `0` static GH013 literals) · **`95.08%` LLVM Production Line Coverage** (`96.20%` Raw Line / `95.54%` Region, all `76/76` library files `>= 90.26%`) · **`45/45` adversarial findings closed (`0` open)** · Release binary `19.86 MiB` (`20,824,088` B) · Host Tier-0+1 RSS `10.06 MiB` · Hardened `2 GB` Docker image `120.53 MiB`, kernel `memory.peak` `4.71 MiB` (`doctor`) / `7.71 MiB` (`daemon`) / `9.47 MiB` (`ui+tui`) / `11.42 MiB` (`bench`) / `12.74 MiB` (full `demo`) · `62/62` SQLite EQP (`0 SCAN`, `0 TEMP B-TREE`) · `0.297 ms` `Arc` TTL snapshot (`6,700x`) · Live active 5-stage PD orchestration (`httpx`/`katana`/`naabu`/`nuclei -pt http -ni` via `--authorized-active` + env-only proxy auth) · `27` top-level / `47` leaf CLI · `24` MCP tools (`19` core / `5` full) · `14` Web UI routes (`57.7 KB`) · `5` bespoke SVG schematics + `20` Mermaid diagrams here (`26` Mermaid across docs) · `53` verified BibTeX citations (full breakdown in [`docs/BENCHMARKS.md`](BENCHMARKS.md)).
+> **Verified Final Release Envelope:** `1,108 / 1,108` workspace tests PASS (`--release`, 30 suites, `0` failed, `0` warnings, `0` `unsafe`, `0` panics, `0` banned crates, `0` static GH013 literals) · **`0` open defects (Wave 3C 100% live QA PASS)** · Release binary `22.06 MiB` (`23,129,688` B) · Host Tier-0+1 RSS `10.06 MiB` · Hardened `2 GB` Docker kernel `memory.peak` `4.71 MiB` (`doctor`) / `7.71 MiB` (`daemon`) / `9.47 MiB` (`ui+tui`) / `11.42 MiB` (`bench`) / `12.74 MiB` (full `demo`) · SQLite WAL v5 (`26` tables + FTS5 BM25, `62/62` EQP, `wal_autocheckpoint=4096`) · `0.297 ms` `Arc` TTL snapshot (`6,700x`) · Live active 5-stage PD orchestration (`17/17` recon incl. `0o600` YAML proxy configs for `httpx`/`katana`/`nuclei -pt http -ni` via `--authorized-active`) + optional `blood-browser` SPA & offline HAR 1.2 · `29` top-level / `49` leaf CLI · `27` MCP tools (`22` core / `5` full, LEANE compact & exact `max_tokens`) · `16` Web UI routes (`59.3 KB`, SVG Attack-Chain Ego Graph) · `5` bespoke SVG schematics + `20` Mermaid diagrams here (`26` Mermaid across docs) · `53` verified BibTeX citations (full breakdown in [`docs/BENCHMARKS.md`](BENCHMARKS.md)).
 
 ## Bespoke Vector Infographic Gallery (`assets/diagrams/*.svg`)
 
@@ -15,7 +15,7 @@
 | **G1** | [**`architecture-360.svg`**](../assets/diagrams/architecture-360.svg) — 360° Actors, 9 Pure-Safe-Rust Crates & Trust Boundaries | `1280 x 760` | [Diagram 1](#1-360-system-context-actors-and-trust-boundaries) & [Diagram 2](#2-9-crate-pure-safe-rust-modular-block-architecture) |
 | **G2** | [**`gatekeeper-cvd-security.svg`**](../assets/diagrams/gatekeeper-cvd-security.svg) — 7-Invariant Gatekeeper, CaMeL/FIDES, RFC 9110 Proxy & CVD Halt | `1280 x 680` | [Diagram 3](#3-behavioral-gatekeeper-and-fides-camel-defense-boundary) & [Diagram 11](#11-evidence-integrity-bayesian-min-cut-risk-and-zero-auto-submit-cvd) |
 | **G3** | [**`math-ai-sota-pipeline.svg`**](../assets/diagrams/math-ai-sota-pipeline.svg) — Quantitative Valuation, Adaptive 4-Tier AI & 6 SOTA Frontiers | `1280 x 720` | [Diagram 5](#5-quantitative-valuation-rarity-exploration-and-min-step-planning), [Diagram 6](#6-adaptive-4-tier-ai-decision-architecture) & [Diagrams 18–20](#18-frontier-1-and-6-hawkes-weibull-duplicate-race-sla-liquidity-and-anytime-valid-e-processes) |
-| **G4** | [**`control-plane-ecosystem.svg`**](../assets/diagrams/control-plane-ecosystem.svg) — Unified Dual Control Plane + 16 PD + 11 Sibling Suite Matrix | `1280 x 680` | [Diagram 14](#14-unified-dual-control-plane-cli-tui-web-console-cli-and-24-tool-mcp) & [Diagram 15](#15-external-ecosystem-interop-matrix-17-recon-binaries-and-11-tool-sibling-suite) |
+| **G4** | [**`control-plane-ecosystem.svg`**](../assets/diagrams/control-plane-ecosystem.svg) — Unified Dual Control Plane + 16 PD + 11 Sibling Suite Matrix | `1280 x 680` | [Diagram 14](#14-unified-dual-control-plane-cli-tui-web-console-cli-and-27-tool-mcp) & [Diagram 15](#15-external-ecosystem-interop-matrix-17-recon-binaries-and-11-tool-sibling-suite) |
 | **G5** | [**`small-pod-benchmarks.svg`**](../assets/diagrams/small-pod-benchmarks.svg) — `2 GB` Small-Pod Memory Envelope & Sub-ms `--release` Telemetry | `1280 x 560` | [Diagram 17](#17-small-pod-2-4-8-gb-and-multi-pod-aci-crdt-fleet-topology) & [`docs/BENCHMARKS.md`](BENCHMARKS.md) |
 
 ## Atlas Navigation
@@ -33,9 +33,9 @@
 | 9 | [Passive Discovery, Telemetry and Offline Analysis Pipeline](#9-passive-discovery-telemetry-and-offline-analysis-pipeline) | `flowchart LR` | `lodestone-runner/{stages,static_ct,artifact_diff,excavator,baseline,dangling_dns,auth_diff,gcra}.rs` |
 | 10 | [Prior-Art Duplicate Collision Avoidance and 4 Non-Colliding Pivots](#10-prior-art-duplicate-collision-avoidance-and-4-non-colliding-pivots) | `flowchart TD` | `lodestone-evidence/src/collision.rs` (`CollisionAvoidanceEngine`) |
 | 11 | [Evidence Integrity, Bayesian Min-Cut Risk and Zero-Auto-Submit CVD](#11-evidence-integrity-bayesian-min-cut-risk-and-zero-auto-submit-cvd) | `flowchart LR` | `lodestone-evidence/{oracle,dedup,merkle,chains,sarif,cvd}.rs` |
-| 12 | [SQLite WAL v2 Schema and 15-Table ACI CRDT Sync Entities](#12-sqlite-wal-v2-schema-and-15-table-aci-crdt-sync-entities) | `erDiagram` | `lodestone-store/{migrations,actor,sync,models}.rs` |
+| 12 | [SQLite WAL v5 Schema and 15-Table ACI CRDT Sync Entities](#12-sqlite-wal-v5-schema-and-15-table-aci-crdt-sync-entities) | `erDiagram` | `lodestone-store/{migrations,actor,sync,models}.rs` |
 | 13 | [Work-Unit Lease-Steering and Finding Verification Lifecycles](#13-work-unit-lease-steering-and-finding-verification-lifecycles) | `stateDiagram-v2` | `WorkUnitStatus`, `FindingStatus`, `SteeringController` |
-| 14 | [Unified Dual Control Plane: CLI TUI, Web Console, CLI and 24-Tool MCP](#14-unified-dual-control-plane-cli-tui-web-console-cli-and-24-tool-mcp) | `flowchart TB` | `lodestone-app/{control_plane,tui,ui,cli,mcp,daemon}.rs` |
+| 14 | [Unified Dual Control Plane: CLI TUI, Web Console, CLI and 27-Tool MCP](#14-unified-dual-control-plane-cli-tui-web-console-cli-and-27-tool-mcp) | `flowchart TB` | `lodestone-app/{control_plane,tui,ui,cli,mcp,daemon}.rs` |
 | 15 | [External Ecosystem Interop Matrix: 17 Recon Binaries and 11-Tool Sibling Suite](#15-external-ecosystem-interop-matrix-17-recon-binaries-and-11-tool-sibling-suite) | `flowchart LR` | `lodestone-bridges/*`, `BinaryRegistry`, `LODESTONE_SUITE_ROOT` |
 | 16 | [End-to-End Autonomous Cycle Heartbeat](#16-end-to-end-autonomous-cycle-heartbeat) | `sequenceDiagram` | `DaemonState::run_single_cycle`, Watchdog, Gatekeeper, Oracle, CVD |
 | 17 | [Small-Pod 2-4-8 GB and Multi-Pod ACI CRDT Fleet Topology](#17-small-pod-2-4-8-gb-and-multi-pod-aci-crdt-fleet-topology) | `flowchart LR` | `PodProfile`, `ShardConfig`, `SyncDeltaBundle`, Docker / `systemd` |
@@ -61,11 +61,11 @@ flowchart TB
     end
 
     subgraph TCB["LODESTONE Pure-Safe-Rust TCB (Single Binary, forbid unsafe_code)"]
-        CP["Unified Control Plane\nControlPlaneSnapshot + AlertEngine\nSteeringController + 24-Tool MCP"]
+        CP["Unified Control Plane\nControlPlaneSnapshot + AlertEngine\nSteeringController + 27-Tool MCP"]
         GK["BehavioralGatekeeper (7 Invariants)\n+ FIDES/CaMeL CapabilitySinkPolicy\n+ CompiledScopeAst (Fail-Closed)"]
         CORE["Quantitative & Adaptive AI Core\nTier 0 Math + Tier 1 LeJEPA/CRC\nAuth Footprint + Collision Pivot\nBayesian Noisy-OR + Dinic Min-Cut"]
         PRX["ScopeEgressProxy (127.0.0.1:0)\n100%-RRset DNS Pin + Dual GCRA\n+ BlindOracleVerifier (3x+1)"]
-        DB["Brokerless SQLite WAL v2\n24 Tables + 15-Table ACI CRDT\n+ Cgroup v2/v1 Watchdog"]
+        DB["Brokerless SQLite WAL v5\n26 Tables (incl. FTS5 BM25) + 15-Table ACI CRDT\n+ Cgroup v2/v1 Watchdog"]
     end
 
     subgraph LOCAL_EXT["Scoped Local Subprocess & Sidecar Boundary"]
@@ -113,7 +113,7 @@ flowchart TB
 | Actor / Boundary | Trust Level | Protocol / Wire Contract | Enforced Failure Mode |
 | :--- | :--- | :--- | :--- |
 | Human Researcher | Trusted local operator | CLI `argv`, `crossterm` TUI, loopback HTTP + `X-Lodestone-Csrf` | Non-loopback bind & bad `Host`/`Origin` rejected (`403`) |
-| AI Agent (MCP Client) | Semi-trusted operator client | Stdio JSON-RPC 2.0 MCP `2025-11-25` (`19 core` / `5 full`) | `-32600` pre-init/batch, `-32602` NUL/depth>64, ancestor jail |
+| AI Agent (MCP Client) | Semi-trusted operator client | Stdio JSON-RPC 2.0 MCP `2025-11-25` (`22 core` / `5 full`) | `-32600` pre-init/batch, `-32602` NUL/depth>64, `mcp_batch` RO-only, ancestor jail |
 | Remote Targets & Public Feeds | **100% Untrusted** | `ScopedHttpClient` / `FeedHttpClient` / `ScopeEgressProxy` | `Untrusted<T>` taint, SSRF/IMDS hard-block, `redirect::Policy::none()` |
 | Local / Opt-In Frontier LLMs | Advisory-only | `Declassified<SafeHttpSummary>` + CSPRNG nonce fence + `SecretRedactor` | `#[serde(deny_unknown_fields)]`, `allow_llm_override = false` |
 | External Bug Bounty Platforms | **Zero Automated Write Path** | Manual human upload from offline `bounty-report-studio` dossier | `ZERO_AUTO_SUBMISSION_ENFORCED = true` |
@@ -131,8 +131,8 @@ flowchart BT
     SCP["lodestone-scope (6 modules)\nast (WildcardTrie/BitRadixTrie)\nconnectors (9 + security.txt)\nchaos | diff | exporters | error"]
     VAL["lodestone-valuation (11 modules)\nev | bandit (24x24 Cholesky) | whittle\nrarity | step_planner | knapsack | stopping\ntransfer | competition | eig_policy | e_value"]
     AI["lodestone-ai (9 modules)\nlejepa (SIGReg) | mpc | calibration (VA+CRC)\nsystem_one | features | diff_fingerprint\nbackends | frontier | router"]
-    STR["lodestone-store (4 modules)\nactor (WAL OS thread + read pool)\nmigrations (v2, 24 tables)\nsync (15-table CRDT) | models"]
-    RUN["lodestone-runner (12 modules)\nproxy | gcra | subprocess | stages\nstatic_ct | artifact_diff | excavator\nbaseline | dangling_dns | auth_diff\nfootprint | posture_drift"]
+    STR["lodestone-store (4 modules)\nactor (WAL OS thread + read pool)\nmigrations (v5, 26 tables + FTS5)\nsync (15-table CRDT) | models"]
+    RUN["lodestone-runner (13 modules)\nproxy | gcra | subprocess | stages\nstatic_ct | artifact_diff | excavator\nbaseline | dangling_dns | auth_diff\nfootprint | posture_drift | browser_surface"]
     EVD["lodestone-evidence (9 modules)\noracle (3x+1) | dedup | merkle\nchains (Noisy-OR + Dinic + OAM)\ncollision | blast_radius | shapley_cluster\nsarif | cvd"]
     BRG["lodestone-bridges (7 modules)\ndiscovery | runner | boresight\ncaplock | asmie | lazarus | suite"]
 
@@ -239,7 +239,7 @@ sequenceDiagram
     participant FEED as 9 Scope Connectors + security.txt
     participant CH as Chaos Public Dataset (HTTPS)
     participant AST as CompiledScopeAst (WildcardTrie/BitRadixTrie)
-    participant DB as SQLite WAL v2 (LodestoneStore)
+    participant DB as SQLite WAL v5 (LodestoneStore)
     participant EXP as Policy Exporters (O_CREAT|O_EXCL)
 
     BS->>DB: chaos seed-boresight (SQLITE_OPEN_READ_ONLY, MultiGzDecoder <= 64 MiB)
@@ -324,7 +324,7 @@ flowchart TD
 
     T0["Tier 0: Deterministic Quantitative Core\nEV_0 + Cholesky Bandit + Whittle + Rarity + VoS + STADS\n(< 1 us, $0, 0 ML weights)"]
 
-    subgraph T1BOX["Tier 1: Pure-Safe-Rust CPU World Model (~9 MiB Total RSS, $0)"]
+    subgraph T1BOX["Tier 1: Pure-Safe-Rust CPU World Model (~10.1 MiB Host RSS, $0)"]
         JEPA["LeJepaWorldModel (109,711 FP32 params)\nE_phi: R^160 -> R^64 | P_theta + P_mask\nM=32 / K=17 Angle-Addition SIGReg\n4-Batch Transposed GEMM + PriorityFenwick + Atomic AdamW"]
         MPC["JepaMpcPlanner (Batched-12)\n3-Head Bootstrapped Ensemble\nQ_mpc = (V_prag + beta * sqrt(IG_epist)) / cost"]
         S1["NativeJepaLayaDecider (4 Heads)\nBool Anomaly | Bool FP/WAF | Choice(8) | Score(0..4)\n+ Optional Loopback HttpLayaSystemOneDecider (/v1/systemone)"]
@@ -574,9 +574,9 @@ flowchart LR
 
 ---
 
-## 12. SQLite WAL v2 Schema and 15-Table ACI CRDT Sync Entities
+## 12. SQLite WAL v5 Schema and 15-Table ACI CRDT Sync Entities
 
-`lodestone-store` runs a dedicated OS-thread single-writer WAL connection (`CURRENT_SCHEMA_VERSION = 2`, 52-query `ANALYZE` `EXPLAIN QUERY PLAN`-verified covering indexes) + `spawn_blocking` read-only pool (`query_only = ON`). Entities tagged `CRDT` participate in `15`-table atomic MVCC RFC 6962 Merkle v2 + Ed25519 sync (`lodestone.sync-delta/v1`, compact base64 `serde_bytes_b64`).
+`lodestone-store` runs a dedicated OS-thread single-writer WAL connection (`CURRENT_SCHEMA_VERSION = 5`, `62/62` `EXPLAIN QUERY PLAN`-verified covering indexes, `wal_autocheckpoint = 4096`) + `spawn_blocking` read-only pool (`query_only = ON`). Entities tagged `CRDT` participate in `15`-table atomic MVCC RFC 6962 Merkle v2 + Ed25519 sync (`lodestone.sync-delta/v1`, compact base64 `serde_bytes_b64`).
 
 ```mermaid
 erDiagram
@@ -671,7 +671,7 @@ erDiagram
     }
 ```
 
-*Additional tables in the 24-table Schema v2: `schema_migrations`, `sync_sequence`, `artifact_snapshots` (CRDT), `stack_cwe_priors` (CRDT), `latent_prototypes` (CRDT), `calibration_telemetry`, `bandit_state`, `audit_log`, `sync_cursors`.*
+*Additional tables in the 26-table Schema v5: `schema_migrations`, `sync_sequence`, `artifact_snapshots` (CRDT), `stack_cwe_priors` (CRDT), `latent_prototypes` (CRDT), `calibration_telemetry`, `bandit_state`, `audit_log`, `sync_cursors`, plus FTS5 BM25 search tables `lodestone_search_fts_map` and `lodestone_search_fts`.*
 
 ---
 
@@ -717,7 +717,7 @@ stateDiagram-v2
 
 ---
 
-## 14. Unified Dual Control Plane: CLI TUI, Web Console, CLI and 24-Tool MCP
+## 14. Unified Dual Control Plane: CLI TUI, Web Console, CLI and 27-Tool MCP
 
 ONE shared `ControlPlaneSnapshot` (including additive `frontiers: FrontiersSnapshot` covering all 6 SOTA Frontier engines) + `AlertEngine` (`9` alert kinds) + `SteeringController` (`10` Gatekeeper-audited `SteeringAction`s persisted in `0o600` `steering-state.json`) + `SessionRegistry` powers all 4 operator/agent interfaces identically.
 
@@ -728,29 +728,29 @@ ONE shared `ControlPlaneSnapshot` (including additive `frontiers: FrontiersSnaps
 ```mermaid
 flowchart TB
     subgraph INTERFACES["4 Synchronized Operator & Agent Surfaces"]
-        TUI["Terminal TUI: lodestone tui\ncrossterm 0.29 | 6 Tabs + All 6 Frontiers\n--once / --plain | CWE-150 | Loopback --attach"]
-        WEB["Loopback Web Console: lodestone ui\n127.0.0.1:8420 | 57.7 KB (< 60 KB) Zero-CDN 6 Tabs\n.textContent-Only | 14 Routes (+ GET /api/frontiers) | 0o600 CSRF"]
-        CLI["CLI Subcommands: lodestone (27 Top-Level / 47 Leaves)\nrace | drift | blast-radius | policy-matrix | findings cluster | scorecard --fdr\nsteer (10) | alerts | footprint | collision | gatekeeper + Core Commands"]
-        MCP["Stdio MCP 2025-11-25: lodestone mcp\n19 Core Read-Only + 5 Full-Only = 24 Tools\nPre-Init -32600 | Depth 64 | Limit 500 | Ancestor Jail"]
+        TUI["Terminal TUI: lodestone tui\ncrossterm 0.29 | DEC 2026 Flicker-Free | <10 ms PTY\n--once / --plain | CWE-150 | Loopback --attach + Auto-CSRF"]
+        WEB["Loopback Web Console: lodestone ui\n127.0.0.1:8420 | 59.3 KB (< 60 KB) Zero-CDN 6 Tabs\nZero innerHTML | 16 Routes (+ SVG Ego Graph) | 0o600 CSRF"]
+        CLI["CLI Subcommands: lodestone (29 Top-Level / 49 Leaves)\nsearch | ingest-har | race | drift | blast-radius | policy-matrix\nfindings cluster | scorecard --fdr | steer (10) | --trace-jsonl"]
+        MCP["Stdio MCP 2025-11-25: lodestone mcp\n22 Core Read-Only + 5 Full-Only = 27 Tools\nstate_search | chain_ego | mcp_batch | LEANE Compact & max_tokens"]
     end
 
     subgraph CP["Unified Control Plane (crates/lodestone-app/src/control_plane.rs)"]
-        SNAP["ControlPlaneSnapshot + FrontiersSnapshot\nMeta | Watchdog | Alerts | Overview | Programs | Rankings\nAuthLanes | Hypotheses/Collisions | Findings | Gatekeeper\nRace | PostureDrift | BlastRadius | EigPolicy | Shapley | e-BH/CUSUM"]
+        SNAP["ControlPlaneSnapshot + FrontiersSnapshot\nMeta | Watchdog | Alerts | Live Activity | Programs | Rankings\nAuthLanes | Hypotheses/Collisions | Findings | Gatekeeper\nRace | PostureDrift | BlastRadius | EigPolicy | Shapley | e-BH/CUSUM"]
         ALR["AlertEngine (9 AlertKinds)\nFindingPendingHumanReview | StuckProgram\nWafBackoffStorm | GatekeeperTripwire (incl. Loops/Budget)\nHighEvTestAccountNeeded | CollisionPivotAvailable\nPodMemoryPressure | AiAutoDemoted | DependencyDegraded"]
         STR["SteeringController (10 SteeringActions)\nPause | Resume | Boost | Unstick | SetRpsCap\nSetFocusMode | MuteAsset | MarkTestAccountsProvisioned\nForceNonCollidingPivot | EmergencyHalt"]
         SES["Non-Secret SessionRegistry\nRole Count (0/1/2) & Expiry Metadata\n0o600 steering-state.json (0 Tokens on Disk)"]
     end
 
     GK["BehavioralGatekeeper\n(7 Fail-Closed Invariants -> BLAKE3 GatekeeperReceipt)"]
-    DMN["DaemonState + SQLite WAL v2 + SSE /api/events\n(Semaphore 16 Cap, Unified Security Headers, 64 KiB Body Limit)"]
+    DMN["DaemonState + SQLite WAL v5 + SSE /api/events\n(BroadcastChannel + Semaphore 16 Cap, Unified Security Headers, 64 KiB Body Limit)"]
 
     TUI -- "Local Daemon OR Loopback HTTP + CSRF" --> SNAP
     TUI -- "Hotkeys p/u/f/b/a/v/s/x" --> STR
-    WEB -- "GET /api/control-plane, /api/alerts, /api/frontiers" --> SNAP
+    WEB -- "GET /api/control-plane, /api/alerts, /api/frontiers, /api/graph/ego" --> SNAP
     WEB -- "POST /api/steer (CSRF + Host + Origin)" --> STR
     CLI --> SNAP
     CLI --> STR
-    MCP -- "19 Core Read-Only Tools (incl. 5 SOTA Frontier Tools)" --> SNAP
+    MCP -- "22 Core Read-Only Tools (incl. FTS5, Ego Graph & 5 Frontiers)" --> SNAP
     MCP -- "steer_program + 4 Local Write Tools (full profile)" --> STR
 
     ALR --> SNAP
@@ -838,7 +838,7 @@ sequenceDiagram
     participant GK as BehavioralGatekeeper
     participant RUN as Runner + ScopeEgressProxy
     participant EVD as Oracle + Collision + ChainGraph
-    participant DB as SQLite WAL v2 + SSE UI/TUI
+    participant DB as SQLite WAL v5 + SSE UI/TUI
 
     WD->>DMN: Poll RAM pressure (<75% Normal | 75% Throttle | 85% WAL Truncate | 92% Preempt)
     alt RAM >= 92% Critical
@@ -879,8 +879,8 @@ flowchart LR
 
     subgraph POD0["Pod 0: 2 GB / 4 GB / 8 GB Hardened Container"]
         C0["Non-Root UID 10001 + tini PID-1\nread_only: true | cap_drop: ALL\nno-new-privileges: true"]
-        B0["Single Binary lodestone\nTier 0+1 CPU (~9 MiB RSS)\n1s Cgroup Watchdog (75/85/92%)"]
-        D0["SQLite WAL v2 (24 Tables)\nPASSIVE & >32 MiB TRUNCATE"]
+        B0["Single Binary lodestone\nTier 0+1 CPU (~10.1 MiB RSS)\n1s Cgroup Watchdog (75/85/92%)"]
+        D0["SQLite WAL v5 (26 Tables + FTS5)\nwal_autocheckpoint=4096 & >32 MiB TRUNCATE"]
         U0["127.0.0.1:8420 UI / tui --attach\n+ Stdio MCP 2025-11-25"]
         C0 --- B0 --- D0
         B0 --- U0
@@ -893,7 +893,7 @@ flowchart LR
     subgraph POD1["Pod 1: Peer Shard (--shard-index 1 --shard-total N)"]
         V1["DeltaBundleImporter\nverify_strict + Merkle v2 Check"]
         M1["Atomic BEGIN IMMEDIATE ACI CRDT Merge\nMIN(asset_id/node_id) | Product Lattice\nChaos G-Set | Additive Bandit Stats"]
-        D1["SQLite WAL v2 (Converged State)\nOrder-Independent Across All Permutations"]
+        D1["SQLite WAL v5 (Converged State)\nOrder-Independent Across All Permutations"]
         V1 --> M1 --> D1
     end
 

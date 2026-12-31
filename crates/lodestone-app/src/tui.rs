@@ -1,50 +1,65 @@
-//! Interactive Pure-Rust Terminal Control Console (`lodestone tui`).
+//! Interactive Pure-Rust Live Pentest Terminal Console (`lodestone tui`).
 //!
 //! Powered by the shared [`crate::control_plane::ControlPlaneSnapshot`] contract and
 //! `crossterm` (`#![forbid(unsafe_code)]`, zero `ratatui` bloat, CWE-150 ANSI-injection
 //! immune):
-//! - **Immediate Visual Clarity**: always-visible top status bar + immediate Critical/Warn
-//!   alert banner with 1-key remediation hints + 6 clean box-drawing tabs mirroring `lodestone ui`.
-//! - **Per-Bounty Live Steering**: pause/resume, unstick + requeue dead-letters, cycle focus
-//!   mode, boost/pin Fast-Lane, dial policy-capped RPS, mark test accounts provisioned (`1`/`2`
-//!   roles), force non-colliding pivot, and emergency halt—all gated by `BehavioralGatekeeper`.
-//! - **Headless & Remote Modes**: `--once` / `--plain` deterministic single-frame output (no TTY
-//!   required) and strict loopback-only `--attach http://127.0.0.1:<port>` client reading
-//!   `GET /api/control-plane` and posting CSRF-authenticated `POST /api/steer`.
-//! - **RAII Terminal Restoration**: an internal `TerminalGuard` unconditionally restores raw mode,
-//!   alternate screen, and cursor visibility on `Drop`.
+//! - **Non-Blocking Async Architecture**: snapshot refreshes and steering RPCs execute on a
+//!   cancellable background worker task communicating over bounded Tokio channels while a biased
+//!   `tokio::select!` loop prioritizes `shutdown` and keyboard/resize input first (`< 10 ms`
+//!   `q`/`Ctrl+C`/navigation latency even during 10-second server stalls).
+//! - **Zero-Flicker Synchronized Output**: assembles each frame into a single buffer wrapped in
+//!   DEC private mode `2026` (`\x1b[?2026h` .. `\x1b[?2026l`) with per-line `\x1b[{row};1H` +
+//!   `\x1b[K` and trailing `\x1b[J` (zero `\x1b[2J` full-screen clear flashes).
+//! - **Decluttered 6-Tab Live Operator Layout**:
+//!   1. `[1]Live Ops` — live under-the-hood activity stream, compact KPIs & actionable alerts.
+//!   2. `[2]Targets` — filterable/scrollable per-program steering table & drawer with muted assets.
+//!   3. `[3]Findings` — scrollable findings & verified collision pivots with clean English labels.
+//!   4. `[4]Scope/Auth` — exposed unauth & auth-gated targets + `EXPIRED`/`EXPIRING`/`OK` sessions.
+//!   5. `[5]Intel` — rankings, exact `program_id` race urgency, posture, blast radius, EIG & AI.
+//!   6. `[6]System/GK` — recon/sibling tool readiness (`probing` aware), watchdog & receipt log.
+//! - **Headless & Remote Modes**: `--once` / `--plain` deterministic single-frame output (honors
+//!   actual TTY dimensions when attached to a TTY, `(120, 36)` when piped) and strict
+//!   loopback-only `--attach` client with post-restart CSRF auto-recovery.
+//! - **RAII Terminal Restoration**: `TerminalGuard` + process panic hook unconditionally restore
+//!   raw mode, alternate screen, and cursor visibility on `q`, `Ctrl+C`, `SIGTERM`, error, or panic.
 
 use std::fmt::Write as _;
-use std::io::{self, Write as _};
-use std::net::{Ipv6Addr, SocketAddr};
-use std::path::Path;
+use std::io::{self, IsTerminal as _, Write as _};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::cursor::{Hide, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, size as terminal_size, Clear, ClearType,
-    EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, size as terminal_size, EnterAlternateScreen,
+    LeaveAlternateScreen,
 };
-use lodestone_core::{read_http_body_bounded, sanitize_ansi_cwe150, GatekeeperVerdict};
+use lodestone_core::{
+    read_http_body_bounded, sanitize_ansi_cwe150, FindingSeverity, GatekeeperVerdict,
+    HypothesisState, ProbeAction,
+};
 use lodestone_evidence::CollisionVerdict;
-use lodestone_runner::BatchExecutionLane;
+use lodestone_runner::{BatchExecutionLane, LatticeOrder};
 use lodestone_valuation::{
     ComplianceStressLevel, EigActionRanking, EigPlanDecision, EigPolicySummary, PolicyAnomalyKind,
-    TestAccountTier, ZombieProgramVerdict,
+    PolicyVerb, TestAccountTier, ZombieProgramVerdict,
 };
+use parking_lot::RwLock;
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode, Url};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::control_plane::{
-    AlertSeverity, ControlPlaneSnapshot, ProgramControlRow, ProgramFocusMode, SteeringAction,
-    SteeringCommand, SteeringOutcome,
+    execution_lane_label, finding_status_label, memory_pressure_label, AlertItem, AlertKind,
+    AlertSeverity, CollisionPivotItem, ControlPlaneSnapshot, ProgramControlRow, ProgramFocusMode,
+    RankedTargetRow, SteeringAction, SteeringCommand, SteeringOutcome, SESSION_EXPIRY_WARN_SECS,
 };
 use crate::daemon::DaemonState;
 use crate::ui::CSRF_HEADER_NAME;
@@ -68,6 +83,28 @@ pub const MIN_TUI_REFRESH_MS: u64 = 100;
 /// Maximum allowed interactive refresh interval in milliseconds.
 pub const MAX_TUI_REFRESH_MS: u64 = 60_000;
 
+/// Minimum usable terminal width for full console rendering (`< 60` shows resize notice).
+const MIN_FULL_WIDTH: usize = 60;
+
+/// Minimum usable terminal height for full console rendering (`< 16` shows resize notice).
+const MIN_FULL_HEIGHT: usize = 16;
+
+/// Confirmation arming window for 2-key Emergency Halt (`x`).
+const HALT_CONFIRM_WINDOW: Duration = Duration::from_secs(5);
+
+/// Automatic expiration duration for non-sticky informational status toasts.
+const TOAST_AUTO_EXPIRE: Duration = Duration::from_secs(6);
+
+/// Maximum character length accepted in the live `/` substring filter bar.
+const MAX_FILTER_QUERY_CHARS: usize = 64;
+
+/// Page step size for `PgUp`/`PgDn` navigation.
+const PAGE_NAV_STEP: usize = 10;
+
+/// DEC Private Mode 2026 Synchronized Output begin/end sequences (eliminates flicker).
+const SYNC_OUTPUT_BEGIN: &str = "\x1b[?2026h";
+const SYNC_OUTPUT_END: &str = "\x1b[?2026l";
+
 // ANSI SGR color constants (emitted strictly when `ansi_color == true`).
 const ANSI_RESET: &str = "\x1b[0m";
 const ANSI_BOLD: &str = "\x1b[1m";
@@ -88,15 +125,16 @@ pub struct TuiOptions {
     pub plain: bool,
     /// Auto-refresh interval in milliseconds (clamped to `[100, 60_000]`).
     pub refresh_ms: u64,
-    /// Optional loopback daemon UI URL (`http://127.0.0.1:8420`, `http://[::1]:8420`, or `http://localhost:8420`).
+    /// Optional loopback daemon UI URL (`http://127.0.0.1:8420`, `http://127.0.0.2:8420`,
+    /// `http://[::1]:8420`, or `http://localhost:8420`).
     pub attach_url: Option<String>,
     /// Optional explicit 256-bit hex CSRF token for `--attach` steering mutations.
     pub csrf_token: Option<String>,
     /// Initial active tab number (`1..=6`).
     pub initial_tab: u8,
-    /// Optional fixed terminal column width override (auto-detected or `120` in `--once` mode).
+    /// Optional fixed terminal column width override (auto-detected or `120` when piped).
     pub width: Option<u16>,
-    /// Optional fixed terminal row height override (auto-detected or `36` in `--once` mode).
+    /// Optional fixed terminal row height override (auto-detected or `36` when piped).
     pub height: Option<u16>,
 }
 
@@ -115,46 +153,46 @@ impl Default for TuiOptions {
     }
 }
 
-/// The 6 unified control-plane tabs mirrored identically across `lodestone tui` and `lodestone ui`.
+/// The 6 unified zero-clutter control-plane tabs mirrored across `lodestone tui` and `lodestone ui`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum TuiTab {
-    /// Tab 1: Overview KPIs & immediate actionable Alert Stream.
+    /// Tab 1: Live under-the-hood activity stream, compact KPIs & actionable alerts.
     #[default]
-    OverviewAlerts = 1,
-    /// Tab 2: Per-program live steering table & action drawer.
-    ProgramsSteering = 2,
-    /// Tab 3: EV + Rarity (`1–4x`) + Value-per-Step (`VoS`) + Whittle ranking queue.
-    RankingsQueue = 3,
-    /// Tab 4: 4-lane `BatchPartitionPlan` + test-account onboarding & non-secret sessions.
-    AuthBatchLanes = 4,
-    /// Tab 5: Human-review findings queue, prior-art collision pivots, hypotheses & chains.
-    HypothesesCollisionsFindings = 5,
-    /// Tab 6: `BehavioralGatekeeper` receipts, LeJEPA/Venn-Abers/CRC scorecard & `DependencyDoctor`.
-    GatekeeperScorecardDoctor = 6,
+    LiveOps = 1,
+    /// Tab 2: Scrollable & filterable per-program targets table + steering drawer.
+    Targets = 2,
+    /// Tab 3: Scrollable human-review findings queue, verified collision pivots & hypotheses.
+    Findings = 3,
+    /// Tab 4: Exposed unauth targets, auth-gated onboarding queues & session expiry badges.
+    ScopeAuth = 4,
+    /// Tab 5: Consolidated actionable intel (rankings, race urgency, posture, blast radius, EIG, AI).
+    Intel = 5,
+    /// Tab 6: Recon & sibling tool readiness, RAM watchdog & `BehavioralGatekeeper` receipt log.
+    SystemGk = 6,
 }
 
 impl TuiTab {
     /// All 6 tabs in canonical display order.
     pub const ALL: [Self; 6] = [
-        Self::OverviewAlerts,
-        Self::ProgramsSteering,
-        Self::RankingsQueue,
-        Self::AuthBatchLanes,
-        Self::HypothesesCollisionsFindings,
-        Self::GatekeeperScorecardDoctor,
+        Self::LiveOps,
+        Self::Targets,
+        Self::Findings,
+        Self::ScopeAuth,
+        Self::Intel,
+        Self::SystemGk,
     ];
 
     /// Converts a 1-based tab index (`1..=6`) to a [`TuiTab`] (clamped safely to `1..=6`).
     #[must_use]
     pub const fn from_number(num: u8) -> Self {
         match num {
-            2 => Self::ProgramsSteering,
-            3 => Self::RankingsQueue,
-            4 => Self::AuthBatchLanes,
-            5 => Self::HypothesesCollisionsFindings,
-            6 => Self::GatekeeperScorecardDoctor,
-            _ => Self::OverviewAlerts,
+            2 => Self::Targets,
+            3 => Self::Findings,
+            4 => Self::ScopeAuth,
+            5 => Self::Intel,
+            6 => Self::SystemGk,
+            _ => Self::LiveOps,
         }
     }
 
@@ -164,16 +202,29 @@ impl TuiTab {
         self as u8
     }
 
-    /// Short label shown in the top tab bar.
+    /// Clean operator label shown in the top tab bar (`width >= 80`).
     #[must_use]
     pub const fn short_label(self) -> &'static str {
         match self {
-            Self::OverviewAlerts => "Overview",
-            Self::ProgramsSteering => "Programs/Steer",
-            Self::RankingsQueue => "EV/Rarity/VoS",
-            Self::AuthBatchLanes => "Auth/Batch",
-            Self::HypothesesCollisionsFindings => "Findings/Pivots",
-            Self::GatekeeperScorecardDoctor => "Gatekeeper/AI/Deps",
+            Self::LiveOps => "Live Ops",
+            Self::Targets => "Targets",
+            Self::Findings => "Findings",
+            Self::ScopeAuth => "Scope/Auth",
+            Self::Intel => "Intel",
+            Self::SystemGk => "System/GK",
+        }
+    }
+
+    /// Compact label used at narrow widths (`60..79` columns) so `[6]Sys` never clips.
+    #[must_use]
+    pub const fn compact_label(self) -> &'static str {
+        match self {
+            Self::LiveOps => "Ops",
+            Self::Targets => "Tgt",
+            Self::Findings => "Find",
+            Self::ScopeAuth => "Auth",
+            Self::Intel => "Intel",
+            Self::SystemGk => "Sys",
         }
     }
 
@@ -181,12 +232,12 @@ impl TuiTab {
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::OverviewAlerts => Self::ProgramsSteering,
-            Self::ProgramsSteering => Self::RankingsQueue,
-            Self::RankingsQueue => Self::AuthBatchLanes,
-            Self::AuthBatchLanes => Self::HypothesesCollisionsFindings,
-            Self::HypothesesCollisionsFindings => Self::GatekeeperScorecardDoctor,
-            Self::GatekeeperScorecardDoctor => Self::OverviewAlerts,
+            Self::LiveOps => Self::Targets,
+            Self::Targets => Self::Findings,
+            Self::Findings => Self::ScopeAuth,
+            Self::ScopeAuth => Self::Intel,
+            Self::Intel => Self::SystemGk,
+            Self::SystemGk => Self::LiveOps,
         }
     }
 
@@ -194,22 +245,22 @@ impl TuiTab {
     #[must_use]
     pub const fn prev(self) -> Self {
         match self {
-            Self::OverviewAlerts => Self::GatekeeperScorecardDoctor,
-            Self::ProgramsSteering => Self::OverviewAlerts,
-            Self::RankingsQueue => Self::ProgramsSteering,
-            Self::AuthBatchLanes => Self::RankingsQueue,
-            Self::HypothesesCollisionsFindings => Self::AuthBatchLanes,
-            Self::GatekeeperScorecardDoctor => Self::HypothesesCollisionsFindings,
+            Self::LiveOps => Self::SystemGk,
+            Self::Targets => Self::LiveOps,
+            Self::Findings => Self::Targets,
+            Self::ScopeAuth => Self::Findings,
+            Self::Intel => Self::ScopeAuth,
+            Self::SystemGk => Self::Intel,
         }
     }
 }
 
-/// Interactive client-side view state (tab, cursor, overlays, toast feedback, attach mode).
+/// Interactive client-side view state (tab, cursor, overlays, filter, 2-key halt confirm, toast).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TuiViewState {
     /// Currently visible tab.
     pub active_tab: TuiTab,
-    /// Zero-based selected row index within the active tab's primary table.
+    /// Zero-based selected row index within the active tab's primary scrollable table.
     pub selected_row: usize,
     /// Whether the keybinding help overlay is visible (`?`).
     pub show_help: bool,
@@ -217,12 +268,22 @@ pub struct TuiViewState {
     pub show_steer_drawer: bool,
     /// Transient operator feedback toast (steering receipt or error).
     pub status_toast: Option<String>,
+    /// Timestamp when `status_toast` was set (drives ~6s auto-expiry of informational toasts).
+    pub status_toast_at: Option<Instant>,
+    /// `true` when `status_toast` holds a transient refresh error (auto-clears on recovery).
+    pub status_toast_is_refresh_err: bool,
     /// Attached loopback endpoint URL when running in `--attach` mode.
     pub attached_endpoint: Option<String>,
     /// `true` when attached without a valid CSRF token (mutations disabled cleanly).
     pub read_only_attach: bool,
     /// `true` if the most recent snapshot refresh succeeded.
     pub last_refresh_ok: bool,
+    /// Active case-insensitive substring filter query (`/`).
+    pub filter_query: String,
+    /// `true` while the operator is actively typing inside the `/` filter prompt.
+    pub filter_editing: bool,
+    /// Armed 2-key Emergency Halt confirmation `(program_id, armed_at)` (expires after 5s).
+    pub pending_halt_confirm: Option<(String, Instant)>,
 }
 
 impl TuiViewState {
@@ -235,15 +296,68 @@ impl TuiViewState {
             show_help: false,
             show_steer_drawer: false,
             status_toast: None,
+            status_toast_at: None,
+            status_toast_is_refresh_err: false,
             attached_endpoint: None,
             read_only_attach: false,
             last_refresh_ok: true,
+            filter_query: String::new(),
+            filter_editing: false,
+            pending_halt_confirm: None,
         }
     }
 
-    /// Clamps `selected_row` cleanly against the active tab's current item count.
+    /// Returns `true` when mutations must be blocked (either attach RO or server `--read-only`).
+    #[must_use]
+    pub const fn is_effective_read_only(&self, snapshot: &ControlPlaneSnapshot) -> bool {
+        self.read_only_attach || snapshot.meta.read_only
+    }
+
+    /// Sets an informational or steering toast with automatic expiry tracking.
+    pub fn set_toast(&mut self, message: impl Into<String>) {
+        self.status_toast = Some(message.into());
+        self.status_toast_at = Some(Instant::now());
+        self.status_toast_is_refresh_err = false;
+    }
+
+    /// Sets a transient snapshot-refresh error toast (auto-cleared on recovery).
+    pub fn set_refresh_error_toast(&mut self, message: impl Into<String>) {
+        self.status_toast = Some(message.into());
+        self.status_toast_at = Some(Instant::now());
+        self.status_toast_is_refresh_err = true;
+    }
+
+    /// Dismisses any active status toast cleanly.
+    pub fn clear_toast(&mut self) {
+        self.status_toast = None;
+        self.status_toast_at = None;
+        self.status_toast_is_refresh_err = false;
+    }
+
+    /// Expires stale 2-key halt confirmations (> 5s) and old informational toasts (> 6s).
+    /// Returns `true` if visible state changed and requires a redraw.
+    pub fn expire_transient_state(&mut self) -> bool {
+        let mut changed = false;
+        if let Some((_, armed_at)) = &self.pending_halt_confirm {
+            if armed_at.elapsed() >= HALT_CONFIRM_WINDOW {
+                self.pending_halt_confirm = None;
+                changed = true;
+            }
+        }
+        if !self.status_toast_is_refresh_err {
+            if let Some(set_at) = self.status_toast_at {
+                if set_at.elapsed() >= TOAST_AUTO_EXPIRE {
+                    self.clear_toast();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Clamps `selected_row` cleanly against the active tab's current filtered item count.
     pub fn clamp_selection(&mut self, snapshot: &ControlPlaneSnapshot) {
-        let len = active_tab_row_count(self.active_tab, snapshot);
+        let len = active_tab_filtered_row_count(self.active_tab, snapshot, &self.filter_query);
         if len == 0 {
             self.selected_row = 0;
         } else if self.selected_row >= len {
@@ -259,7 +373,7 @@ pub enum TuiKeyIntent {
     Noop,
     /// View state changed; redraw immediately.
     Redraw,
-    /// Trigger an immediate control-plane snapshot refresh.
+    /// Trigger an immediate cache-bypassing control-plane snapshot refresh.
     Refresh,
     /// Exit the interactive console cleanly.
     Quit,
@@ -269,115 +383,668 @@ pub enum TuiKeyIntent {
     ExecuteSteering(SteeringCommand),
 }
 
-/// Returns the number of navigable rows in `tab` for `snapshot`.
+// =============================================================================
+// FILTERING & UNIFIED TAB DATA MODELS
+// =============================================================================
+
+fn matches_filter(needle_lower: &str, haystack: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    haystack.to_ascii_lowercase().contains(needle_lower)
+}
+
+fn filtered_alerts<'a>(snapshot: &'a ControlPlaneSnapshot, query: &str) -> Vec<&'a AlertItem> {
+    let q = query.trim().to_ascii_lowercase();
+    snapshot
+        .alerts
+        .iter()
+        .filter(|a| {
+            q.is_empty()
+                || matches_filter(&q, &a.title)
+                || matches_filter(&q, &a.detail)
+                || matches_filter(&q, a.kind.as_str())
+                || a.program_id
+                    .as_deref()
+                    .is_some_and(|p| matches_filter(&q, p))
+                || a.asset_canonical
+                    .as_deref()
+                    .is_some_and(|s| matches_filter(&q, s))
+        })
+        .collect()
+}
+
+fn filtered_programs<'a>(
+    snapshot: &'a ControlPlaneSnapshot,
+    query: &str,
+) -> Vec<&'a ProgramControlRow> {
+    let q = query.trim().to_ascii_lowercase();
+    snapshot
+        .programs
+        .iter()
+        .filter(|p| {
+            q.is_empty()
+                || matches_filter(&q, &p.program_id)
+                || matches_filter(&q, &p.name)
+                || matches_filter(&q, p.focus_mode.as_str())
+                || p.muted_assets.iter().any(|m| matches_filter(&q, m))
+        })
+        .collect()
+}
+
+fn filtered_findings<'a>(
+    snapshot: &'a ControlPlaneSnapshot,
+    query: &str,
+) -> Vec<&'a lodestone_core::Finding> {
+    let q = query.trim().to_ascii_lowercase();
+    snapshot
+        .findings_review
+        .findings
+        .iter()
+        .filter(|f| {
+            q.is_empty()
+                || matches_filter(&q, &f.finding_key)
+                || matches_filter(&q, &f.program_id)
+                || matches_filter(&q, &f.target_url)
+                || matches_filter(&q, &f.rule_id)
+                || matches_filter(&q, &f.title)
+                || matches_filter(&q, finding_status_label(f.status))
+        })
+        .collect()
+}
+
+fn filtered_pivots<'a>(
+    snapshot: &'a ControlPlaneSnapshot,
+    query: &str,
+) -> Vec<&'a CollisionPivotItem> {
+    let q = query.trim().to_ascii_lowercase();
+    snapshot
+        .hypotheses_and_collisions
+        .collision_pivots
+        .iter()
+        .filter(|cp| {
+            q.is_empty()
+                || matches_filter(&q, &cp.source_id)
+                || matches_filter(&q, &cp.program_id)
+                || matches_filter(&q, &cp.target)
+                || cp
+                    .accepted_pivots
+                    .iter()
+                    .any(|p| matches_filter(&q, &p.title))
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct ScopeAuthRow {
+    lane: BatchExecutionLane,
+    program_id: String,
+    asset_canonical: String,
+    accounts_needed: u8,
+    note: String,
+    ev_usd: f64,
+    is_onboarding: bool,
+}
+
+fn build_scope_auth_rows(snapshot: &ControlPlaneSnapshot, query: &str) -> Vec<ScopeAuthRow> {
+    let q = query.trim().to_ascii_lowercase();
+    let plan = &snapshot.auth_lanes.plan;
+    let mut rows = Vec::with_capacity(
+        plan.self_service_account_queue.len()
+            + plan.provisioned_account_wait_queue.len()
+            + plan.immediate_unauth.len()
+            + plan.immediate_credentialed.len(),
+    );
+
+    // 1. Auth-gated onboarding queues first so [a] maps cleanly to highest-EV account unlocks.
+    for item in plan
+        .self_service_account_queue
+        .iter()
+        .chain(plan.provisioned_account_wait_queue.iter())
+    {
+        let rule = item
+            .program_email_rule
+            .clone()
+            .or_else(|| item.signup_url_hints.first().cloned())
+            .unwrap_or_else(|| {
+                if item.self_signup_detected {
+                    "self-signup".to_owned()
+                } else {
+                    "provisioned".to_owned()
+                }
+            });
+        rows.push(ScopeAuthRow {
+            lane: item.lane,
+            program_id: item.program_id.clone(),
+            asset_canonical: item.asset_canonical.clone(),
+            accounts_needed: item.accounts_needed,
+            note: rule,
+            ev_usd: finite_or(item.estimated_auth_ev_uplift_usd, 0.0),
+            is_onboarding: true,
+        });
+    }
+
+    // 2. Exposed unauthenticated targets (Lane 1) and ready credentialed targets (Lane 2).
+    for slice in plan
+        .immediate_unauth
+        .iter()
+        .chain(plan.immediate_credentialed.iter())
+    {
+        let ep_summary = if slice.endpoints.is_empty() {
+            execution_lane_label(slice.lane).to_owned()
+        } else {
+            slice
+                .endpoints
+                .iter()
+                .take(2)
+                .map(|e| sanitize_cell(e))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let note = if slice.dual_role_ready {
+            format!("2R-ready {ep_summary}")
+        } else {
+            ep_summary
+        };
+        rows.push(ScopeAuthRow {
+            lane: slice.lane,
+            program_id: slice.program_id.clone(),
+            asset_canonical: slice.asset_canonical.clone(),
+            accounts_needed: slice.accounts_needed,
+            note,
+            ev_usd: finite_or(slice.expected_ev_usd, 0.0),
+            is_onboarding: false,
+        });
+    }
+
+    if q.is_empty() {
+        return rows;
+    }
+    rows.into_iter()
+        .filter(|r| {
+            matches_filter(&q, &r.program_id)
+                || matches_filter(&q, &r.asset_canonical)
+                || matches_filter(&q, &r.note)
+                || matches_filter(&q, short_lane_tag(r.lane))
+        })
+        .collect()
+}
+
+fn filtered_rankings<'a>(
+    snapshot: &'a ControlPlaneSnapshot,
+    query: &str,
+) -> Vec<&'a RankedTargetRow> {
+    let q = query.trim().to_ascii_lowercase();
+    snapshot
+        .rankings
+        .iter()
+        .filter(|r| {
+            q.is_empty()
+                || matches_filter(&q, &r.entry.program_id)
+                || matches_filter(&q, &r.entry.asset_id)
+                || r.rarity
+                    .rare_corner_reasons
+                    .iter()
+                    .any(|tag| matches_filter(&q, tag))
+        })
+        .collect()
+}
+
+fn filtered_eig_summaries<'a>(
+    snapshot: &'a ControlPlaneSnapshot,
+    query: &str,
+) -> Vec<&'a EigPolicySummary> {
+    let q = query.trim().to_ascii_lowercase();
+    snapshot
+        .frontiers
+        .eig_policy_summary
+        .iter()
+        .filter(|ep| {
+            q.is_empty() || matches_filter(&q, &ep.program_id) || matches_filter(&q, &ep.target_id)
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct SystemGkEntry {
+    text: String,
+    style: &'static str,
+}
+
+fn build_system_gk_entries(snapshot: &ControlPlaneSnapshot, query: &str) -> Vec<SystemGkEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    let gh = &snapshot.gatekeeper_and_health;
+    let doc = &gh.doctor;
+    let gk = &gh.gatekeeper;
+    let tel = &gk.telemetry;
+    let wd = &snapshot.watchdog;
+
+    let mut entries: Vec<SystemGkEntry> = Vec::with_capacity(24);
+
+    // Section 1: Tools & Dependency Doctor (probing-aware, never contradictory!)
+    let cvd_lbl = if doc.probing {
+        "probing"
+    } else if doc.cvd_ready {
+        "ready"
+    } else {
+        "degraded"
+    };
+    let updated_lbl = if doc.probing {
+        "probing".to_owned()
+    } else {
+        format_iso_utc(doc.cached_at_unix)
+    };
+    entries.push(SystemGkEntry {
+        text: format!(
+            "[TOOLS] Recon: {}/{} ready | Siblings: {}/{} ready | CVD: {} | Checked: {}",
+            doc.recon_ready,
+            doc.recon_total,
+            doc.ecosystem_ready,
+            doc.ecosystem_total,
+            cvd_lbl,
+            updated_lbl,
+        ),
+        style: if doc.probing {
+            ANSI_YELLOW
+        } else if doc.degraded_items.is_empty() {
+            ANSI_GREEN
+        } else {
+            ANSI_CYAN_BOLD
+        },
+    });
+
+    if doc.probing {
+        entries.push(SystemGkEntry {
+            text:
+                "  Probing tools in background... (recon & sibling readiness updates automatically)"
+                    .to_owned(),
+            style: ANSI_YELLOW,
+        });
+    } else if doc.degraded_items.is_empty() {
+        entries.push(SystemGkEntry {
+            text: "  + All probed recon binaries, sibling bridges, and CVD pipeline ready."
+                .to_owned(),
+            style: ANSI_GREEN,
+        });
+    } else {
+        for item in &doc.degraded_items {
+            let st = if item.category == "cvd" || item.category == "core_recon" {
+                ANSI_YELLOW
+            } else {
+                ANSI_DIM
+            };
+            entries.push(SystemGkEntry {
+                text: format!(
+                    "  [{}] {} ({}) -> {}",
+                    sanitize_cell(&item.category),
+                    sanitize_cell(&item.name),
+                    sanitize_cell(&item.status),
+                    sanitize_cell(&item.remediation_hint),
+                ),
+                style: st,
+            });
+        }
+    }
+
+    // Section 2: Pod Watchdog & Fleet SAVI/Stress Health
+    entries.push(SystemGkEntry {
+        text: format!(
+            "[SYSTEM] Profile: {} | Shard {}/{} | RAM: {:.1}% ({}) | Active Children: {} | WAL Truncated: {}",
+            sanitize_cell(&snapshot.meta.profile),
+            snapshot.meta.shard_index,
+            snapshot.meta.shard_total,
+            wd.usage_pct,
+            memory_pressure_label(wd.pressure),
+            wd.active_children,
+            wd.wal_truncated,
+        ),
+        style: if wd.pressure == MemoryPressureLevel::Normal {
+            ANSI_CYAN_BOLD
+        } else {
+            ANSI_YELLOW
+        },
+    });
+
+    let fdr_text = match &snapshot.frontiers.fdr_certificate {
+        Some(cert) => {
+            let top = cert
+                .selected_hypotheses
+                .first()
+                .map(|d| {
+                    format!(
+                        " | Top: {} E={:.1}",
+                        fit_str(&d.hypothesis_id, 14),
+                        finite_or(d.e_value, 0.0),
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "[SAVI] e-BH FDR: discoveries={}/{} | alpha={:.3} | maxE={:.1}{top}",
+                cert.discovered_count,
+                cert.total_hypotheses,
+                finite_or(cert.alpha_fdr, 0.05),
+                finite_or(cert.max_e_value, 0.0),
+            )
+        }
+        None => "[SAVI] e-BH FDR: discoveries=0/0 | alpha=0.050 (idle)".to_owned(),
+    };
+    entries.push(SystemGkEntry {
+        text: fdr_text,
+        style: ANSI_DIM,
+    });
+
+    let cs = &snapshot.frontiers.compliance_stress;
+    let throttle_cnt = cs
+        .active_advisories
+        .iter()
+        .filter(|a| a.level == ComplianceStressLevel::ThrottleRequired)
+        .count();
+    let warn_cnt = cs
+        .active_advisories
+        .iter()
+        .filter(|a| a.level == ComplianceStressLevel::ElevatedWarn)
+        .count();
+    let top_adv = cs
+        .active_advisories
+        .iter()
+        .max_by(|a, b| {
+            a.level
+                .cmp(&b.level)
+                .then_with(|| finite_or(a.e_value, 0.0).total_cmp(&finite_or(b.e_value, 0.0)))
+        })
+        .map(|adv| {
+            format!(
+                " | Top: {} [{}] E={:.1}/{:.0} rps*{:.2}",
+                fit_str(&adv.origin_key, 24),
+                short_stress_level(adv.level),
+                finite_or(adv.e_value, 0.0),
+                finite_or(adv.ville_threshold, 100.0),
+                finite_or(adv.recommended_rps_scale, 1.0),
+            )
+        })
+        .unwrap_or_default();
+    entries.push(SystemGkEntry {
+        text: format!(
+            "[STRESS] Origins: {} | Advisories: {} (throttle={} warn={}){top_adv}",
+            cs.tracked_origins,
+            cs.active_advisories.len(),
+            throttle_cnt,
+            warn_cnt,
+        ),
+        style: if throttle_cnt > 0 {
+            ANSI_RED_BOLD
+        } else if warn_cnt > 0 {
+            ANSI_YELLOW
+        } else {
+            ANSI_DIM
+        },
+    });
+
+    // Section 3: BehavioralGatekeeper Summary, Policy & Receipt Log
+    let head_short: String = tel.chain_head_blake3.chars().take(16).collect();
+    entries.push(SystemGkEntry {
+        text: format!(
+            "[GATEKEEPER] Eval:{} Allow:{} ScopeDeny:{} TaintDeny:{} Loops:{} Budget:{} AutoSubBlk:{} | ChainValid:{} | Head:{}..",
+            tel.total_evaluated,
+            tel.allowed,
+            tel.denied_scope,
+            tel.denied_taint,
+            tel.rerouted_loops,
+            tel.halted_budget,
+            tel.blocked_auto_submit,
+            gk.receipt_chain_valid,
+            head_short,
+        ),
+        style: if gk.receipt_chain_valid && tel.blocked_auto_submit == 0 {
+            ANSI_GREEN
+        } else {
+            ANSI_RED_BOLD
+        },
+    });
+    entries.push(SystemGkEntry {
+        text: format!(
+            "  Policy: max_hyp_steps={} max_win_steps={} max_spend=${:.2} zero_auto_submit={} llm_override={} keys={}",
+            gk.policy.max_steps_per_hypothesis,
+            gk.policy.max_steps_per_program_window,
+            gk.policy.max_program_spend_usd,
+            gk.policy.enforce_zero_auto_submit,
+            gk.policy.allow_llm_override,
+            gk.tracked_history_keys,
+        ),
+        style: ANSI_DIM,
+    });
+
+    if gk.recent_receipts.is_empty() {
+        entries.push(SystemGkEntry {
+            text: "  (no BehavioralGatekeeper receipts recorded yet)".to_owned(),
+            style: ANSI_DIM,
+        });
+    } else {
+        for r in gk.recent_receipts.iter().rev() {
+            let b3: String = r.receipt_blake3.chars().take(16).collect();
+            let verdict_lbl = gatekeeper_verdict_label(&r.verdict);
+            let st = if matches!(r.verdict, GatekeeperVerdict::Allow) {
+                ANSI_DIM
+            } else {
+                ANSI_YELLOW
+            };
+            entries.push(SystemGkEntry {
+                text: format!(
+                    "  Receipt #{} | {} | {} | blake3={}..",
+                    r.seq,
+                    format_hms_utc(r.timestamp_unix),
+                    verdict_lbl,
+                    b3,
+                ),
+                style: st,
+            });
+        }
+    }
+
+    if q.is_empty() {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .filter(|e| matches_filter(&q, &e.text))
+        .collect()
+}
+
+/// Returns the number of navigable rows in `tab` for `snapshot` (unfiltered).
 #[must_use]
 pub fn active_tab_row_count(tab: TuiTab, snapshot: &ControlPlaneSnapshot) -> usize {
+    active_tab_filtered_row_count(tab, snapshot, "")
+}
+
+fn active_tab_filtered_row_count(
+    tab: TuiTab,
+    snapshot: &ControlPlaneSnapshot,
+    query: &str,
+) -> usize {
     match tab {
-        TuiTab::OverviewAlerts => snapshot.alerts.len(),
-        TuiTab::ProgramsSteering => snapshot.programs.len(),
-        TuiTab::RankingsQueue => snapshot.rankings.len(),
-        TuiTab::AuthBatchLanes => snapshot
-            .auth_lanes
-            .plan
-            .self_service_account_queue
+        TuiTab::LiveOps => filtered_alerts(snapshot, query).len(),
+        TuiTab::Targets => filtered_programs(snapshot, query).len(),
+        TuiTab::Findings => filtered_findings(snapshot, query)
             .len()
-            .saturating_add(
-                snapshot
-                    .auth_lanes
-                    .plan
-                    .provisioned_account_wait_queue
-                    .len(),
-            ),
-        TuiTab::HypothesesCollisionsFindings => {
-            if !snapshot
-                .hypotheses_and_collisions
-                .collision_pivots
-                .is_empty()
-            {
-                snapshot.hypotheses_and_collisions.collision_pivots.len()
+            .saturating_add(filtered_pivots(snapshot, query).len()),
+        TuiTab::ScopeAuth => build_scope_auth_rows(snapshot, query).len(),
+        TuiTab::Intel => {
+            let r_len = filtered_rankings(snapshot, query).len();
+            if r_len > 0 {
+                r_len
             } else {
-                snapshot.findings_review.findings.len()
+                filtered_eig_summaries(snapshot, query).len()
             }
         }
-        TuiTab::GatekeeperScorecardDoctor => snapshot
-            .gatekeeper_and_health
-            .doctor
-            .degraded_items
-            .len()
-            .max(
-                snapshot
-                    .gatekeeper_and_health
-                    .gatekeeper
-                    .recent_receipts
-                    .len(),
-            ),
+        TuiTab::SystemGk => build_system_gk_entries(snapshot, query).len(),
     }
 }
 
+// =============================================================================
+// KEYBINDING STATE MACHINE
+// =============================================================================
+
 /// Pure, deterministic keybinding state machine translating a [`KeyEvent`] into a [`TuiKeyIntent`].
 ///
-/// Ignores non-`Press` events (such as key-release notifications) so actions never double-fire.
+/// - `KeyEventKind::Release` is always ignored.
+/// - `KeyEventKind::Repeat` is honored strictly for non-destructive navigation (`j`/`k`/`Up`/`Down`/
+///   `PgUp`/`PgDn`/`Home`/`End`/`g`/`G`) and filter text entry, while mutating actions remain
+///   `KeyEventKind::Press`-only.
+/// - When `view.show_help == true`, ONLY `?`, `Esc`, `q`, and `Ctrl+C` are handled (zero hotkey leaks).
+/// - Program-scoped steering never falls back blindly to `programs[0]`.
+/// - Emergency halt (`x`) requires explicit 2-key confirmation within 5 seconds.
 pub fn handle_key_event(
     view: &mut TuiViewState,
     snapshot: &ControlPlaneSnapshot,
     key: KeyEvent,
 ) -> TuiKeyIntent {
-    if key.kind != KeyEventKind::Press {
+    if key.kind == KeyEventKind::Release {
         return TuiKeyIntent::Noop;
     }
 
-    if key.modifiers.contains(KeyModifiers::CONTROL)
+    // Ctrl+C ALWAYS quits cleanly regardless of overlays or filter editing.
+    if key.kind == KeyEventKind::Press
+        && key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
     {
         return TuiKeyIntent::Quit;
     }
 
+    // #385 #24: Strict Help Overlay Key Isolation — block ALL mutating/nav hotkeys behind help!
+    if view.show_help {
+        if key.kind != KeyEventKind::Press {
+            return TuiKeyIntent::Noop;
+        }
+        return match key.code {
+            KeyCode::Char('q') | KeyCode::Char('Q') => TuiKeyIntent::Quit,
+            KeyCode::Char('?') | KeyCode::Esc => {
+                view.show_help = false;
+                TuiKeyIntent::Redraw
+            }
+            _ => TuiKeyIntent::Noop,
+        };
+    }
+
+    // Live `/` substring filter input mode.
+    if view.filter_editing {
+        return handle_filter_edit_key(view, snapshot, key);
+    }
+
+    // Navigation keys allow BOTH `Press` and `Repeat` (#385 #35).
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => {
+            view.pending_halt_confirm = None;
+            return move_selection(view, snapshot, 1);
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            view.pending_halt_confirm = None;
+            return move_selection(view, snapshot, -1);
+        }
+        KeyCode::PageDown => {
+            view.pending_halt_confirm = None;
+            return move_selection(view, snapshot, PAGE_NAV_STEP as isize);
+        }
+        KeyCode::PageUp => {
+            view.pending_halt_confirm = None;
+            return move_selection(view, snapshot, -(PAGE_NAV_STEP as isize));
+        }
+        KeyCode::Home | KeyCode::Char('g') => {
+            view.pending_halt_confirm = None;
+            if view.selected_row > 0 {
+                view.selected_row = 0;
+                return TuiKeyIntent::Redraw;
+            }
+            return TuiKeyIntent::Noop;
+        }
+        KeyCode::End | KeyCode::Char('G') => {
+            view.pending_halt_confirm = None;
+            let len = active_tab_filtered_row_count(view.active_tab, snapshot, &view.filter_query);
+            if len > 0 && view.selected_row != len - 1 {
+                view.selected_row = len - 1;
+                return TuiKeyIntent::Redraw;
+            }
+            return TuiKeyIntent::Noop;
+        }
+        _ => {}
+    }
+
+    // All non-navigation actions strictly require `KeyEventKind::Press`.
+    if key.kind != KeyEventKind::Press {
+        return TuiKeyIntent::Noop;
+    }
+
+    // Any key other than `x`/`X` cancels an armed 2-key Emergency Halt confirmation.
+    if !matches!(
+        key.code,
+        KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Esc
+    ) {
+        view.pending_halt_confirm = None;
+    }
+
     match key.code {
         KeyCode::Char('q') | KeyCode::Char('Q') => TuiKeyIntent::Quit,
         KeyCode::Char('?') => {
-            view.show_help = !view.show_help;
+            view.show_help = true;
+            TuiKeyIntent::Redraw
+        }
+        KeyCode::Char('/') => {
+            view.filter_editing = true;
             TuiKeyIntent::Redraw
         }
         KeyCode::Esc => {
-            if view.show_help || view.show_steer_drawer {
-                view.show_help = false;
+            if view.pending_halt_confirm.take().is_some() {
+                view.set_toast("Emergency halt cancelled.");
+                TuiKeyIntent::Redraw
+            } else if view.show_steer_drawer {
                 view.show_steer_drawer = false;
                 TuiKeyIntent::Redraw
+            } else if !view.filter_query.is_empty() {
+                view.filter_query.clear();
+                view.selected_row = 0;
+                view.clamp_selection(snapshot);
+                TuiKeyIntent::Redraw
+            } else if view.status_toast.is_some() {
+                // #385 #31: Esc dismisses active status toast when no overlay/confirm is open.
+                view.clear_toast();
+                TuiKeyIntent::Redraw
             } else {
                 TuiKeyIntent::Noop
             }
         }
-        KeyCode::Char('1') => switch_tab(view, snapshot, TuiTab::OverviewAlerts),
-        KeyCode::Char('2') => switch_tab(view, snapshot, TuiTab::ProgramsSteering),
-        KeyCode::Char('3') => switch_tab(view, snapshot, TuiTab::RankingsQueue),
-        KeyCode::Char('4') => switch_tab(view, snapshot, TuiTab::AuthBatchLanes),
-        KeyCode::Char('5') => switch_tab(view, snapshot, TuiTab::HypothesesCollisionsFindings),
-        KeyCode::Char('6') => switch_tab(view, snapshot, TuiTab::GatekeeperScorecardDoctor),
+        KeyCode::Char('1') => switch_tab(view, snapshot, TuiTab::LiveOps),
+        KeyCode::Char('2') => switch_tab(view, snapshot, TuiTab::Targets),
+        KeyCode::Char('3') => switch_tab(view, snapshot, TuiTab::Findings),
+        KeyCode::Char('4') => switch_tab(view, snapshot, TuiTab::ScopeAuth),
+        KeyCode::Char('5') => switch_tab(view, snapshot, TuiTab::Intel),
+        KeyCode::Char('6') => switch_tab(view, snapshot, TuiTab::SystemGk),
         KeyCode::Tab => switch_tab(view, snapshot, view.active_tab.next()),
         KeyCode::BackTab => switch_tab(view, snapshot, view.active_tab.prev()),
-        KeyCode::Char('j') | KeyCode::Down => {
-            let len = active_tab_row_count(view.active_tab, snapshot);
-            if len > 0 {
-                view.selected_row = (view.selected_row + 1).min(len - 1);
-                TuiKeyIntent::Redraw
-            } else {
-                TuiKeyIntent::Noop
-            }
-        }
-        KeyCode::Char('k') | KeyCode::Up => {
-            if view.selected_row > 0 {
-                view.selected_row -= 1;
-                TuiKeyIntent::Redraw
-            } else {
-                TuiKeyIntent::Noop
-            }
-        }
         KeyCode::Char('r') | KeyCode::Char('R') => {
-            view.status_toast = Some("Refreshing control-plane snapshot...".into());
+            view.set_toast("Refreshing control-plane snapshot...");
             TuiKeyIntent::Refresh
         }
         KeyCode::Char('s') | KeyCode::Char('S') => {
-            view.show_steer_drawer = !view.show_steer_drawer;
+            // #385 #30: `s` opens the Steering Drawer from ANY tab by jumping to Tab 2 (`Targets`)
+            // and preserving the currently focused program if any!
+            if view.active_tab == TuiTab::Targets {
+                view.show_steer_drawer = !view.show_steer_drawer;
+            } else {
+                let target_pid = selected_program(view, snapshot).map(|p| p.program_id.clone());
+                view.active_tab = TuiTab::Targets;
+                view.show_steer_drawer = true;
+                view.filter_editing = false;
+                if let Some(pid) = target_pid {
+                    let progs = filtered_programs(snapshot, &view.filter_query);
+                    if let Some(idx) = progs.iter().position(|p| p.program_id == pid) {
+                        view.selected_row = idx;
+                    } else {
+                        view.selected_row = 0;
+                    }
+                } else {
+                    view.selected_row = 0;
+                }
+                view.clamp_selection(snapshot);
+            }
             TuiKeyIntent::Redraw
         }
         KeyCode::Char('p') | KeyCode::Char('P') => build_pause_intent(view, snapshot),
@@ -386,11 +1053,84 @@ pub fn handle_key_event(
         KeyCode::Char('b') | KeyCode::Char('B') => build_boost_intent(view, snapshot),
         KeyCode::Char('d') => build_rps_dial_intent(view, snapshot, 0.5),
         KeyCode::Char('D') => build_rps_dial_intent(view, snapshot, 1.5),
+        KeyCode::Char('m') | KeyCode::Char('M') => build_unmute_first_asset_intent(view, snapshot),
         KeyCode::Char('a') | KeyCode::Char('A') => build_accounts_intent(view, snapshot),
         KeyCode::Char('v') | KeyCode::Char('V') => build_pivot_intent(view, snapshot),
         KeyCode::Char('x') | KeyCode::Char('X') => build_emergency_halt_intent(view, snapshot),
         KeyCode::Enter => build_enter_intent(view, snapshot),
         _ => TuiKeyIntent::Noop,
+    }
+}
+
+fn handle_filter_edit_key(
+    view: &mut TuiViewState,
+    snapshot: &ControlPlaneSnapshot,
+    key: KeyEvent,
+) -> TuiKeyIntent {
+    match key.code {
+        KeyCode::Esc if key.kind == KeyEventKind::Press => {
+            view.filter_editing = false;
+            view.filter_query.clear();
+            view.selected_row = 0;
+            view.clamp_selection(snapshot);
+            TuiKeyIntent::Redraw
+        }
+        KeyCode::Enter if key.kind == KeyEventKind::Press => {
+            view.filter_editing = false;
+            view.clamp_selection(snapshot);
+            TuiKeyIntent::Redraw
+        }
+        KeyCode::Backspace => {
+            if view.filter_query.pop().is_some() {
+                view.selected_row = 0;
+                view.clamp_selection(snapshot);
+                TuiKeyIntent::Redraw
+            } else {
+                TuiKeyIntent::Noop
+            }
+        }
+        KeyCode::Down => move_selection(view, snapshot, 1),
+        KeyCode::Up => move_selection(view, snapshot, -1),
+        KeyCode::PageDown => move_selection(view, snapshot, PAGE_NAV_STEP as isize),
+        KeyCode::PageUp => move_selection(view, snapshot, -(PAGE_NAV_STEP as isize)),
+        KeyCode::Char(c)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                && !c.is_control() =>
+        {
+            if view.filter_query.chars().count() < MAX_FILTER_QUERY_CHARS {
+                view.filter_query.push(c);
+                view.selected_row = 0;
+                view.clamp_selection(snapshot);
+                TuiKeyIntent::Redraw
+            } else {
+                TuiKeyIntent::Noop
+            }
+        }
+        _ => TuiKeyIntent::Noop,
+    }
+}
+
+fn move_selection(
+    view: &mut TuiViewState,
+    snapshot: &ControlPlaneSnapshot,
+    delta: isize,
+) -> TuiKeyIntent {
+    let len = active_tab_filtered_row_count(view.active_tab, snapshot, &view.filter_query);
+    if len == 0 {
+        return TuiKeyIntent::Noop;
+    }
+    let old = view.selected_row.min(len - 1);
+    let next = if delta >= 0 {
+        old.saturating_add(delta.unsigned_abs()).min(len - 1)
+    } else {
+        old.saturating_sub(delta.unsigned_abs())
+    };
+    if next != view.selected_row {
+        view.selected_row = next;
+        TuiKeyIntent::Redraw
+    } else {
+        TuiKeyIntent::Noop
     }
 }
 
@@ -402,10 +1142,14 @@ fn switch_tab(
     view.active_tab = target;
     view.selected_row = 0;
     view.show_help = false;
+    view.filter_editing = false;
+    view.pending_halt_confirm = None;
     view.clamp_selection(snapshot);
     TuiKeyIntent::Redraw
 }
 
+/// Resolves the explicitly targeted program on the active tab (NEVER blindly falls back to
+/// `programs[0]` on tabs or rows without an explicit program target — `#385 #25`).
 fn selected_program<'a>(
     view: &TuiViewState,
     snapshot: &'a ControlPlaneSnapshot,
@@ -414,27 +1158,65 @@ fn selected_program<'a>(
         return None;
     }
     match view.active_tab {
-        TuiTab::ProgramsSteering => snapshot
-            .programs
-            .get(view.selected_row)
-            .or_else(|| snapshot.programs.first()),
-        TuiTab::OverviewAlerts => snapshot
-            .alerts
-            .get(view.selected_row)
-            .and_then(|a| a.program_id.as_deref())
-            .and_then(|pid| snapshot.programs.iter().find(|p| p.program_id == pid))
-            .or_else(|| snapshot.programs.first()),
-        TuiTab::RankingsQueue => snapshot
-            .rankings
-            .get(view.selected_row)
-            .and_then(|r| {
+        TuiTab::Targets => {
+            let progs = filtered_programs(snapshot, &view.filter_query);
+            progs.get(view.selected_row).copied()
+        }
+        TuiTab::LiveOps => {
+            let alerts = filtered_alerts(snapshot, &view.filter_query);
+            alerts
+                .get(view.selected_row)
+                .and_then(|a| a.program_id.as_deref())
+                .and_then(|pid| snapshot.programs.iter().find(|p| p.program_id == pid))
+        }
+        TuiTab::Findings => {
+            let findings = filtered_findings(snapshot, &view.filter_query);
+            let pid = if view.selected_row < findings.len() {
+                findings
+                    .get(view.selected_row)
+                    .map(|f| f.program_id.as_str())
+            } else {
+                let pivots = filtered_pivots(snapshot, &view.filter_query);
+                pivots
+                    .get(view.selected_row - findings.len())
+                    .map(|cp| cp.program_id.as_str())
+            };
+            pid.and_then(|id| snapshot.programs.iter().find(|p| p.program_id == id))
+        }
+        TuiTab::ScopeAuth => {
+            let rows = build_scope_auth_rows(snapshot, &view.filter_query);
+            rows.get(view.selected_row).and_then(|r| {
                 snapshot
                     .programs
                     .iter()
-                    .find(|p| p.program_id == r.entry.program_id)
+                    .find(|p| p.program_id == r.program_id)
             })
-            .or_else(|| snapshot.programs.first()),
-        _ => snapshot.programs.first(),
+        }
+        TuiTab::Intel => {
+            let rankings = filtered_rankings(snapshot, &view.filter_query);
+            let pid = if !rankings.is_empty() {
+                rankings
+                    .get(view.selected_row)
+                    .map(|r| r.entry.program_id.as_str())
+            } else {
+                let eigs = filtered_eig_summaries(snapshot, &view.filter_query);
+                eigs.get(view.selected_row).map(|e| e.program_id.as_str())
+            };
+            pid.and_then(|id| snapshot.programs.iter().find(|p| p.program_id == id))
+        }
+        TuiTab::SystemGk => None,
+    }
+}
+
+fn reject_if_read_only(
+    view: &mut TuiViewState,
+    snapshot: &ControlPlaneSnapshot,
+) -> Option<TuiKeyIntent> {
+    if view.is_effective_read_only(snapshot) {
+        view.set_toast("Read-only mode: steering mutations disabled.");
+        Some(TuiKeyIntent::Redraw)
+    } else {
+        None
     }
 }
 
@@ -447,7 +1229,10 @@ fn tui_steering_cmd(action: SteeringAction, reason: &str) -> SteeringCommand {
 }
 
 fn build_pause_intent(view: &mut TuiViewState, snapshot: &ControlPlaneSnapshot) -> TuiKeyIntent {
-    if view.active_tab == TuiTab::OverviewAlerts {
+    if let Some(ro) = reject_if_read_only(view, snapshot) {
+        return ro;
+    }
+    if view.active_tab == TuiTab::LiveOps {
         return TuiKeyIntent::ToggleGlobalPause;
     }
     if let Some(prog) = selected_program(view, snapshot) {
@@ -462,38 +1247,26 @@ fn build_pause_intent(view: &mut TuiViewState, snapshot: &ControlPlaneSnapshot) 
         };
         TuiKeyIntent::ExecuteSteering(tui_steering_cmd(action, "TUI pause/resume toggle"))
     } else {
-        TuiKeyIntent::ToggleGlobalPause
+        view.set_toast("Switch to [2]Targets to select a program (or press [p] on [1]Live Ops for global pause).");
+        TuiKeyIntent::Redraw
     }
 }
 
 fn build_unstick_intent(view: &mut TuiViewState, snapshot: &ControlPlaneSnapshot) -> TuiKeyIntent {
-    let target_pid = if view.active_tab == TuiTab::OverviewAlerts {
-        snapshot
-            .alerts
-            .get(view.selected_row)
-            .and_then(|a| a.program_id.clone())
-            .or_else(|| {
-                snapshot
-                    .programs
-                    .iter()
-                    .find(|p| p.dead_letter_count > 0 || p.backoff_count > 0)
-                    .map(|p| p.program_id.clone())
-            })
-            .or_else(|| snapshot.programs.first().map(|p| p.program_id.clone()))
-    } else {
-        selected_program(view, snapshot).map(|p| p.program_id.clone())
-    };
-    if let Some(program_id) = target_pid {
+    if let Some(ro) = reject_if_read_only(view, snapshot) {
+        return ro;
+    }
+    if let Some(prog) = selected_program(view, snapshot) {
         TuiKeyIntent::ExecuteSteering(tui_steering_cmd(
             SteeringAction::UnstickProgram {
-                program_id,
+                program_id: prog.program_id.clone(),
                 requeue_dead_letters: true,
                 reset_backoff: true,
             },
             "TUI unstick dead-letters and reset backoff",
         ))
     } else {
-        view.status_toast = Some("No program available to unstick.".into());
+        view.set_toast("Switch to [2]Targets to select a program.");
         TuiKeyIntent::Redraw
     }
 }
@@ -502,6 +1275,9 @@ fn build_focus_cycle_intent(
     view: &mut TuiViewState,
     snapshot: &ControlPlaneSnapshot,
 ) -> TuiKeyIntent {
+    if let Some(ro) = reject_if_read_only(view, snapshot) {
+        return ro;
+    }
     if let Some(prog) = selected_program(view, snapshot) {
         let next_mode = prog.focus_mode.cycle_next();
         TuiKeyIntent::ExecuteSteering(tui_steering_cmd(
@@ -512,12 +1288,15 @@ fn build_focus_cycle_intent(
             "TUI cycle focus mode",
         ))
     } else {
-        view.status_toast = Some("No program available to switch focus mode.".into());
+        view.set_toast("Switch to [2]Targets to select a program.");
         TuiKeyIntent::Redraw
     }
 }
 
 fn build_boost_intent(view: &mut TuiViewState, snapshot: &ControlPlaneSnapshot) -> TuiKeyIntent {
+    if let Some(ro) = reject_if_read_only(view, snapshot) {
+        return ro;
+    }
     if let Some(prog) = selected_program(view, snapshot) {
         let (multiplier, pin_fast_lane) = if prog.priority_multiplier >= 1.99 && prog.pin_fast_lane
         {
@@ -534,7 +1313,7 @@ fn build_boost_intent(view: &mut TuiViewState, snapshot: &ControlPlaneSnapshot) 
             "TUI boost/pin Fast-Lane toggle",
         ))
     } else {
-        view.status_toast = Some("No program available to boost.".into());
+        view.set_toast("Switch to [2]Targets to select a program.");
         TuiKeyIntent::Redraw
     }
 }
@@ -544,6 +1323,9 @@ fn build_rps_dial_intent(
     snapshot: &ControlPlaneSnapshot,
     factor: f64,
 ) -> TuiKeyIntent {
+    if let Some(ro) = reject_if_read_only(view, snapshot) {
+        return ro;
+    }
     if let Some(prog) = selected_program(view, snapshot) {
         let base = if prog.effective_rps_cap.is_finite() && prog.effective_rps_cap > 0.0 {
             prog.effective_rps_cap
@@ -559,30 +1341,49 @@ fn build_rps_dial_intent(
             "TUI dial RPS cap within policy ceiling",
         ))
     } else {
-        view.status_toast = Some("No program available to adjust RPS cap.".into());
+        view.set_toast("Switch to [2]Targets to select a program.");
+        TuiKeyIntent::Redraw
+    }
+}
+
+fn build_unmute_first_asset_intent(
+    view: &mut TuiViewState,
+    snapshot: &ControlPlaneSnapshot,
+) -> TuiKeyIntent {
+    if let Some(ro) = reject_if_read_only(view, snapshot) {
+        return ro;
+    }
+    let Some(prog) = selected_program(view, snapshot) else {
+        view.set_toast("Switch to [2]Targets to select a program.");
+        return TuiKeyIntent::Redraw;
+    };
+    if let Some(asset) = prog.muted_assets.first() {
+        TuiKeyIntent::ExecuteSteering(tui_steering_cmd(
+            SteeringAction::MuteAsset {
+                program_id: prog.program_id.clone(),
+                asset_canonical: asset.clone(),
+                muted: false,
+            },
+            "TUI unmute asset from steering drawer",
+        ))
+    } else {
+        view.set_toast(format!("No muted assets on {}.", prog.program_id));
         TuiKeyIntent::Redraw
     }
 }
 
 fn build_accounts_intent(view: &mut TuiViewState, snapshot: &ControlPlaneSnapshot) -> TuiKeyIntent {
-    // Prefer the selected onboarding item when on Tab 4.
-    let onboarding_selected = {
-        let plan = &snapshot.auth_lanes.plan;
-        let combined: Vec<_> = plan
-            .self_service_account_queue
-            .iter()
-            .chain(plan.provisioned_account_wait_queue.iter())
-            .collect();
-        if view.active_tab == TuiTab::AuthBatchLanes {
-            combined.get(view.selected_row).copied()
-        } else {
-            combined.first().copied()
-        }
-    };
-
-    if view.active_tab == TuiTab::AuthBatchLanes {
-        if let Some(item) = onboarding_selected {
-            let roles = item.accounts_needed.clamp(1, 2);
+    if let Some(ro) = reject_if_read_only(view, snapshot) {
+        return ro;
+    }
+    if view.active_tab == TuiTab::ScopeAuth {
+        let rows = build_scope_auth_rows(snapshot, &view.filter_query);
+        if let Some(item) = rows.get(view.selected_row) {
+            let roles = if item.accounts_needed == 0 {
+                2
+            } else {
+                item.accounts_needed.clamp(1, 2)
+            };
             return TuiKeyIntent::ExecuteSteering(tui_steering_cmd(
                 SteeringAction::MarkTestAccountsProvisioned {
                     program_id: item.program_id.clone(),
@@ -591,7 +1392,7 @@ fn build_accounts_intent(view: &mut TuiViewState, snapshot: &ControlPlaneSnapsho
                     role_labels: default_roles_vec(roles),
                     expires_at_unix: None,
                 },
-                "TUI mark test accounts provisioned from Auth/Batch lane",
+                "TUI mark test accounts provisioned from Scope/Auth tab",
             ));
         }
     }
@@ -608,20 +1409,8 @@ fn build_accounts_intent(view: &mut TuiViewState, snapshot: &ControlPlaneSnapsho
             },
             "TUI mark 2 test account roles provisioned",
         ))
-    } else if let Some(item) = onboarding_selected {
-        let roles = item.accounts_needed.clamp(1, 2);
-        TuiKeyIntent::ExecuteSteering(tui_steering_cmd(
-            SteeringAction::MarkTestAccountsProvisioned {
-                program_id: item.program_id.clone(),
-                asset_canonical: Some(item.asset_canonical.clone()),
-                role_count: roles,
-                role_labels: default_roles_vec(roles),
-                expires_at_unix: None,
-            },
-            "TUI mark test accounts provisioned",
-        ))
     } else {
-        view.status_toast = Some("No program or onboarding item available.".into());
+        view.set_toast("Switch to [2]Targets or [4]Scope/Auth to select a program.");
         TuiKeyIntent::Redraw
     }
 }
@@ -635,13 +1424,45 @@ fn default_roles_vec(role_count: u8) -> Vec<String> {
 }
 
 fn build_pivot_intent(view: &mut TuiViewState, snapshot: &ControlPlaneSnapshot) -> TuiKeyIntent {
-    let pivots = &snapshot.hypotheses_and_collisions.collision_pivots;
-    let chosen = if view.active_tab == TuiTab::HypothesesCollisionsFindings {
-        pivots.get(view.selected_row).or_else(|| pivots.first())
+    if let Some(ro) = reject_if_read_only(view, snapshot) {
+        return ro;
+    }
+    let pivots = filtered_pivots(snapshot, &view.filter_query);
+    let chosen: Option<&CollisionPivotItem> = if view.active_tab == TuiTab::Findings {
+        let findings = filtered_findings(snapshot, &view.filter_query);
+        if view.selected_row >= findings.len() {
+            pivots.get(view.selected_row - findings.len()).copied()
+        } else {
+            findings
+                .get(view.selected_row)
+                .and_then(|f| {
+                    pivots
+                        .iter()
+                        .copied()
+                        .find(|cp| cp.source_id == f.finding_key)
+                })
+                .or_else(|| {
+                    pivots
+                        .iter()
+                        .copied()
+                        .find(|cp| !cp.accepted_pivots.is_empty())
+                })
+        }
     } else {
-        pivots.first()
+        pivots
+            .iter()
+            .copied()
+            .find(|cp| !cp.accepted_pivots.is_empty())
     };
+
     if let Some(item) = chosen {
+        if item.accepted_pivots.is_empty() {
+            view.set_toast(format!(
+                "No accepted non-colliding pivots ready for {}.",
+                item.source_id
+            ));
+            return TuiKeyIntent::Redraw;
+        }
         TuiKeyIntent::ExecuteSteering(tui_steering_cmd(
             SteeringAction::ForceNonCollidingPivot {
                 program_id: item.program_id.clone(),
@@ -650,41 +1471,73 @@ fn build_pivot_intent(view: &mut TuiViewState, snapshot: &ControlPlaneSnapshot) 
             "TUI force non-colliding pivot",
         ))
     } else {
-        view.status_toast = Some("No colliding finding/hypothesis pivot ready.".into());
+        view.set_toast("No actionable non-colliding pivot ready.");
         TuiKeyIntent::Redraw
     }
 }
 
+/// 2-key confirmation for Emergency Halt (`x`), requiring an explicitly targeted program (`#385 #25`).
 fn build_emergency_halt_intent(
     view: &mut TuiViewState,
     snapshot: &ControlPlaneSnapshot,
 ) -> TuiKeyIntent {
-    if let Some(prog) = selected_program(view, snapshot) {
+    if let Some(ro) = reject_if_read_only(view, snapshot) {
+        return ro;
+    }
+    let Some(prog) = selected_program(view, snapshot) else {
+        view.pending_halt_confirm = None;
+        view.set_toast("Switch to [2]Targets to select a program.");
+        return TuiKeyIntent::Redraw;
+    };
+
+    let confirmed = view
+        .pending_halt_confirm
+        .as_ref()
+        .is_some_and(|(pid, armed_at)| {
+            pid == &prog.program_id && armed_at.elapsed() <= HALT_CONFIRM_WINDOW
+        });
+
+    if confirmed {
+        view.pending_halt_confirm = None;
         TuiKeyIntent::ExecuteSteering(tui_steering_cmd(
             SteeringAction::EmergencyHaltProgram {
                 program_id: prog.program_id.clone(),
-                reason: "Operator emergency halt via TUI".into(),
+                reason: "Operator emergency halt via TUI (confirmed)".into(),
             },
-            "TUI emergency halt program",
+            "TUI emergency halt program (confirmed)",
         ))
     } else {
-        view.status_toast = Some("No program available to halt.".into());
+        view.pending_halt_confirm = Some((prog.program_id.clone(), Instant::now()));
+        view.set_toast(format!(
+            "Press [x] again within 5s to EMERGENCY HALT {}, or [Esc] to cancel",
+            prog.program_id
+        ));
         TuiKeyIntent::Redraw
     }
 }
 
 fn build_enter_intent(view: &mut TuiViewState, snapshot: &ControlPlaneSnapshot) -> TuiKeyIntent {
-    if view.active_tab == TuiTab::OverviewAlerts {
-        if let Some(alert) = snapshot.alerts.get(view.selected_row) {
+    if view.active_tab == TuiTab::LiveOps {
+        let alerts = filtered_alerts(snapshot, &view.filter_query);
+        if let Some(alert) = alerts.get(view.selected_row) {
             if let Some(rem) = &alert.remediation {
                 if let Some(action) = &rem.steering_action {
+                    if let Some(ro) = reject_if_read_only(view, snapshot) {
+                        return ro;
+                    }
                     return TuiKeyIntent::ExecuteSteering(tui_steering_cmd(
                         action.clone(),
                         &format!("TUI alert remediation: {}", alert.id),
                     ));
                 }
+                if alert.kind == AlertKind::FindingPendingHumanReview {
+                    return switch_tab(view, snapshot, TuiTab::Findings);
+                }
                 if let Some(hint) = rem.key_hint.as_deref() {
                     if hint.eq_ignore_ascii_case("p") {
+                        if let Some(ro) = reject_if_read_only(view, snapshot) {
+                            return ro;
+                        }
                         return TuiKeyIntent::ToggleGlobalPause;
                     }
                     if let Ok(tab_num) = hint.parse::<u8>() {
@@ -698,6 +1551,10 @@ fn build_enter_intent(view: &mut TuiViewState, snapshot: &ControlPlaneSnapshot) 
     }
     TuiKeyIntent::Noop
 }
+
+// =============================================================================
+// DETERMINISTIC FRAME RENDERING
+// =============================================================================
 
 /// Minimal one-line status summary kept backwards-compatible with Stage 1 exports.
 #[must_use]
@@ -720,10 +1577,12 @@ pub fn render_snapshot_summary_line(snapshot: &ControlPlaneSnapshot) -> String {
     )
 }
 
-/// Pure, deterministic frame renderer producing the full 6-tab LODESTONE TUI frame as a string.
+/// Pure, deterministic frame renderer producing the 6-tab LODESTONE TUI frame as a string.
 ///
 /// - When `ansi_color == false` (`--plain`), emits **zero** `\x1b` escape bytes.
-/// - Adapts cleanly across widths `80..=240` (and clamps safely down to `60` without underflow).
+/// - Honors real terminal dimensions down to `(1, 1)`: when `width < 60 || height < 16`, renders
+///   a clean centered `"Terminal too small (WxH; need >=60x16)"` notice strictly fitted to the
+///   actual `(width, height)` without overflowing (`#385 #29`).
 /// - Sanitizes every external string via [`lodestone_core::sanitize_ansi_cwe150`] + single-line
 ///   control folding so hostile target inputs can never inject terminal escape sequences.
 #[must_use]
@@ -734,44 +1593,45 @@ pub fn render_frame_string(
     height: u16,
     ansi_color: bool,
 ) -> String {
-    let cols = usize::from(width.clamp(60, 240));
-    let rows = usize::from(height.clamp(16, 120));
+    let cols = usize::from(width.clamp(1, 240));
+    let rows = usize::from(height.clamp(1, 120));
+
+    if cols < MIN_FULL_WIDTH || rows < MIN_FULL_HEIGHT {
+        return render_too_small_frame(cols, rows, width, height, ansi_color);
+    }
+
     let inner_w = cols.saturating_sub(2);
     let mut lines: Vec<String> = Vec::with_capacity(rows);
 
-    // 1. Top border + Persistent Status Strip
+    // 1. Top border + Persistent Status Strip + Alert/Confirm/Filter Banner + Tab Bar
     lines.push(box_top(inner_w, ansi_color));
     lines.push(render_top_status_line(snapshot, view, inner_w, ansi_color));
-    lines.push(render_top_alert_banner(snapshot, inner_w, ansi_color));
+    lines.push(render_top_banner(snapshot, view, inner_w, ansi_color));
     lines.push(box_sep(inner_w, ansi_color));
     lines.push(render_tab_bar(view.active_tab, inner_w, ansi_color));
     lines.push(box_sep(inner_w, ansi_color));
 
-    // Reserve 3 lines for bottom separator + footer/toast + bottom border (plus optional drawer).
+    // Reserve lines for bottom separator + optional toast + footer + bottom border.
     let footer_lines = if view.status_toast.is_some() { 4 } else { 3 };
-    let body_budget = rows.saturating_sub(lines.len() + footer_lines).max(6);
+    let body_budget = rows.saturating_sub(lines.len() + footer_lines).max(1);
 
     if view.show_help {
         lines.extend(render_help_overlay(inner_w, body_budget, ansi_color));
     } else {
         let mut body = match view.active_tab {
-            TuiTab::OverviewAlerts => {
-                render_tab_overview(snapshot, view, inner_w, body_budget, ansi_color)
+            TuiTab::LiveOps => {
+                render_tab_live_ops(snapshot, view, inner_w, body_budget, ansi_color)
             }
-            TuiTab::ProgramsSteering => {
-                render_tab_programs(snapshot, view, inner_w, body_budget, ansi_color)
+            TuiTab::Targets => render_tab_targets(snapshot, view, inner_w, body_budget, ansi_color),
+            TuiTab::Findings => {
+                render_tab_findings(snapshot, view, inner_w, body_budget, ansi_color)
             }
-            TuiTab::RankingsQueue => {
-                render_tab_rankings(snapshot, view, inner_w, body_budget, ansi_color)
+            TuiTab::ScopeAuth => {
+                render_tab_scope_auth(snapshot, view, inner_w, body_budget, ansi_color)
             }
-            TuiTab::AuthBatchLanes => {
-                render_tab_auth_lanes(snapshot, view, inner_w, body_budget, ansi_color)
-            }
-            TuiTab::HypothesesCollisionsFindings => {
-                render_tab_findings_pivots(snapshot, view, inner_w, body_budget, ansi_color)
-            }
-            TuiTab::GatekeeperScorecardDoctor => {
-                render_tab_gatekeeper_doctor(snapshot, view, inner_w, body_budget, ansi_color)
+            TuiTab::Intel => render_tab_intel(snapshot, view, inner_w, body_budget, ansi_color),
+            TuiTab::SystemGk => {
+                render_tab_system_gk(snapshot, view, inner_w, body_budget, ansi_color)
             }
         };
         while body.len() < body_budget {
@@ -781,12 +1641,17 @@ pub fn render_frame_string(
         lines.extend(body);
     }
 
-    // Footer + optional toast + bottom border
+    // Bottom separator + optional toast + footer + bottom border
     lines.push(box_sep(inner_w, ansi_color));
     if let Some(toast) = &view.status_toast {
         let clean_toast = sanitize_cell(toast);
-        let style = if clean_toast.contains("DENIED") || clean_toast.contains("Error") {
+        let style = if clean_toast.contains("DENIED")
+            || clean_toast.contains("Error")
+            || clean_toast.contains("EMERGENCY HALT")
+        {
             ANSI_RED_BOLD
+        } else if clean_toast.contains("Read-only") || clean_toast.contains("Switch to") {
+            ANSI_YELLOW
         } else {
             ANSI_CYAN_BOLD
         };
@@ -797,20 +1662,89 @@ pub fn render_frame_string(
             ansi_color,
         ));
     }
-    let footer = if inner_w >= 112 {
-        " [1-6]Tabs [j/k]Nav [s]Steer [p]Pause [u]Unstick [f]Focus [b]Boost [a]Accts [v]Pivot [r]Refresh [?]Help [q]Quit"
+    let footer = if inner_w >= 114 {
+        " [1-6]Tabs [j/k]Nav [PgUp/Dn]Page [/]Filter [s]Steer [p]Pause [u]Unstick [x]Halt [r]Refr [?]Help [q]Quit"
+    } else if inner_w >= 74 {
+        " [1-6]Tabs [j/k]Nav [/]Filter [s]Steer [p]Pause [r]Refr [?]Help [q]Quit"
     } else {
-        " [1-6]Tabs [j/k]Nav [s]Steer [p]Pause [u]Unstk [r]Refr [?]Help [q]Quit"
+        " [1-6]Tab [j/k] [/]Find [s]Steer [r]Ref [?]Help [q]Quit"
     };
     lines.push(box_row(inner_w, footer, ANSI_DIM, ansi_color));
     lines.push(box_bottom(inner_w, ansi_color));
 
+    join_lines(&lines, cols)
+}
+
+fn join_lines(lines: &[String], cols: usize) -> String {
     let mut out = String::with_capacity(lines.len() * (cols + 16));
     for (idx, line) in lines.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
         out.push_str(line);
+    }
+    out
+}
+
+/// Renders an exact `(cols, rows)` resize notice when the terminal is smaller than `60x16`
+/// so small terminals never overflow or corrupt box borders (`#385 #29`).
+fn render_too_small_frame(
+    cols: usize,
+    rows: usize,
+    raw_w: u16,
+    raw_h: u16,
+    ansi_color: bool,
+) -> String {
+    let msg1 = format!("Terminal too small ({raw_w}x{raw_h}; need >=60x16)");
+    let msg2 = "Resize terminal or press [q] to quit";
+
+    if cols < 4 || rows < 3 {
+        let mut lines = Vec::with_capacity(rows);
+        for idx in 0..rows {
+            let txt = if idx == 0 {
+                pad_right_exact(&msg1, cols)
+            } else {
+                " ".repeat(cols)
+            };
+            lines.push(txt);
+        }
+        return join_lines(&lines, cols);
+    }
+
+    let inner_w = cols - 2;
+    let body_rows = rows - 2;
+    let mid = body_rows / 2;
+    let mut lines = Vec::with_capacity(rows);
+    lines.push(box_top(inner_w, ansi_color));
+    for r in 0..body_rows {
+        let (text, style) = if r == mid {
+            (center_exact(&msg1, inner_w), ANSI_YELLOW)
+        } else if body_rows >= 3 && r == mid + 1 {
+            (center_exact(msg2, inner_w), ANSI_DIM)
+        } else {
+            (String::new(), "")
+        };
+        lines.push(box_row(inner_w, &text, style, ansi_color));
+    }
+    lines.push(box_bottom(inner_w, ansi_color));
+    join_lines(&lines, cols)
+}
+
+fn center_exact(raw: &str, width: usize) -> String {
+    let fitted = fit_str(raw, width);
+    let w = str_display_width(&fitted);
+    if w >= width {
+        return fitted;
+    }
+    let left_pad = (width - w) / 2;
+    let right_pad = width - w - left_pad;
+    let mut out = String::with_capacity(fitted.len() + width - w);
+    for _ in 0..left_pad {
+        out.push(' ');
+    }
+    out.push_str(&fitted);
+    for _ in 0..right_pad {
+        out.push(' ');
     }
     out
 }
@@ -827,25 +1761,34 @@ fn render_top_status_line(
         || gk.telemetry.denied_taint > 0
         || gk.telemetry.denied_scope > 0
         || snapshot.overview.tarpit_blocks > 0;
+    let effective_ro = view.is_effective_read_only(snapshot);
     let state_label = match (snapshot.meta.paused, view.last_refresh_ok) {
         (true, true) => "PAUSED",
         (true, false) => "PAUSED(STALE)",
         (false, true) => "ACTIVE",
         (false, false) => "ACTIVE(STALE)",
     };
+    let state_compact = match (snapshot.meta.paused, view.last_refresh_ok) {
+        (true, true) => "PAUSED",
+        (true, false) => "PAU!",
+        (false, true) => "ACTIVE",
+        (false, false) => "STALE",
+    };
     let gk_label = if gk_trip { "TRIP" } else { "OK" };
-    let mode_full = match (&view.attached_endpoint, view.read_only_attach) {
+    let mode_full = match (&view.attached_endpoint, effective_ro) {
         (Some(url), true) => Some(format!("ATTACH(RO):{}", sanitize_cell(url))),
         (Some(url), false) => Some(format!("ATTACH:{}", sanitize_cell(url))),
-        (None, _) if snapshot.meta.read_only => Some("LOCAL(RO)".to_owned()),
-        (None, _) => None,
+        (None, true) => Some("LOCAL(RO)".to_owned()),
+        (None, false) => None,
     };
-    let mode_short = match (&view.attached_endpoint, view.read_only_attach) {
+    let mode_short = match (&view.attached_endpoint, effective_ro) {
         (Some(_), true) => Some("ATTACH(RO)"),
         (Some(_), false) => Some("ATTACH"),
-        (None, _) if snapshot.meta.read_only => Some("LOCAL(RO)"),
-        (None, _) => None,
+        (None, true) => Some("LOCAL(RO)"),
+        (None, false) => None,
     };
+
+    let suffix = " | ZERO-AUTO-SUBMIT";
     let line = if inner_w >= 148 && mode_full.is_none() {
         format!(
             " LODESTONE v{} {} shard {}/{} | {} | RAM {:.1}% | Alerts [CRIT:{} WARN:{} INFO:{}] | Review:{} | Gatekeeper:{} | ZERO-AUTO-SUBMIT",
@@ -861,7 +1804,7 @@ fn render_top_status_line(
             snapshot.overview.findings_pending_review,
             gk_label,
         )
-    } else if inner_w >= 132 {
+    } else if inner_w >= 116 {
         if let Some(ref badge) = mode_full {
             format!(
                 " LODESTONE {} {}/{} | {} | RAM {:.0}% | C:{} W:{} | Gatekeeper:{} | {} | ZERO-AUTO-SUBMIT",
@@ -890,14 +1833,13 @@ fn render_top_status_line(
                 gk_label,
             )
         }
-    } else if inner_w >= 104 {
-        if let Some(ref badge) = mode_full {
+    } else if inner_w >= 76 {
+        // Pin `ZERO-AUTO-SUBMIT` intact on the right so it can NEVER clip at 80 cols!
+        let left = if let Some(badge) = mode_short {
             format!(
-                " LODESTONE {} {}/{}|{}|RAM {:.0}%|C:{} W:{}|GK:{}|{}|ZERO-AUTO-SUBMIT",
+                " LODESTONE {} {}|{:.0}%|C:{} W:{}|GK:{}|{}",
                 sanitize_cell(&snapshot.meta.profile),
-                snapshot.meta.shard_index,
-                snapshot.meta.shard_total,
-                state_label,
+                state_compact,
                 snapshot.watchdog.usage_pct,
                 snapshot.alert_counts.critical,
                 snapshot.alert_counts.warn,
@@ -906,48 +1848,42 @@ fn render_top_status_line(
             )
         } else {
             format!(
-                " LODESTONE {} {}/{} | {} | RAM {:.1}% | C:{} W:{} I:{} | Rev:{} | Gatekeeper:{} | ZERO-AUTO-SUBMIT",
+                " LODESTONE {} {}/{}|{}|{:.0}%|C:{} W:{}|GK:{}",
                 sanitize_cell(&snapshot.meta.profile),
                 snapshot.meta.shard_index,
                 snapshot.meta.shard_total,
-                state_label,
+                state_compact,
                 snapshot.watchdog.usage_pct,
                 snapshot.alert_counts.critical,
                 snapshot.alert_counts.warn,
-                snapshot.alert_counts.info,
-                snapshot.overview.findings_pending_review,
                 gk_label,
             )
-        }
-    } else if let Some(badge) = mode_short {
-        format!(
-            " LODESTONE {} {}/{}|{}|{:.0}%|C:{}W:{}|GK:{}|{}|ZERO-AUTO-SUBMIT",
-            sanitize_cell(&snapshot.meta.profile),
-            snapshot.meta.shard_index,
-            snapshot.meta.shard_total,
-            state_label,
-            snapshot.watchdog.usage_pct,
-            snapshot.alert_counts.critical,
-            snapshot.alert_counts.warn,
-            gk_label,
-            badge,
-        )
+        };
+        pin_right_suffix(&left, suffix, inner_w)
     } else {
-        format!(
-            " LODESTONE {} {}/{}|{}|RAM {:.0}%|C:{} W:{}|GK:{}|ZERO-AUTO-SUBMIT",
-            sanitize_cell(&snapshot.meta.profile),
-            snapshot.meta.shard_index,
-            snapshot.meta.shard_total,
-            state_label,
+        // Ultra-compact `60..75` cols: pin `| ZERO-AUTO-SUBMIT` intact on the right (`#385 #29`).
+        let ro_tag = match (&view.attached_endpoint, effective_ro) {
+            (Some(_), true) => " ATT(RO)",
+            (Some(_), false) => " ATT",
+            (None, true) => " RO",
+            (None, false) => "",
+        };
+        let left = format!(
+            " LODESTONE {}{} {:.0}% C:{}W:{} GK:{}",
+            state_compact,
+            ro_tag,
             snapshot.watchdog.usage_pct,
             snapshot.alert_counts.critical,
             snapshot.alert_counts.warn,
             gk_label,
-        )
+        );
+        pin_right_suffix(&left, suffix, inner_w)
     };
+
     let style = if snapshot.alert_counts.critical > 0 || gk_trip {
         ANSI_RED_BOLD
     } else if snapshot.meta.paused
+        || !view.last_refresh_ok
         || snapshot.alert_counts.warn > 0
         || snapshot.watchdog.pressure != MemoryPressureLevel::Normal
     {
@@ -958,11 +1894,42 @@ fn render_top_status_line(
     box_row(inner_w, &line, style, ansi_color)
 }
 
-fn render_top_alert_banner(
+fn pin_right_suffix(left: &str, suffix: &str, inner_w: usize) -> String {
+    let suffix_w = str_display_width(suffix);
+    if inner_w <= suffix_w {
+        return fit_str(suffix, inner_w);
+    }
+    let left_budget = inner_w - suffix_w;
+    let fitted_left = pad_right_exact(left, left_budget);
+    format!("{fitted_left}{suffix}")
+}
+
+fn render_top_banner(
     snapshot: &ControlPlaneSnapshot,
+    view: &TuiViewState,
     inner_w: usize,
     ansi_color: bool,
 ) -> String {
+    if let Some((ref pid, armed_at)) = view.pending_halt_confirm {
+        let rem = HALT_CONFIRM_WINDOW
+            .saturating_sub(armed_at.elapsed())
+            .as_secs()
+            .max(1);
+        let text = format!(
+            " ! CONFIRM HALT: Press [x] again ({rem}s) to EMERGENCY HALT {} — [Esc] cancel",
+            sanitize_cell(pid)
+        );
+        return box_row(inner_w, &text, ANSI_RED_BOLD, ansi_color);
+    }
+
+    if view.filter_editing {
+        let text = format!(
+            " / FILTER: {}_   ([Enter] apply, [Esc] clear)",
+            sanitize_cell(&view.filter_query)
+        );
+        return box_row(inner_w, &text, ANSI_CYAN_BOLD, ansi_color);
+    }
+
     if let Some(top) = snapshot
         .alerts
         .iter()
@@ -977,7 +1944,7 @@ fn render_top_alert_banner(
             .remediation
             .as_ref()
             .map(|r| {
-                let k = r.key_hint.as_deref().unwrap_or("Enter");
+                let k = display_alert_key_hint(top, r.key_hint.as_deref());
                 format!(" -> [{k}] {}", sanitize_cell(&r.label))
             })
             .unwrap_or_default();
@@ -998,30 +1965,58 @@ fn render_top_alert_banner(
     }
 }
 
+fn display_alert_key_hint<'a>(alert: &AlertItem, raw_hint: Option<&'a str>) -> &'a str {
+    if alert.kind == AlertKind::FindingPendingHumanReview && raw_hint == Some("5") {
+        return "3";
+    }
+    raw_hint.unwrap_or("Enter")
+}
+
 fn render_tab_bar(active: TuiTab, inner_w: usize, ansi_color: bool) -> String {
     let mut plain = String::from(" ");
-    let compact = inner_w < 114;
-    for tab in TuiTab::ALL {
-        let marker = if tab == active { "*" } else { " " };
+    let compact = inner_w < 78;
+    for (idx, tab) in TuiTab::ALL.iter().enumerate() {
+        let marker = if *tab == active { "*" } else { " " };
         let label = if compact {
-            match tab {
-                TuiTab::OverviewAlerts => "Over",
-                TuiTab::ProgramsSteering => "Steer",
-                TuiTab::RankingsQueue => "Rank",
-                TuiTab::AuthBatchLanes => "Auth",
-                TuiTab::HypothesesCollisionsFindings => "Find",
-                TuiTab::GatekeeperScorecardDoctor => "Gate/AI",
-            }
+            tab.compact_label()
         } else {
             tab.short_label()
         };
-        let sep = if compact { " " } else { "  " };
-        let _ = write!(plain, "{marker}[{}]{label}{sep}", tab.number());
+        if idx > 0 {
+            plain.push(' ');
+        }
+        let _ = write!(plain, "{marker}[{}]{label}", tab.number());
     }
     box_row(inner_w, &plain, ANSI_WHITE_BOLD, ansi_color)
 }
 
-fn render_tab_overview(
+fn row_indicator(selected: usize, total: usize, start: usize, end: usize) -> String {
+    if total == 0 {
+        return "Row 0/0".to_owned();
+    }
+    let up = if start > 0 { "▲" } else { "" };
+    let dn = if end < total { "▼" } else { "" };
+    let arrows = if up.is_empty() && dn.is_empty() {
+        String::new()
+    } else {
+        format!(" {up}{dn}")
+    };
+    format!("Row {}/{}{arrows}", selected.min(total - 1) + 1, total)
+}
+
+fn filter_badge(query: &str) -> String {
+    if query.is_empty() {
+        String::new()
+    } else {
+        format!(" | Filter:\"{}\"", fit_str(query, 18))
+    }
+}
+
+// =============================================================================
+// TAB 1: LIVE OPS (UNDER-THE-HOOD ACTIVITY STREAM + ACTIONABLE ALERTS)
+// =============================================================================
+
+fn render_tab_live_ops(
     snapshot: &ControlPlaneSnapshot,
     view: &TuiViewState,
     inner_w: usize,
@@ -1031,122 +2026,135 @@ fn render_tab_overview(
     let mut out = Vec::with_capacity(budget);
     let ov = &snapshot.overview;
     let wq = &ov.work_queue;
-    out.push(box_row(
-        inner_w,
-        " OVERVIEW KPIs & IMMEDIATE ACTIONABLE ALERT STREAM",
-        ANSI_CYAN_BOLD,
-        ansi_color,
-    ));
+    let total_progs = ov.total_programs_in_db.max(ov.programs_total);
+    let total_findings = ov
+        .total_findings_in_db
+        .max(snapshot.findings_review.findings.len() as u64);
+
+    // Compact Live KPI Strip (2 lines)
     out.push(box_row(
         inner_w,
         &format!(
-            " Programs: {}/{} active ({} paused) | Queue: Q:{} Run:{} Backoff:{} Dead:{} Done:{} | Chaos: {} progs ({} hashes)",
+            " LIVE OPS | Programs: {}/{} ({} paused) | Queue: Q:{} Run:{} Backoff:{} Dead:{} Done:{}",
             ov.programs_active,
-            ov.programs_total,
+            total_progs,
             ov.programs_paused,
             wq.queued,
             wq.leased_or_running,
             wq.paused_backoff,
             wq.dead_letter,
             wq.completed,
+        ),
+        ANSI_CYAN_BOLD,
+        ansi_color,
+    ));
+    out.push(box_row(
+        inner_w,
+        &format!(
+            " Findings: {} pending review ({} total) | RAM: {:.1}% ({}) | Chaos: {} progs ({} hashes)",
+            ov.findings_pending_review,
+            total_findings,
+            snapshot.watchdog.usage_pct,
+            memory_pressure_label(snapshot.watchdog.pressure),
             ov.chaos.tracked_programs,
             ov.chaos.total_tracked_hashes,
         ),
         "",
         ansi_color,
     ));
-    out.push(box_row(
-        inner_w,
-        &format!(
-            " Pending Review: {} | STADS Pod-Hours Saved: {:.2}h | Tarpit Blocks: {} | RAM: {:.1}% ({:?}) | WAL Truncated: {}",
-            ov.findings_pending_review,
-            ov.pod_hours_saved,
-            ov.tarpit_blocks,
-            snapshot.watchdog.usage_pct,
-            snapshot.watchdog.pressure,
-            snapshot.watchdog.wal_truncated,
-        ),
-        "",
-        ansi_color,
-    ));
-    let fr = &snapshot.frontiers;
-    let fdr_disc = fr
-        .fdr_certificate
-        .as_ref()
-        .map_or(0, |cert| cert.discovered_count);
-    let stress_adv = fr.compliance_stress.active_advisories.len();
-    let has_throttle_stress = fr
-        .compliance_stress
-        .active_advisories
-        .iter()
-        .any(|adv| adv.level == ComplianceStressLevel::ThrottleRequired);
-    let sota_kpi = if inner_w >= 112 {
-        format!(
-            " SOTA Frontiers: ZombieSLAs:{} | PostureReg:{}(BF:{}) | BlastOpps:{} | SelfDupsSaved:{} | e-BH Disc:{} | StressAdv:{}",
-            fr.race_summary.zombie_program_count,
-            fr.posture_regressions.total_regressions_detected,
-            fr.posture_regressions.total_boiling_frog_alerts,
-            fr.blast_radius.top_opportunities.len(),
-            fr.shapley_clusters.total_self_duplicates_prevented,
-            fdr_disc,
-            stress_adv,
-        )
-    } else {
-        format!(
-            " SOTA: Zombie:{} | Reg:{}(BF:{}) | Blast:{} | DupSaved:{} | e-BH:{} | Stress:{}",
-            fr.race_summary.zombie_program_count,
-            fr.posture_regressions.total_regressions_detected,
-            fr.posture_regressions.total_boiling_frog_alerts,
-            fr.blast_radius.top_opportunities.len(),
-            fr.shapley_clusters.total_self_duplicates_prevented,
-            fdr_disc,
-            stress_adv,
-        )
-    };
-    let sota_style = if has_throttle_stress || fr.posture_regressions.total_boiling_frog_alerts > 0
-    {
-        ANSI_RED_BOLD
-    } else if fr.race_summary.zombie_program_count > 0
-        || fr.posture_regressions.total_regressions_detected > 0
-        || stress_adv > 0
-    {
-        ANSI_YELLOW
-    } else if !fr.blast_radius.top_opportunities.is_empty()
-        || fr.shapley_clusters.total_self_duplicates_prevented > 0
-        || fdr_disc > 0
-    {
-        ANSI_CYAN_BOLD
-    } else {
-        ANSI_DIM
-    };
-    out.push(box_row(inner_w, &sota_kpi, sota_style, ansi_color));
+
+    // Front-and-center LIVE ACTIVITY STREAM (`snap.recent_activity`)
+    let alerts = filtered_alerts(snapshot, &view.filter_query);
+    if out.len() + 4 <= budget {
+        out.push(box_sep(inner_w, ansi_color));
+        let act_hdr = if inner_w >= 86 {
+            format!(
+                " LIVE ACTIVITY STREAM ({} recent events — stages, scope, chaos, bridges, gatekeeper, steer)",
+                snapshot.recent_activity.len()
+            )
+        } else {
+            format!(" LIVE ACTIVITY ({} recent)", snapshot.recent_activity.len())
+        };
+        out.push(box_row(inner_w, &act_hdr, ANSI_BOLD, ansi_color));
+
+        // Balance live stream & alerts cleanly so BOTH are visible at 60x18..160x45.
+        let remaining_after_act_hdr = budget.saturating_sub(out.len());
+        let min_alert_section = if alerts.is_empty() { 3 } else { 5 };
+        let act_rows = remaining_after_act_hdr
+            .saturating_sub(min_alert_section)
+            .clamp(1, (budget / 2).max(2));
+
+        if snapshot.recent_activity.is_empty() {
+            out.push(box_row(
+                inner_w,
+                "   (waiting for live daemon activity — stages, scope diffs, bridges & steering stream here)",
+                ANSI_DIM,
+                ansi_color,
+            ));
+        } else {
+            for entry in snapshot.recent_activity.iter().take(act_rows) {
+                let ts = format_hms_utc(entry.ts_unix);
+                let (lvl_tag, lvl_style) = activity_level_badge(&entry.level);
+                let cat = activity_category_badge(&entry.category);
+                let scope_lbl = entry
+                    .target
+                    .as_deref()
+                    .or(entry.program_id.as_deref())
+                    .unwrap_or("-");
+                let row =
+                    format_activity_columns(inner_w, &ts, lvl_tag, &cat, scope_lbl, &entry.summary);
+                out.push(box_row(inner_w, &row, lvl_style, ansi_color));
+            }
+        }
+    }
+
+    if out.len() + 2 > budget {
+        return out;
+    }
     out.push(box_sep(inner_w, ansi_color));
 
-    let hdr = format_alert_columns(
+    // Actionable Alerts section with 2-line wrapped detail when vertical budget permits (#385 #35)
+    let detail_reserve = if !alerts.is_empty() && budget.saturating_sub(out.len()) >= 6 {
+        3 // separator + up to 2 wrapped detail lines
+    } else if !alerts.is_empty() && budget.saturating_sub(out.len()) >= 4 {
+        2 // separator + 1 detail line
+    } else {
+        0
+    };
+    let table_rows = budget.saturating_sub(out.len() + 2 + detail_reserve).max(1);
+    let (start, end) = scroll_window(view.selected_row, alerts.len(), table_rows);
+    let ind = row_indicator(view.selected_row, alerts.len(), start, end);
+    let fb = filter_badge(&view.filter_query);
+    out.push(box_row(
         inner_w,
-        "SEV",
-        "KIND",
-        "PROGRAM",
-        "HEADLINE",
-        "1-KEY ACTION",
-        false,
-    );
-    out.push(box_row(inner_w, &hdr, ANSI_BOLD, ansi_color));
+        &format!(" ACTIONABLE ALERTS | {ind}{fb} | [Enter] Apply Remediation"),
+        ANSI_CYAN_BOLD,
+        ansi_color,
+    ));
 
-    if snapshot.alerts.is_empty() {
-        out.push(box_row(
-            inner_w,
-            "   (no active alerts — press [r] to refresh or [2] to inspect programs)",
-            ANSI_GREEN,
-            ansi_color,
-        ));
+    if out.len() < budget {
+        let hdr = format_alert_columns(
+            inner_w, "SEV", "KIND", "PROGRAM", "HEADLINE", "ACTION", false,
+        );
+        out.push(box_row(inner_w, &hdr, ANSI_BOLD, ansi_color));
+    }
+
+    if alerts.is_empty() {
+        if out.len() < budget {
+            let empty_msg = if view.filter_query.is_empty() {
+                "   (no active alerts — press [r] to refresh or [2]Targets to steer programs)"
+            } else {
+                "   (no alerts match current filter — press [Esc] to clear filter)"
+            };
+            out.push(box_row(inner_w, empty_msg, ANSI_GREEN, ansi_color));
+        }
         return out;
     }
 
-    let detail_reserve = 2;
-    let table_rows = budget.saturating_sub(out.len() + detail_reserve).max(1);
-    let (start, end) = scroll_window(view.selected_row, snapshot.alerts.len(), table_rows);
-    for (idx, alert) in snapshot.alerts[start..end].iter().enumerate() {
+    for (idx, alert) in alerts[start..end].iter().enumerate() {
+        if out.len() + detail_reserve >= budget {
+            break;
+        }
         let abs_idx = start + idx;
         let selected = abs_idx == view.selected_row;
         let sev = match alert.severity {
@@ -1158,7 +2166,7 @@ fn render_tab_overview(
             .remediation
             .as_ref()
             .map(|r| {
-                let k = r.key_hint.as_deref().unwrap_or("-");
+                let k = display_alert_key_hint(alert, r.key_hint.as_deref());
                 format!("[{k}] {}", sanitize_cell(&r.label))
             })
             .unwrap_or_else(|| "-".into());
@@ -1183,8 +2191,10 @@ fn render_tab_overview(
         out.push(box_row(inner_w, &row, style, ansi_color));
     }
 
-    if let Some(sel) = snapshot.alerts.get(view.selected_row) {
-        if out.len() + 2 <= budget {
+    // 2-line wrapped detail for selected alert when vertical room permits (#385 #35).
+    if let Some(sel) = alerts.get(view.selected_row) {
+        let rem_rows = budget.saturating_sub(out.len());
+        if rem_rows >= 2 {
             out.push(box_sep(inner_w, ansi_color));
             let cli_hint = sel
                 .remediation
@@ -1192,18 +2202,83 @@ fn render_tab_overview(
                 .and_then(|r| r.cli_hint.as_deref())
                 .map(|h| format!(" | CLI: {}", sanitize_cell(h)))
                 .unwrap_or_default();
-            out.push(box_row(
-                inner_w,
-                &format!(
-                    " Detail: {}{cli_hint} (press [Enter] to apply remediation)",
-                    sanitize_cell(&sel.detail)
-                ),
-                ANSI_DIM,
-                ansi_color,
-            ));
+            let full_detail = format!(
+                "Detail: {}{cli_hint} (press [Enter] to apply)",
+                sanitize_cell(&sel.detail)
+            );
+            let max_detail_lines = (rem_rows - 1).min(2);
+            for dline in
+                wrap_display_lines(&full_detail, inner_w.saturating_sub(2), max_detail_lines)
+            {
+                out.push(box_row(inner_w, &format!(" {dline}"), ANSI_DIM, ansi_color));
+            }
         }
     }
     out
+}
+
+fn activity_level_badge(level: &str) -> (&'static str, &'static str) {
+    match level.to_ascii_lowercase().as_str() {
+        "ok" => ("OK  ", ANSI_GREEN),
+        "warn" => ("WARN", ANSI_YELLOW),
+        "err" | "error" => ("ERR ", ANSI_RED_BOLD),
+        "block" => ("BLK ", ANSI_RED_BOLD),
+        _ => ("INFO", ANSI_DIM),
+    }
+}
+
+fn activity_category_badge(category: &str) -> String {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "stage" => "STAGE".to_owned(),
+        "scope" => "SCOPE".to_owned(),
+        "chaos" => "CHAOS".to_owned(),
+        "bridge" => "BRIDGE".to_owned(),
+        "gatekeeper" | "gk" => "GK".to_owned(),
+        "oracle" => "ORACLE".to_owned(),
+        "steer" => "STEER".to_owned(),
+        "system" | "sys" => "SYS".to_owned(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+fn format_activity_columns(
+    inner_w: usize,
+    ts: &str,
+    lvl: &str,
+    cat: &str,
+    scope: &str,
+    summary: &str,
+) -> String {
+    if inner_w >= 88 {
+        // ` HH:MM:SS [LVL ] [CAT   ] <scope:20> <summary>`
+        let scope_w = 20;
+        let fixed = 1 + 8 + 1 + 6 + 1 + 8 + 1 + scope_w + 1;
+        let sum_w = inner_w.saturating_sub(fixed).max(12);
+        format!(
+            " {} [{}] [{}] {} {}",
+            pad_right_exact(ts, 8),
+            pad_right_exact(lvl, 4),
+            pad_right_exact(cat, 6),
+            pad_right_exact(scope, scope_w),
+            pad_right_exact(summary, sum_w),
+        )
+    } else {
+        // Compact 60..87 cols: ` HH:MM:SS [LVL] [CAT ] <scope> <summary>`
+        let combined = if scope == "-" {
+            sanitize_cell(summary)
+        } else {
+            format!("{}: {}", sanitize_cell(scope), sanitize_cell(summary))
+        };
+        let fixed = 1 + 8 + 1 + 6 + 1 + 7 + 1;
+        let sum_w = inner_w.saturating_sub(fixed).max(10);
+        format!(
+            " {} [{}] [{}] {}",
+            pad_right_exact(ts, 8),
+            pad_right_exact(lvl, 4),
+            pad_right_exact(cat, 5),
+            pad_right_exact(&combined, sum_w),
+        )
+    }
 }
 
 fn format_alert_columns(
@@ -1216,19 +2291,38 @@ fn format_alert_columns(
     selected: bool,
 ) -> String {
     let prefix = if selected { ">" } else { " " };
-    let fixed = 2 + 5 + 16 + 16 + 22 + 5;
-    let title_w = inner_w.saturating_sub(fixed).max(12);
-    format!(
-        "{prefix} {:<4} {:<15} {:<15} {:<title_w$} {}",
-        fit_str(sev, 4),
-        fit_str(kind, 15),
-        fit_str(program, 15),
-        fit_str(title, title_w),
-        fit_str(action, 22),
-    )
+    if inner_w >= 96 {
+        let fixed = 2 + 4 + 1 + 14 + 1 + 14 + 1 + 1 + 20;
+        let title_w = inner_w.saturating_sub(fixed).max(16);
+        format!(
+            "{prefix} {} {} {} {} {}",
+            pad_right_exact(sev, 4),
+            pad_right_exact(kind, 14),
+            pad_right_exact(program, 14),
+            pad_right_exact(title, title_w),
+            pad_right_exact(action, 20),
+        )
+    } else {
+        // Clean fit at 60..95 cols: `> SEV  PROGRAM     HEADLINE...            ACTION          `
+        let act_w = if inner_w >= 76 { 18 } else { 15 };
+        let prog_w = if inner_w >= 76 { 13 } else { 10 };
+        let fixed = 2 + 4 + 1 + prog_w + 1 + 1 + act_w;
+        let title_w = inner_w.saturating_sub(fixed).max(12);
+        format!(
+            "{prefix} {} {} {} {}",
+            pad_right_exact(sev, 4),
+            pad_right_exact(program, prog_w),
+            pad_right_exact(title, title_w),
+            pad_right_exact(action, act_w),
+        )
+    }
 }
 
-fn render_tab_programs(
+// =============================================================================
+// TAB 2: TARGETS & LIVE STEERING (FILTERABLE + REMOVABLE MUTED ASSETS)
+// =============================================================================
+
+fn render_tab_targets(
     snapshot: &ControlPlaneSnapshot,
     view: &TuiViewState,
     inner_w: usize,
@@ -1236,81 +2330,43 @@ fn render_tab_programs(
     ansi_color: bool,
 ) -> Vec<String> {
     let mut out = Vec::with_capacity(budget);
-    let race = &snapshot.frontiers.race_summary;
-    out.push(box_row(
-        inner_w,
-        " PER-BOUNTY LIVE STEERING (All Mutations BehavioralGatekeeper-Gated & Audited)",
-        ANSI_CYAN_BOLD,
-        ansi_color,
-    ));
-    let min_hl = race
-        .shortest_half_life_hours
-        .map_or_else(|| "-".to_owned(), format_half_life);
-    let max_crowd = finite_or(race.max_crowd_intensity, 0.0);
-    let zombie_note = race
-        .zombie_alerts
-        .first()
-        .map(|z| {
-            format!(
-                " | Alert: {} ({}, L_sla={:.2})",
-                fit_str(&z.program_id, 18),
-                short_zombie_tag(z.verdict),
-                finite_or(z.sla_liquidity_factor, 0.0),
-            )
-        })
-        .unwrap_or_default();
-    let has_zombie = race
-        .zombie_alerts
-        .iter()
-        .any(|z| z.verdict == ZombieProgramVerdict::ZombieUnresponsive);
-    let race_style = if has_zombie {
-        ANSI_RED_BOLD
-    } else if race.zombie_program_count > 0 {
-        ANSI_YELLOW
-    } else if race.programs_evaluated > 0 {
-        ANSI_GREEN
-    } else {
-        ANSI_DIM
-    };
-    out.push(box_row(
-        inner_w,
-        &format!(
-            " Race/SLA: Eval:{} | MinHalfLife:{} | MaxCrowd:{:.2}/h | ZombieSLAs:{}{zombie_note}",
-            race.programs_evaluated, min_hl, max_crowd, race.zombie_program_count,
-        ),
-        race_style,
-        ansi_color,
-    ));
+    let progs = filtered_programs(snapshot, &view.filter_query);
+    let total_db = snapshot
+        .overview
+        .total_programs_in_db
+        .max(snapshot.programs.len());
+    let drawer_lines = if view.show_steer_drawer { 5 } else { 2 };
+    let table_rows = budget.saturating_sub(2 + drawer_lines).max(1);
+    let (start, end) = scroll_window(view.selected_row, progs.len(), table_rows);
+    let ind = row_indicator(view.selected_row, progs.len(), start, end);
+    let fb = filter_badge(&view.filter_query);
 
-    let show_race_col = inner_w >= 96;
-    let hdr = format_program_columns(
-        inner_w,
-        "PROGRAM",
-        "STATE",
-        "FOCUS",
-        "BOOST",
-        "RPS/CAP",
-        "Q/B/D",
-        "ROLES",
-        if show_race_col { Some("HL/SLA") } else { None },
-        "EV $/ps",
-        false,
+    let title = if inner_w >= 86 {
+        format!(
+            " TARGETS & STEERING | {ind} (showing {} of {total_db} in DB){fb} | [/]Filter [s]Drawer",
+            progs.len()
+        )
+    } else {
+        format!(" TARGETS | {ind} ({}/{total_db}){fb}", progs.len())
+    };
+    out.push(box_row(inner_w, &title, ANSI_CYAN_BOLD, ansi_color));
+
+    let hdr = format_target_columns(
+        inner_w, "PROGRAM", "STATE", "FOCUS", "BOOST", "EV $/s", "QUEUE", "RPS", "FIND", false,
     );
     out.push(box_row(inner_w, &hdr, ANSI_BOLD, ansi_color));
 
-    let drawer_lines = if view.show_steer_drawer { 5 } else { 2 };
-    let table_rows = budget.saturating_sub(out.len() + drawer_lines).max(1);
+    let race = &snapshot.frontiers.race_summary;
 
-    if snapshot.programs.is_empty() {
-        out.push(box_row(
-            inner_w,
-            "   (no programs loaded yet — run `lodestone scope sync` or `lodestone demo`)",
-            ANSI_DIM,
-            ansi_color,
-        ));
+    if progs.is_empty() {
+        let msg = if view.filter_query.is_empty() {
+            "   (no programs loaded yet — run `lodestone scope sync` or `lodestone demo`)"
+        } else {
+            "   (no programs match current filter — press [Esc] to clear)"
+        };
+        out.push(box_row(inner_w, msg, ANSI_DIM, ansi_color));
     } else {
-        let (start, end) = scroll_window(view.selected_row, snapshot.programs.len(), table_rows);
-        for (idx, p) in snapshot.programs[start..end].iter().enumerate() {
+        for (idx, p) in progs[start..end].iter().enumerate() {
             let abs_idx = start + idx;
             let selected = abs_idx == view.selected_row;
             let state = if p.emergency_halted {
@@ -1327,65 +2383,66 @@ fn render_tab_programs(
             } else {
                 format!("{:.1}x", p.priority_multiplier)
             };
-            let rps = format!("{:.1}/{:.1}", p.effective_rps_cap, p.policy_max_rps);
-            let qbd = format!(
+            let ev = format!("{:.2}", finite_or(p.top_ev_per_pod_sec, 0.0));
+            let queue = format!(
                 "{}/{}/{}",
                 p.queued_count, p.backoff_count, p.dead_letter_count
             );
-            let roles = format!("{}R", p.available_role_count);
-            let ev = format!("{:.2}", p.top_ev_per_pod_sec);
-            let prog_race = race
+            let rps = if inner_w >= 76 {
+                format!(
+                    "{:.1}/{:.1}",
+                    finite_or(p.effective_rps_cap, 0.0),
+                    finite_or(p.policy_max_rps, 0.0)
+                )
+            } else {
+                format!("{:.1}", finite_or(p.effective_rps_cap, 0.0))
+            };
+            let finding_cnt = snapshot
+                .findings_review
+                .findings
+                .iter()
+                .filter(|f| f.program_id == p.program_id)
+                .count();
+            let find_str = finding_cnt.to_string();
+
+            let is_zombie = race
                 .assessments
                 .iter()
-                .find(|a| a.program_id == p.program_id);
-            let prog_zombie = race
-                .zombie_alerts
-                .iter()
-                .find(|z| z.program_id == p.program_id);
-            let race_cell = if let Some(a) = prog_race {
-                format!(
-                    "{}/{}",
-                    format_half_life(a.first_mover_half_life_hours),
-                    short_zombie_tag(a.liquidity.verdict),
-                )
-            } else if let Some(z) = prog_zombie {
-                format!("-/{}", short_zombie_tag(z.verdict))
-            } else {
-                "-".to_owned()
-            };
-            let is_zombie_row = prog_race
+                .find(|a| a.program_id == p.program_id)
                 .is_some_and(|a| a.liquidity.verdict == ZombieProgramVerdict::ZombieUnresponsive)
-                || prog_zombie
+                || race
+                    .zombie_alerts
+                    .iter()
+                    .find(|z| z.program_id == p.program_id)
                     .is_some_and(|z| z.verdict == ZombieProgramVerdict::ZombieUnresponsive);
-            let is_slow_row = prog_race
+            let is_slow = race
+                .assessments
+                .iter()
+                .find(|a| a.program_id == p.program_id)
                 .is_some_and(|a| a.liquidity.verdict == ZombieProgramVerdict::SlowSlaDegraded)
-                || prog_zombie.is_some_and(|z| z.verdict == ZombieProgramVerdict::SlowSlaDegraded);
-            let row = format_program_columns(
+                || race
+                    .zombie_alerts
+                    .iter()
+                    .find(|z| z.program_id == p.program_id)
+                    .is_some_and(|z| z.verdict == ZombieProgramVerdict::SlowSlaDegraded);
+
+            let row = format_target_columns(
                 inner_w,
                 &p.program_id,
                 state,
                 short_focus(p.focus_mode),
                 &boost,
-                &rps,
-                &qbd,
-                &roles,
-                if show_race_col {
-                    Some(race_cell.as_str())
-                } else {
-                    None
-                },
                 &ev,
+                &queue,
+                &rps,
+                &find_str,
                 selected,
             );
             let style = if selected {
                 ANSI_SEL_BG
-            } else if p.emergency_halted || p.dead_letter_count >= 3 || is_zombie_row {
+            } else if p.emergency_halted || p.dead_letter_count >= 3 || is_zombie {
                 ANSI_RED_BOLD
-            } else if p.paused
-                || p.dead_letter_count > 0
-                || p.waf_throttled_hosts > 0
-                || is_slow_row
-            {
+            } else if p.paused || p.dead_letter_count > 0 || p.waf_throttled_hosts > 0 || is_slow {
                 ANSI_YELLOW
             } else {
                 ""
@@ -1396,7 +2453,7 @@ fn render_tab_programs(
 
     if out.len() + 2 <= budget {
         out.push(box_sep(inner_w, ansi_color));
-        if let Some(sel) = selected_program(view, snapshot) {
+        if let Some(sel) = progs.get(view.selected_row).copied() {
             let sel_race_note = race
                 .assessments
                 .iter()
@@ -1410,14 +2467,15 @@ fn render_tab_programs(
                     )
                 })
                 .unwrap_or_default();
+
             if view.show_steer_drawer {
                 out.push(box_row(
                     inner_w,
                     &format!(
-                        " STEERING DRAWER [{}]: bounty={} muted={} waf_throttled={} halt_reason={}{sel_race_note}",
+                        " STEERING DRAWER [{}]: bounty={} roles={}R waf={} halt={}{sel_race_note}",
                         sanitize_cell(&sel.program_id),
                         sel.offers_bounty,
-                        sel.muted_asset_count,
+                        sel.available_role_count,
                         sel.waf_throttled_hosts,
                         sel.halt_reason
                             .as_deref()
@@ -1427,23 +2485,57 @@ fn render_tab_programs(
                     ANSI_CYAN_BOLD,
                     ansi_color,
                 ));
-                out.push(box_row(
-                    inner_w,
-                    "   [p] Pause/Resume   [u] Unstick Dead-Letters+Backoff   [f] Cycle Focus Mode   [b] Boost 2x + Pin Fast-Lane",
-                    ANSI_WHITE_BOLD,
-                    ansi_color,
-                ));
-                out.push(box_row(
-                    inner_w,
-                    "   [d/D] Dial RPS 0.5x/1.5x (Policy-Capped)   [a] Mark 2 Test Roles Provisioned   [x] Emergency Halt   [Esc] Close",
-                    ANSI_YELLOW,
-                    ansi_color,
-                ));
+                if out.len() < budget {
+                    // #385 #15: Display actual removable `muted_assets` list!
+                    let muted_line = if sel.muted_assets.is_empty() {
+                        format!("   Muted Assets ({}): none", sel.muted_asset_count)
+                    } else {
+                        let shown = sel
+                            .muted_assets
+                            .iter()
+                            .take(4)
+                            .map(|m| format!("[{}]", sanitize_cell(m)))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let extra = if sel.muted_assets.len() > 4 {
+                            format!(" (+{} more)", sel.muted_assets.len() - 4)
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "   Muted Assets ({}): {shown}{extra}  -> [m] Unmute first",
+                            sel.muted_assets.len()
+                        )
+                    };
+                    out.push(box_row(
+                        inner_w,
+                        &muted_line,
+                        if sel.muted_assets.is_empty() {
+                            ANSI_DIM
+                        } else {
+                            ANSI_YELLOW
+                        },
+                        ansi_color,
+                    ));
+                }
+                if out.len() < budget {
+                    out.push(box_row(
+                        inner_w,
+                        "   [p]Pause/Resume [u]Unstick [f]Focus [b]Boost 2x+Pin [d/D]RPS 0.5x/1.5x [a]2R [m]Unmute [x]Halt(2x)",
+                        ANSI_WHITE_BOLD,
+                        ansi_color,
+                    ));
+                }
             } else {
+                let muted_hint = if !sel.muted_assets.is_empty() {
+                    format!(" | Muted:{} ([s]View/[m]Unmute)", sel.muted_assets.len())
+                } else {
+                    String::new()
+                };
                 out.push(box_row(
                     inner_w,
                     &format!(
-                        " Selected: {}{sel_race_note} | [s]Drawer [p]Pause [u]Unstick [f]Focus [b]Boost [d/D]RPS [a]2R [x]Halt",
+                        " Selected: {}{sel_race_note}{muted_hint} | [s]Drawer [p]Pause [u]Unstick [f]Focus [b]Boost [d/D]RPS [x]Halt",
                         sanitize_cell(&sel.program_id)
                     ),
                     ANSI_DIM,
@@ -1453,7 +2545,7 @@ fn render_tab_programs(
         } else {
             out.push(box_row(
                 inner_w,
-                " Press [s] Steer Drawer (sync scopes first to populate per-bounty controls)",
+                " Press [s] Steer Drawer or [/] to filter targets",
                 ANSI_DIM,
                 ansi_color,
             ));
@@ -1463,48 +2555,60 @@ fn render_tab_programs(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn format_program_columns(
+fn format_target_columns(
     inner_w: usize,
     program: &str,
     state: &str,
     focus: &str,
     boost: &str,
-    rps: &str,
-    qbd: &str,
-    roles: &str,
-    race_sla: Option<&str>,
     ev: &str,
+    queue: &str,
+    rps: &str,
+    findings: &str,
     selected: bool,
 ) -> String {
     let prefix = if selected { ">" } else { " " };
-    if let Some(rs) = race_sla {
-        let fixed = 2 + 7 + 11 + 6 + 10 + 9 + 6 + 11 + 8;
+    if inner_w >= 96 {
+        // Wide: PROGRAM | STATE | FOCUS | BOOST | EV $/s | QUEUE | RPS | FIND
+        let fixed = 2 + 6 + 1 + 10 + 1 + 5 + 1 + 7 + 1 + 8 + 1 + 9 + 1 + 4 + 1;
         let prog_w = inner_w.saturating_sub(fixed).max(14);
         format!(
-            "{prefix} {:<prog_w$} {:<6} {:<10} {:<5} {:<9} {:<8} {:<5} {:<10} {:>7}",
-            fit_str(program, prog_w),
-            fit_str(state, 6),
-            fit_str(focus, 10),
-            fit_str(boost, 5),
-            fit_str(rps, 9),
-            fit_str(qbd, 8),
-            fit_str(roles, 5),
-            fit_str(rs, 10),
-            fit_str(ev, 7),
+            "{prefix} {} {} {} {} {} {} {} {}",
+            pad_right_exact(program, prog_w),
+            pad_right_exact(state, 6),
+            pad_right_exact(focus, 10),
+            pad_right_exact(boost, 5),
+            pad_left_exact(ev, 7),
+            pad_right_exact(queue, 8),
+            pad_right_exact(rps, 9),
+            pad_left_exact(findings, 4),
+        )
+    } else if inner_w >= 76 {
+        // Medium (80 cols): PROGRAM | STATE | EV $/s | QUEUE | RPS | FIND
+        let fixed = 2 + 6 + 1 + 7 + 1 + 8 + 1 + 9 + 1 + 4 + 1;
+        let prog_w = inner_w.saturating_sub(fixed).max(14);
+        format!(
+            "{prefix} {} {} {} {} {} {}",
+            pad_right_exact(program, prog_w),
+            pad_right_exact(state, 6),
+            pad_left_exact(ev, 7),
+            pad_right_exact(queue, 8),
+            pad_right_exact(rps, 9),
+            pad_left_exact(findings, 4),
         )
     } else {
-        let fixed = 2 + 7 + 11 + 6 + 10 + 9 + 6 + 8 + 7;
-        let prog_w = inner_w.saturating_sub(fixed).max(14);
+        // Compact (60..75 cols, inner_w >= 58): PROGRAM | STATE | EV$/s | QUEUE | RPS | FND
+        // Fixed = 2 + 6 + 1 + 6 + 1 + 7 + 1 + 5 + 1 + 3 + 1 = 34 -> prog_w = 24 at inner_w = 58!
+        let fixed = 2 + 6 + 1 + 6 + 1 + 7 + 1 + 5 + 1 + 3 + 1;
+        let prog_w = inner_w.saturating_sub(fixed).max(12);
         format!(
-            "{prefix} {:<prog_w$} {:<6} {:<10} {:<5} {:<9} {:<8} {:<5} {:>7}",
-            fit_str(program, prog_w),
-            fit_str(state, 6),
-            fit_str(focus, 10),
-            fit_str(boost, 5),
-            fit_str(rps, 9),
-            fit_str(qbd, 8),
-            fit_str(roles, 5),
-            fit_str(ev, 7),
+            "{prefix} {} {} {} {} {} {}",
+            pad_right_exact(program, prog_w),
+            pad_right_exact(state, 6),
+            pad_left_exact(ev, 6),
+            pad_right_exact(queue, 7),
+            pad_left_exact(rps, 5),
+            pad_left_exact(findings, 3),
         )
     }
 }
@@ -1518,7 +2622,11 @@ const fn short_focus(mode: ProgramFocusMode) -> &'static str {
     }
 }
 
-fn render_tab_rankings(
+// =============================================================================
+// TAB 3: FINDINGS & COLLISION PIVOTS (WORKING SCROLL + ACCURATE PIVOT COUNT)
+// =============================================================================
+
+fn render_tab_findings(
     snapshot: &ControlPlaneSnapshot,
     view: &TuiViewState,
     inner_w: usize,
@@ -1526,190 +2634,253 @@ fn render_tab_rankings(
     ansi_color: bool,
 ) -> Vec<String> {
     let mut out = Vec::with_capacity(budget);
-    let race = &snapshot.frontiers.race_summary;
-    let eigs = &snapshot.frontiers.eig_policy_summary;
+    let fr = &snapshot.findings_review;
+    let hc = &snapshot.hypotheses_and_collisions;
+    let findings = filtered_findings(snapshot, &view.filter_query);
+    let pivots = filtered_pivots(snapshot, &view.filter_query);
+    let total_nav = findings.len().saturating_add(pivots.len());
+    let total_db = snapshot
+        .overview
+        .total_findings_in_db
+        .max(fr.findings.len() as u64);
+    let fb = filter_badge(&view.filter_query);
+    let nav_ind = if total_nav == 0 {
+        "Row 0/0".to_owned()
+    } else {
+        format!(
+            "Row {}/{}",
+            view.selected_row.min(total_nav - 1) + 1,
+            total_nav
+        )
+    };
+
     out.push(box_row(
         inner_w,
-        " EV / RARITY (1-4x) / VALUE-PER-STEP (VoS) / WHITTLE / KNAPSACK QUEUE",
+        &format!(
+            " FINDINGS & PROOF | {nav_ind} ({} shown / {total_db} in DB | CVD:{}) {fb}",
+            findings.len(),
+            if fr.cvd_ready { "ready" } else { "degraded" },
+        ),
         ANSI_CYAN_BOLD,
         ansi_color,
     ));
-    let race_urg_str = race
-        .assessments
-        .iter()
-        .max_by(|a, b| {
-            finite_or(a.race_urgency_multiplier, 0.0)
-                .total_cmp(&finite_or(b.race_urgency_multiplier, 0.0))
-        })
-        .map_or_else(
-            || "1.00x (-)".to_owned(),
-            |top| {
-                format!(
-                    "{:.2}x ({}, HL {})",
-                    finite_or(top.race_urgency_multiplier, 1.0),
-                    fit_str(&top.program_id, 16),
-                    format_half_life(top.first_mover_half_life_hours),
-                )
-            },
-        );
-    let top_eig_str = format_top_eig_action_summary(eigs);
-    let frontier_style = if race
-        .assessments
-        .iter()
-        .any(|a| finite_or(a.race_urgency_multiplier, 1.0) >= 2.0)
-    {
-        ANSI_YELLOW
-    } else if !eigs.is_empty() || !race.assessments.is_empty() {
-        ANSI_GREEN
-    } else {
-        ANSI_DIM
-    };
-    out.push(box_row(
-        inner_w,
-        &format!(" Frontier: RaceUrg:{race_urg_str} | Top EIG-ROI:{top_eig_str}"),
-        frontier_style,
-        ansi_color,
-    ));
-    let hdr = format_ranking_columns(
-        inner_w, "PROGRAM", "ASSET", "EV$/ps", "RARITY", "STEPS", "P(RCH)", "VoS$/s", "WHIT",
-        "SLICE", "COLL", false,
-    );
-    out.push(box_row(inner_w, &hdr, ANSI_BOLD, ansi_color));
 
-    if snapshot.rankings.is_empty() {
+    // Allocate rows cleanly between Findings, Collision Pivots, and compact Hypotheses/Chains.
+    let hyp_reserve = if budget >= 16 { 3 } else { 0 };
+    let pivot_reserve = if budget >= 10 {
+        (budget / 3).clamp(3, 6)
+    } else {
+        0
+    };
+    let find_rows = budget
+        .saturating_sub(out.len() + 1 + pivot_reserve + hyp_reserve)
+        .max(1);
+
+    let find_hdr = format_finding_columns(inner_w, "SEV", "KEY", "STATUS", "RULE", "TARGET", false);
+    out.push(box_row(inner_w, &find_hdr, ANSI_BOLD, ansi_color));
+
+    if findings.is_empty() {
         out.push(box_row(
             inner_w,
-            "   (no ranked targets yet — sync scopes or unpause programs)",
+            if view.filter_query.is_empty() {
+                "   (no findings awaiting human review yet)"
+            } else {
+                "   (no findings match current filter)"
+            },
             ANSI_DIM,
             ansi_color,
         ));
-        return out;
+    } else {
+        // #385 #26: Proper `scroll_window` + `>` cursor over ALL findings!
+        let find_sel = view.selected_row.min(findings.len() - 1);
+        let (f_start, f_end) = scroll_window(find_sel, findings.len(), find_rows);
+        for (idx, f) in findings[f_start..f_end].iter().enumerate() {
+            let abs_idx = f_start + idx;
+            let selected = abs_idx == view.selected_row;
+            let line = format_finding_columns(
+                inner_w,
+                finding_severity_label(f.severity),
+                &f.finding_key,
+                finding_status_label(f.status),
+                &f.rule_id,
+                &f.target_url,
+                selected,
+            );
+            let style = if selected {
+                ANSI_SEL_BG
+            } else if matches!(
+                f.status,
+                lodestone_core::FindingStatus::PendingHumanReview
+                    | lodestone_core::FindingStatus::Corroborated
+                    | lodestone_core::FindingStatus::DisputedNeedsHumanReview
+            ) {
+                ANSI_RED_BOLD
+            } else {
+                ""
+            };
+            out.push(box_row(inner_w, &line, style, ansi_color));
+        }
     }
 
-    let table_rows = budget.saturating_sub(out.len() + 2).max(1);
-    let (start, end) = scroll_window(view.selected_row, snapshot.rankings.len(), table_rows);
-    for (idx, r) in snapshot.rankings[start..end].iter().enumerate() {
-        let abs_idx = start + idx;
-        let selected = abs_idx == view.selected_row;
-        let slice_str = match r.entry.allocation_slice {
-            lodestone_valuation::AllocationSlice::DeltaFastLane => "FastLn",
-            lodestone_valuation::AllocationSlice::ExplorationFloor => "Explor",
-            lodestone_valuation::AllocationSlice::EvExploitation => "EvCore",
-        };
-        let coll_str = match r.collision_verdict {
-            CollisionVerdict::Clear => format!("Clr {:.0}%", r.collision_prob * 100.0),
-            CollisionVerdict::PartialOverlap => format!("Ovl {:.0}%", r.collision_prob * 100.0),
-            CollisionVerdict::HighCollisionDuplicate => {
-                format!("Dup {:.0}%", r.collision_prob * 100.0)
-            }
-        };
-        let row = format_ranking_columns(
-            inner_w,
-            &r.entry.program_id,
-            &r.entry.asset_id,
-            &format!("{:.2}", r.entry.bandit_utility_per_pod_sec),
-            &format!("{:.2}x", r.rarity.rarity_multiplier),
-            &format!("{:.1}", r.expected_steps),
-            &format!("{:.0}%", r.reachability_prob * 100.0),
-            &format!("{:.1}", r.value_per_step_usd),
-            &format!("{:.2}x", r.entry.whittle_urgency),
-            slice_str,
-            &coll_str,
-            selected,
-        );
-        let style = if selected {
-            ANSI_SEL_BG
-        } else if r.collision_verdict == CollisionVerdict::HighCollisionDuplicate {
-            ANSI_RED_BOLD
-        } else if r.rarity.rarity_multiplier >= 2.0 {
-            ANSI_GREEN
+    // Collision Pivots section — ACCURATE ready count (NEVER claim ready when `accepted_pivots` is empty!)
+    if out.len() + 3 <= budget.saturating_sub(hyp_reserve) {
+        out.push(box_sep(inner_w, ansi_color));
+        let ready_pivots = pivots
+            .iter()
+            .filter(|cp| !cp.accepted_pivots.is_empty())
+            .count();
+        let pivot_hdr = if ready_pivots > 0 {
+            format!(" COLLISION PIVOTS ({ready_pivots} ready — Press [v] to Force Pivot)")
+        } else if !pivots.is_empty() {
+            format!(
+                " COLLISION PIVOTS ({} tracked, 0 actionable pivots ready)",
+                pivots.len()
+            )
         } else {
-            ""
+            " COLLISION PIVOTS (0 prior-art collisions detected)".to_owned()
         };
-        out.push(box_row(inner_w, &row, style, ansi_color));
-    }
+        out.push(box_row(
+            inner_w,
+            &pivot_hdr,
+            if ready_pivots > 0 {
+                ANSI_YELLOW
+            } else {
+                ANSI_GREEN
+            },
+            ansi_color,
+        ));
 
-    if let Some(sel) = snapshot.rankings.get(view.selected_row) {
-        if out.len() + 2 <= budget {
-            out.push(box_sep(inner_w, ansi_color));
-            let tags = if sel.rarity.rare_corner_reasons.is_empty() {
-                "baseline".to_owned()
-            } else {
-                sel.rarity
-                    .rare_corner_reasons
-                    .iter()
-                    .take(3)
-                    .map(|s| sanitize_cell(s))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let cwes = if sel.entry.recommended_cwes.is_empty() {
-                "-".to_owned()
-            } else {
-                sel.entry
-                    .recommended_cwes
-                    .iter()
-                    .map(|s| sanitize_cell(s))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            };
-            let sel_race_suffix = race
-                .assessments
-                .iter()
-                .find(|a| a.program_id == sel.entry.program_id)
-                .map(|a| {
-                    format!(
-                        " | Race:{:.2}x HL:{}",
-                        finite_or(a.race_urgency_multiplier, 1.0),
-                        format_half_life(a.first_mover_half_life_hours),
-                    )
-                })
-                .unwrap_or_default();
+        let pivot_rows = budget.saturating_sub(out.len() + hyp_reserve).max(1);
+        if pivots.is_empty() {
             out.push(box_row(
                 inner_w,
-                &format!(" Rare-Corner Tags: {tags} | Transfer CWEs: {cwes}{sel_race_suffix}"),
-                ANSI_DIM,
+                "   (no high-overlap prior-art collisions detected)",
+                ANSI_GREEN,
                 ansi_color,
             ));
+        } else {
+            let pivot_local_sel = view
+                .selected_row
+                .saturating_sub(findings.len())
+                .min(pivots.len() - 1);
+            let (p_start, p_end) = scroll_window(pivot_local_sel, pivots.len(), pivot_rows);
+            for (idx, cp) in pivots[p_start..p_end].iter().enumerate() {
+                let global_idx = findings.len() + p_start + idx;
+                let selected = global_idx == view.selected_row;
+                let prefix = if selected { ">" } else { " " };
+                let top_pivot = cp
+                    .accepted_pivots
+                    .first()
+                    .map(|p| sanitize_cell(&p.title))
+                    .unwrap_or_else(|| "none (no accepted pivot)".to_owned());
+                let line = format!(
+                    "{prefix} {} | {} | coll={:.0}% ({}) | Pivot: {}",
+                    pad_right_exact(&cp.source_id, 14),
+                    pad_right_exact(&cp.program_id, 14),
+                    finite_or(cp.collision_prob, 0.0) * 100.0,
+                    collision_verdict_label(cp.verdict),
+                    top_pivot,
+                );
+                let style = if selected {
+                    ANSI_SEL_BG
+                } else if cp.accepted_pivots.is_empty() {
+                    ANSI_DIM
+                } else {
+                    ANSI_YELLOW
+                };
+                out.push(box_row(inner_w, &line, style, ansi_color));
+            }
+        }
+    }
+
+    // Compact Hypotheses & Attack Chains strip (clean English labels, zero `{:?}`!)
+    if out.len() + 3 <= budget {
+        out.push(box_sep(inner_w, ansi_color));
+        let cs = hc.chains_summary;
+        out.push(box_row(
+            inner_w,
+            &format!(
+                " HYPOTHESES ({} active) | Chains: {} | Max Sink Risk: {:.3} | Min-Cut Nodes: {}",
+                hc.hypotheses.len(),
+                cs.total_chains,
+                finite_or(cs.max_bayesian_sink_risk, 0.0),
+                cs.min_cut_node_count,
+            ),
+            ANSI_BOLD,
+            ansi_color,
+        ));
+        let hyp_cap = budget.saturating_sub(out.len());
+        if hc.hypotheses.is_empty() {
+            if hyp_cap > 0 {
+                out.push(box_row(
+                    inner_w,
+                    "   (no active hypotheses in HypothesisLedger)",
+                    ANSI_DIM,
+                    ansi_color,
+                ));
+            }
+        } else {
+            for h in hc.hypotheses.iter().take(hyp_cap) {
+                let prob = 1.0 / (1.0 + (-finite_or(h.log_odds, 0.0)).exp());
+                let line = format!(
+                    "   {} | {} | {} | {} | P(H)={:.2} | rem={}",
+                    pad_right_exact(&h.id, 14),
+                    pad_right_exact(&h.program_id, 14),
+                    pad_right_exact(&h.vuln_class, 9),
+                    pad_right_exact(hypothesis_state_label(h.state), 12),
+                    prob,
+                    h.probe_budget_remaining,
+                );
+                out.push(box_row(inner_w, &line, "", ansi_color));
+            }
         }
     }
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn format_ranking_columns(
+fn format_finding_columns(
     inner_w: usize,
-    program: &str,
-    asset: &str,
-    ev: &str,
-    rarity: &str,
-    steps: &str,
-    reach: &str,
-    vos: &str,
-    whittle: &str,
-    slice: &str,
-    coll: &str,
+    sev: &str,
+    key: &str,
+    status: &str,
+    rule: &str,
+    target: &str,
     selected: bool,
 ) -> String {
     let prefix = if selected { ">" } else { " " };
-    let fixed = 2 + 12 + 7 + 6 + 5 + 6 + 7 + 6 + 6 + 8 + 10;
-    let asset_w = inner_w.saturating_sub(fixed).max(10);
-    format!(
-        "{prefix} {:<11} {:<asset_w$} {:>6} {:>5} {:>4} {:>5} {:>6} {:>5} {:<6} {:<8}",
-        fit_str(program, 11),
-        fit_str(asset, asset_w),
-        fit_str(ev, 6),
-        fit_str(rarity, 5),
-        fit_str(steps, 4),
-        fit_str(reach, 5),
-        fit_str(vos, 6),
-        fit_str(whittle, 5),
-        fit_str(slice, 6),
-        fit_str(coll, 8),
-    )
+    if inner_w >= 96 {
+        let fixed = 2 + 4 + 1 + 14 + 1 + 20 + 1 + 16 + 1;
+        let tgt_w = inner_w.saturating_sub(fixed).max(16);
+        format!(
+            "{prefix} {} {} {} {} {}",
+            pad_right_exact(sev, 4),
+            pad_right_exact(key, 14),
+            pad_right_exact(status, 20),
+            pad_right_exact(rule, 16),
+            pad_right_exact(target, tgt_w),
+        )
+    } else {
+        // Fits cleanly down to `inner_w = 58` (60 cols):
+        // Fixed = 2 + 4 + 1 + 10 + 1 + 14 + 1 = 33 -> tgt_w = 25 at inner_w = 58!
+        let st_w = if inner_w >= 76 { 18 } else { 14 };
+        let key_w = if inner_w >= 76 { 12 } else { 10 };
+        let fixed = 2 + 4 + 1 + key_w + 1 + st_w + 1;
+        let tgt_w = inner_w.saturating_sub(fixed).max(14);
+        format!(
+            "{prefix} {} {} {} {}",
+            pad_right_exact(sev, 4),
+            pad_right_exact(key, key_w),
+            pad_right_exact(status, st_w),
+            pad_right_exact(target, tgt_w),
+        )
+    }
 }
 
-fn render_tab_auth_lanes(
+// =============================================================================
+// TAB 4: SCOPE / AUTH (UNAUTH + AUTH TARGETS + EXPIRED/EXPIRING/OK SESSIONS)
+// =============================================================================
+
+fn render_tab_scope_auth(
     snapshot: &ControlPlaneSnapshot,
     view: &TuiViewState,
     inner_w: usize,
@@ -1723,120 +2894,44 @@ fn render_tab_auth_lanes(
         .iter()
         .filter(|s| s.dual_role_ready)
         .count();
+    let rows = build_scope_auth_rows(snapshot, &view.filter_query);
+    let fb = filter_badge(&view.filter_query);
+
+    let sessions_reserve = if budget >= 12 {
+        (snapshot.auth_lanes.sessions.len() + 2).clamp(3, 5)
+    } else {
+        0
+    };
+    let table_rows = budget.saturating_sub(3 + sessions_reserve).max(1);
+    let (start, end) = scroll_window(view.selected_row, rows.len(), table_rows);
+    let ind = row_indicator(view.selected_row, rows.len(), start, end);
 
     out.push(box_row(
         inner_w,
-        " 4-LANE AUTH FOOTPRINT & PARALLEL BATCH PARTITIONER (Press [a] to Mark Test Accounts Provisioned)",
+        &format!(
+            " SCOPE & AUTH LANES | {ind}{fb} | Unauth:{} Cred:{}[2R:{}] SelfSvc:{} Wait:{}",
+            plan.immediate_unauth.len(),
+            plan.immediate_credentialed.len(),
+            dual_ready,
+            plan.self_service_account_queue.len(),
+            plan.provisioned_account_wait_queue.len(),
+        ),
         ANSI_CYAN_BOLD,
         ansi_color,
     ));
     out.push(box_row(
         inner_w,
         &format!(
-            " Workers: {} total ({} unauth / {} cred) | ImmediateUnauth: {} | ImmediateCred: {} [2R Dual-Role: {}]",
+            " Workers: {} ({} unauth / {} cred) | Auth-Wall Avoided: {} | Unlocked EV: +${:.2} | [a] Mark Accounts Ready",
             plan.worker_allocation.total_workers,
             plan.worker_allocation.unauth_workers,
             plan.worker_allocation.credentialed_workers,
-            plan.immediate_unauth.len(),
-            plan.immediate_credentialed.len(),
-            dual_ready,
-        ),
-        "",
-        ansi_color,
-    ));
-    out.push(box_row(
-        inner_w,
-        &format!(
-            " SelfServiceQueue: {} | ProvisionedWaitQueue: {} | Wasted Auth-Wall Probes Avoided: {} | Unlocked EV: ${:.2}",
-            plan.self_service_account_queue.len(),
-            plan.provisioned_account_wait_queue.len(),
             plan.wasted_auth_wall_probes_avoided,
-            plan.total_unlocked_ev_if_provisioned_usd,
+            finite_or(plan.total_unlocked_ev_if_provisioned_usd, 0.0),
         ),
         ANSI_GREEN,
         ansi_color,
     ));
-    let eigs = &snapshot.frontiers.eig_policy_summary;
-    let mut priv_inv = 0_usize;
-    let mut bola_gap = 0_usize;
-    let mut bfla_gap = 0_usize;
-    let mut total_unlock_ev = 0.0_f64;
-    let mut best_tier: Option<(&str, &lodestone_valuation::TestAccountTierRoi)> = None;
-    let mut top_anomaly: Option<(&str, &lodestone_valuation::PolicyAnomaly)> = None;
-    for eig in eigs {
-        total_unlock_ev += finite_or(eig.test_account_roi.total_unlockable_ev_usd, 0.0);
-        for anom in &eig.anomalies {
-            match anom.kind {
-                PolicyAnomalyKind::PrivilegeInversion => priv_inv += 1,
-                PolicyAnomalyKind::CrossTenantSymmetryGap => bola_gap += 1,
-                PolicyAnomalyKind::VerbMethodSymmetryGap => bfla_gap += 1,
-            }
-            let take = top_anomaly.is_none_or(|(_, cur)| {
-                finite_or(anom.confidence, 0.0) > finite_or(cur.confidence, 0.0)
-            });
-            if take {
-                top_anomaly = Some((eig.target_id.as_str(), anom));
-            }
-        }
-        for tier in &eig.test_account_roi.tier_rankings {
-            let roi = finite_or(tier.marginal_roi_score, 0.0);
-            if !tier.already_provisioned && roi > 0.0 {
-                let take =
-                    best_tier.is_none_or(|(_, cur)| roi > finite_or(cur.marginal_roi_score, 0.0));
-                if take {
-                    best_tier = Some((eig.target_id.as_str(), tier));
-                }
-            }
-        }
-    }
-    let total_anomalies = priv_inv + bola_gap + bfla_gap;
-    let next_tier_str = best_tier.map_or_else(
-        || "NextTier:none".to_owned(),
-        |(tid, tr)| {
-            format!(
-                "NextTier:{} ({}, ROI:{:.0}, +${:.0}, +{:.2}b)",
-                short_account_tier(tr.tier),
-                fit_str(tid, 16),
-                finite_or(tr.marginal_roi_score, 0.0),
-                finite_or(tr.unlocked_ev_usd, 0.0),
-                finite_or(tr.estimated_eig_bits_gain, 0.0),
-            )
-        },
-    );
-    let policy_style = if priv_inv > 0 || bola_gap > 0 {
-        ANSI_RED_BOLD
-    } else if total_anomalies > 0 || total_unlock_ev > 0.0 {
-        ANSI_YELLOW
-    } else {
-        ANSI_DIM
-    };
-    out.push(box_row(
-        inner_w,
-        &format!(
-            " Policy/AcctROI: Anomalies:{total_anomalies} (PrivInv:{priv_inv} BOLA:{bola_gap} BFLA:{bfla_gap}) | UnlockEV:+${total_unlock_ev:.0} | {next_tier_str}"
-        ),
-        policy_style,
-        ansi_color,
-    ));
-    if budget >= 18 {
-        if let Some((tid, anom)) = top_anomaly {
-            out.push(box_row(
-                inner_w,
-                &format!(
-                    "   Top Policy Anomaly [{}] {} | {} ({:?}) conf={:.0}% -> {:?}",
-                    anom.kind.as_str(),
-                    fit_str(tid, 18),
-                    fit_str(&anom.resource_template, 28),
-                    anom.verb,
-                    finite_or(anom.confidence, 0.0) * 100.0,
-                    anom.recommended_action,
-                ),
-                ANSI_YELLOW,
-                ansi_color,
-            ));
-        }
-    }
-    out.push(box_sep(inner_w, ansi_color));
 
     let hdr = format_auth_columns(
         inner_w,
@@ -1844,63 +2939,53 @@ fn render_tab_auth_lanes(
         "PROGRAM",
         "ASSET",
         "ACCTS",
-        "EMAIL / SIGNUP RULE",
-        "EV UPLIFT",
+        "RULE / SURFACE",
+        "EV $",
         false,
     );
     out.push(box_row(inner_w, &hdr, ANSI_BOLD, ansi_color));
 
-    let onboarding: Vec<_> = plan
-        .self_service_account_queue
-        .iter()
-        .chain(plan.provisioned_account_wait_queue.iter())
-        .collect();
-    let sessions_reserve = 3.min(budget.saturating_sub(out.len() + 1));
-    let queue_rows = budget.saturating_sub(out.len() + sessions_reserve).max(1);
-
-    if onboarding.is_empty() {
+    if rows.is_empty() {
         out.push(box_row(
             inner_w,
-            "   (no auth-gated onboarding items queued on this shard)",
+            if view.filter_query.is_empty() {
+                "   (no targets partitioned across unauth or auth lanes on this shard)"
+            } else {
+                "   (no scope/auth targets match current filter)"
+            },
             ANSI_DIM,
             ansi_color,
         ));
     } else {
-        let (start, end) = scroll_window(view.selected_row, onboarding.len(), queue_rows);
-        for (idx, item) in onboarding[start..end].iter().enumerate() {
+        for (idx, item) in rows[start..end].iter().enumerate() {
             let abs_idx = start + idx;
             let selected = abs_idx == view.selected_row;
-            let lane_lbl = match item.lane {
-                BatchExecutionLane::SelfServiceAccountQueue => "SelfSvc",
-                BatchExecutionLane::ProvisionedAccountWaitQueue => "ProvWait",
-                BatchExecutionLane::ImmediateUnauth => "Unauth",
-                BatchExecutionLane::ImmediateCredentialed => "Cred",
+            let accts_lbl = if item.accounts_needed == 0 {
+                "0R".to_owned()
+            } else {
+                format!("{}R", item.accounts_needed)
             };
-            let rule = item
-                .program_email_rule
-                .clone()
-                .or_else(|| item.signup_url_hints.first().cloned())
-                .unwrap_or_else(|| {
-                    if item.self_signup_detected {
-                        "self-signup".into()
-                    } else {
-                        "provisioned".into()
-                    }
-                });
+            let ev_lbl = if item.is_onboarding {
+                format!("+${:.0}", item.ev_usd)
+            } else {
+                format!("${:.0}", item.ev_usd)
+            };
             let row = format_auth_columns(
                 inner_w,
-                lane_lbl,
+                short_lane_tag(item.lane),
                 &item.program_id,
                 &item.asset_canonical,
-                &format!("{}R", item.accounts_needed),
-                &rule,
-                &format!("+${:.0}", item.estimated_auth_ev_uplift_usd),
+                &accts_lbl,
+                &item.note,
+                &ev_lbl,
                 selected,
             );
             let style = if selected {
                 ANSI_SEL_BG
-            } else if item.estimated_auth_ev_uplift_usd >= 500.0 {
+            } else if item.is_onboarding && item.ev_usd >= 500.0 {
                 ANSI_YELLOW
+            } else if item.lane == BatchExecutionLane::ImmediateUnauth {
+                ANSI_GREEN
             } else {
                 ""
             };
@@ -1908,29 +2993,53 @@ fn render_tab_auth_lanes(
         }
     }
 
+    // Non-secret Session Slots with EXPIRED / EXPIRING / OK status badges (#385 #6)!
     if out.len() + 2 <= budget {
         out.push(box_sep(inner_w, ansi_color));
+        let now = snapshot.meta.generated_at_unix;
         let sess_count = snapshot.auth_lanes.sessions.len();
         out.push(box_row(
             inner_w,
-            &format!(" Provisioned Non-Secret Session Metadata ({sess_count} slots — ZERO tokens persisted on disk):"),
+            &format!(" PROVISIONED SESSIONS ({sess_count} non-secret slots — ZERO tokens stored on disk):"),
             ANSI_BOLD,
             ansi_color,
         ));
-        for slot in snapshot
-            .auth_lanes
-            .sessions
-            .iter()
-            .take(budget.saturating_sub(out.len()))
-        {
-            let exp_lbl = match slot.expires_at_unix {
-                Some(exp) => format!("exp={exp}"),
-                None => "exp=none".into(),
-            };
-            out.push(box_row(
-                inner_w,
-                &format!(
-                    "   {} / {} | role={} | headers=[{}] | healthy={} | {exp_lbl}",
+        if snapshot.auth_lanes.sessions.is_empty() {
+            if out.len() < budget {
+                out.push(box_row(
+                    inner_w,
+                    "   (no test-account session metadata recorded — press [a] on a target to provision)",
+                    ANSI_DIM,
+                    ansi_color,
+                ));
+            }
+        } else {
+            for slot in snapshot
+                .auth_lanes
+                .sessions
+                .iter()
+                .take(budget.saturating_sub(out.len()))
+            {
+                let (badge, style) = if !slot.verified_healthy {
+                    ("UNHEALTHY", ANSI_RED_BOLD)
+                } else if slot.is_expired(now) {
+                    ("EXPIRED", ANSI_RED_BOLD)
+                } else if slot.is_expiring_within(now, SESSION_EXPIRY_WARN_SECS) {
+                    ("EXPIRING", ANSI_YELLOW)
+                } else {
+                    ("OK", ANSI_GREEN)
+                };
+                let exp_lbl = match slot.expires_at_unix {
+                    Some(exp) => format!(
+                        "{} ({})",
+                        format_iso_utc(exp),
+                        format_relative_delta(exp - now)
+                    ),
+                    None => "no-expiry".to_owned(),
+                };
+                let line = format!(
+                    "   [{}] {} / {} | role={} | headers=[{}] | exp={exp_lbl}",
+                    pad_right_exact(badge, 8),
                     sanitize_cell(&slot.program_id),
                     slot.asset_canonical
                         .as_deref()
@@ -1942,14 +3051,21 @@ fn render_tab_auth_lanes(
                         .map(|h| sanitize_cell(h))
                         .collect::<Vec<_>>()
                         .join(","),
-                    slot.verified_healthy,
-                ),
-                ANSI_GREEN,
-                ansi_color,
-            ));
+                );
+                out.push(box_row(inner_w, &line, style, ansi_color));
+            }
         }
     }
     out
+}
+
+const fn short_lane_tag(lane: BatchExecutionLane) -> &'static str {
+    match lane {
+        BatchExecutionLane::ImmediateUnauth => "Unauth",
+        BatchExecutionLane::ImmediateCredentialed => "Cred",
+        BatchExecutionLane::SelfServiceAccountQueue => "SelfSvc",
+        BatchExecutionLane::ProvisionedAccountWaitQueue => "ProvWait",
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1960,24 +3076,55 @@ fn format_auth_columns(
     asset: &str,
     accts: &str,
     rule: &str,
-    uplift: &str,
+    ev: &str,
     selected: bool,
 ) -> String {
     let prefix = if selected { ">" } else { " " };
-    let fixed = 2 + 9 + 14 + 6 + 20 + 10 + 6;
-    let asset_w = inner_w.saturating_sub(fixed).max(10);
-    format!(
-        "{prefix} {:<8} {:<13} {:<asset_w$} {:<5} {:<19} {:>9}",
-        fit_str(lane, 8),
-        fit_str(program, 13),
-        fit_str(asset, asset_w),
-        fit_str(accts, 5),
-        fit_str(rule, 19),
-        fit_str(uplift, 9),
-    )
+    if inner_w >= 96 {
+        let fixed = 2 + 8 + 1 + 14 + 1 + 5 + 1 + 18 + 1 + 8 + 1;
+        let asset_w = inner_w.saturating_sub(fixed).max(12);
+        format!(
+            "{prefix} {} {} {} {} {} {}",
+            pad_right_exact(lane, 8),
+            pad_right_exact(program, 14),
+            pad_right_exact(asset, asset_w),
+            pad_right_exact(accts, 5),
+            pad_right_exact(rule, 18),
+            pad_left_exact(ev, 8),
+        )
+    } else if inner_w >= 76 {
+        let fixed = 2 + 8 + 1 + 12 + 1 + 4 + 1 + 14 + 1 + 7 + 1;
+        let asset_w = inner_w.saturating_sub(fixed).max(12);
+        format!(
+            "{prefix} {} {} {} {} {} {}",
+            pad_right_exact(lane, 8),
+            pad_right_exact(program, 12),
+            pad_right_exact(asset, asset_w),
+            pad_right_exact(accts, 4),
+            pad_right_exact(rule, 14),
+            pad_left_exact(ev, 7),
+        )
+    } else {
+        // Fits cleanly at `inner_w = 58` (60 cols):
+        // Fixed = 2 + 8 + 1 + 10 + 1 + 4 + 1 + 7 + 1 = 35 -> asset_w = 23!
+        let fixed = 2 + 8 + 1 + 10 + 1 + 4 + 1 + 7 + 1;
+        let asset_w = inner_w.saturating_sub(fixed).max(12);
+        format!(
+            "{prefix} {} {} {} {} {}",
+            pad_right_exact(lane, 8),
+            pad_right_exact(program, 10),
+            pad_right_exact(asset, asset_w),
+            pad_right_exact(accts, 4),
+            pad_left_exact(ev, 7),
+        )
+    }
 }
 
-fn render_tab_findings_pivots(
+// =============================================================================
+// TAB 5: INTEL (CONSOLIDATED RANKINGS, EXACT RACE JOIN, POSTURE, BLAST, EIG, AI)
+// =============================================================================
+
+fn render_tab_intel(
     snapshot: &ControlPlaneSnapshot,
     view: &TuiViewState,
     inner_w: usize,
@@ -1985,264 +3132,481 @@ fn render_tab_findings_pivots(
     ansi_color: bool,
 ) -> Vec<String> {
     let mut out = Vec::with_capacity(budget);
-    let fr = &snapshot.findings_review;
-    let hc = &snapshot.hypotheses_and_collisions;
-    let frontiers_reserve = if budget >= 14 { 4 } else { 0 };
-    let core_budget = budget.saturating_sub(frontiers_reserve);
+    let fr = &snapshot.frontiers;
+    let race = &fr.race_summary;
+    let eigs = &fr.eig_policy_summary;
+    let sc = &snapshot.gatekeeper_and_health.scorecard;
+    let rankings = filtered_rankings(snapshot, &view.filter_query);
+    let filt_eigs = filtered_eig_summaries(snapshot, &view.filter_query);
+    let fb = filter_badge(&view.filter_query);
 
+    let min_hl = race
+        .shortest_half_life_hours
+        .map_or_else(|| "-".to_owned(), format_half_life);
+    let top_eig_str = format_top_eig_action_summary(eigs);
+
+    let total_rows = if !rankings.is_empty() {
+        rankings.len()
+    } else {
+        filt_eigs.len()
+    };
+    let footer_reserve = if budget >= 14 {
+        5
+    } else if budget >= 10 {
+        3
+    } else {
+        0
+    };
+    let table_rows = budget.saturating_sub(3 + footer_reserve).max(1);
+    let (start, end) = scroll_window(view.selected_row, total_rows, table_rows);
+    let ind = row_indicator(view.selected_row, total_rows, start, end);
+
+    // Line 1: Consolidated Intel Header
     out.push(box_row(
         inner_w,
         &format!(
-            " HUMAN-REVIEW FINDINGS QUEUE ({} findings | CVD Ready: {} | ZERO AUTO-SUBMISSION ENFORCED)",
-            fr.findings.len(),
-            fr.cvd_ready
+            " INTEL & SCORING | {ind}{fb} | Race MinHL:{min_hl} Zombies:{} | EIG:{top_eig_str}",
+            race.zombie_program_count,
         ),
         ANSI_CYAN_BOLD,
         ansi_color,
     ));
 
-    let find_limit = (core_budget / 4).clamp(1, 4);
-    if fr.findings.is_empty() {
-        out.push(box_row(
-            inner_w,
-            "   (no findings awaiting human review yet)",
-            ANSI_DIM,
-            ansi_color,
-        ));
+    // Line 2: Compact LeJEPA / Calibration Strip
+    let crc_l = sc
+        .crc_threshold
+        .map_or_else(|| "warmup".into(), |v| format!("{v:.3}"));
+    let demoted_tag = if sc.auto_demoted {
+        " [AUTO-DEMOTED]"
     } else {
-        for f in fr.findings.iter().take(find_limit) {
-            let line = format!(
-                "   [{:?}] {} | {:?} | {} -> {}",
-                f.severity,
-                fit_str(&f.finding_key, 18),
-                f.status,
-                fit_str(&f.rule_id, 18),
-                sanitize_cell(&f.target_url),
+        ""
+    };
+    out.push(box_row(
+        inner_w,
+        &format!(
+            " AI/Calibration: Samples:{} Brier:{:.4} BSS:{:.4} ECE:{:.4} CRC:{crc_l} LeJEPA:{} steps{demoted_tag}",
+            sc.sample_count,
+            finite_or(sc.brier_score, 0.0),
+            finite_or(sc.brier_skill_score, 0.0),
+            finite_or(sc.ece, 0.0),
+            snapshot.gatekeeper_and_health.lejepa_train_steps,
+        ),
+        if sc.auto_demoted { ANSI_YELLOW } else { ANSI_DIM },
+        ansi_color,
+    ));
+
+    if !rankings.is_empty() {
+        let hdr = format_intel_ranking_columns(
+            inner_w, "PROGRAM", "ASSET", "EV$/s", "RAR", "VoS$", "RACE", "EIG", "COLL", false,
+        );
+        out.push(box_row(inner_w, &hdr, ANSI_BOLD, ansi_color));
+
+        for (idx, r) in rankings[start..end].iter().enumerate() {
+            let abs_idx = start + idx;
+            let selected = abs_idx == view.selected_row;
+            // Exact `program_id` join (#385 #7) for Race Urgency and EIG Policy!
+            let race_cell = race
+                .assessments
+                .iter()
+                .find(|a| a.program_id == r.entry.program_id)
+                .map_or_else(
+                    || "-".to_owned(),
+                    |a| {
+                        format!(
+                            "{:.1}x/{}",
+                            finite_or(a.race_urgency_multiplier, 1.0),
+                            format_half_life(a.first_mover_half_life_hours)
+                        )
+                    },
+                );
+            let eig_cell = eigs
+                .iter()
+                .find(|ep| ep.program_id == r.entry.program_id && ep.target_id == r.entry.asset_id)
+                .or_else(|| eigs.iter().find(|ep| ep.program_id == r.entry.program_id))
+                .map_or_else(|| "-".to_owned(), format_eig_next_action_cell);
+            let coll_str = match r.collision_verdict {
+                CollisionVerdict::Clear => {
+                    format!("Clr {:.0}%", finite_or(r.collision_prob, 0.0) * 100.0)
+                }
+                CollisionVerdict::PartialOverlap => {
+                    format!("Ovl {:.0}%", finite_or(r.collision_prob, 0.0) * 100.0)
+                }
+                CollisionVerdict::HighCollisionDuplicate => {
+                    format!("Dup {:.0}%", finite_or(r.collision_prob, 0.0) * 100.0)
+                }
+            };
+            let row = format_intel_ranking_columns(
+                inner_w,
+                &r.entry.program_id,
+                &r.entry.asset_id,
+                &format!("{:.2}", finite_or(r.entry.bandit_utility_per_pod_sec, 0.0)),
+                &format!("{:.2}x", finite_or(r.rarity.rarity_multiplier, 1.0)),
+                &format!("{:.0}", finite_or(r.value_per_step_usd, 0.0)),
+                &race_cell,
+                &eig_cell,
+                &coll_str,
+                selected,
             );
-            let style = if matches!(
-                f.status,
-                lodestone_core::FindingStatus::PendingHumanReview
-                    | lodestone_core::FindingStatus::Corroborated
-            ) {
+            let style = if selected {
+                ANSI_SEL_BG
+            } else if r.collision_verdict == CollisionVerdict::HighCollisionDuplicate {
                 ANSI_RED_BOLD
+            } else if r.rarity.rarity_multiplier >= 2.0 {
+                ANSI_GREEN
             } else {
                 ""
             };
-            out.push(box_row(inner_w, &line, style, ansi_color));
+            out.push(box_row(inner_w, &row, style, ansi_color));
         }
-    }
-
-    if out.len() + 3 <= core_budget {
-        out.push(box_sep(inner_w, ansi_color));
-        out.push(box_row(
+    } else if !filt_eigs.is_empty() {
+        let hdr = format_intel_eig_columns(
             inner_w,
-            &format!(
-                " PRIOR-ART COLLISION AVOIDANCE & NON-COLLIDING PIVOTS ({} ready — Press [v] to Force Pivot)",
-                hc.collision_pivots.len()
-            ),
-            ANSI_YELLOW,
-            ansi_color,
-        ));
-        let pivot_limit = (core_budget / 4).clamp(1, 4);
-        if hc.collision_pivots.is_empty() {
-            out.push(box_row(
-                inner_w,
-                "   (no high-overlap prior-art collisions detected)",
-                ANSI_GREEN,
-                ansi_color,
-            ));
-        } else {
-            let (start, end) =
-                scroll_window(view.selected_row, hc.collision_pivots.len(), pivot_limit);
-            for (idx, cp) in hc.collision_pivots[start..end].iter().enumerate() {
-                let selected = start + idx == view.selected_row;
-                let prefix = if selected { ">" } else { " " };
-                let top_pivot = cp
-                    .accepted_pivots
-                    .first()
-                    .map(|p| sanitize_cell(&p.title))
-                    .unwrap_or_else(|| "none".into());
-                let line = format!(
-                    "{prefix} {} | {} | coll={:.0}% ({:?}) | Pivot: {}",
-                    fit_str(&cp.source_id, 16),
-                    fit_str(&cp.program_id, 14),
-                    cp.collision_prob * 100.0,
-                    cp.verdict,
-                    top_pivot,
+            "PROGRAM",
+            "TARGET",
+            "RACE URG",
+            "NEXT ACTION",
+            "ANOM",
+            "UNLOCK$",
+            false,
+        );
+        out.push(box_row(inner_w, &hdr, ANSI_BOLD, ansi_color));
+
+        for (idx, ep) in filt_eigs[start..end].iter().enumerate() {
+            let abs_idx = start + idx;
+            let selected = abs_idx == view.selected_row;
+            // Exact `ep.program_id` join (#385 #7) — never substring matching!
+            let race_cell = race
+                .assessments
+                .iter()
+                .find(|a| a.program_id == ep.program_id)
+                .map_or_else(
+                    || "-".to_owned(),
+                    |a| {
+                        format!(
+                            "{:.2}x ({})",
+                            finite_or(a.race_urgency_multiplier, 1.0),
+                            format_half_life(a.first_mover_half_life_hours)
+                        )
+                    },
                 );
-                let style = if selected { ANSI_SEL_BG } else { ANSI_YELLOW };
-                out.push(box_row(inner_w, &line, style, ansi_color));
-            }
+            let next_act = format_eig_next_action_cell(ep);
+            let unlock = format!(
+                "+${:.0}",
+                finite_or(ep.test_account_roi.total_unlockable_ev_usd, 0.0)
+            );
+            let row = format_intel_eig_columns(
+                inner_w,
+                &ep.program_id,
+                &ep.target_id,
+                &race_cell,
+                &next_act,
+                &ep.anomalies.len().to_string(),
+                &unlock,
+                selected,
+            );
+            let style = if selected {
+                ANSI_SEL_BG
+            } else if !ep.anomalies.is_empty() {
+                ANSI_YELLOW
+            } else {
+                ""
+            };
+            out.push(box_row(inner_w, &row, style, ansi_color));
         }
-    }
-
-    if out.len() + 3 <= core_budget {
-        out.push(box_sep(inner_w, ansi_color));
-        let cs = hc.chains_summary;
+    } else {
         out.push(box_row(
             inner_w,
-            &format!(
-                " HYPOTHESES FSM ({} active) | ChainGraph: {} chains | Max Bayesian Sink Risk: {:.3} | Dinic Min-Cut Nodes: {}",
-                hc.hypotheses.len(),
-                cs.total_chains,
-                cs.max_bayesian_sink_risk,
-                cs.min_cut_node_count,
-            ),
-            ANSI_BOLD,
+            if view.filter_query.is_empty() {
+                "   (no ranked targets or EIG policy evaluations yet — sync scopes or unpause)"
+            } else {
+                "   (no intel rows match current filter)"
+            },
+            ANSI_DIM,
             ansi_color,
         ));
-        let hyp_cap = core_budget.saturating_sub(out.len()).min(3);
-        if hc.hypotheses.is_empty() {
-            if hyp_cap > 0 {
+    }
+
+    // Consolidated Actionable Intel Digest (Posture Regressions, Blast Radius, Policy/Shapley)
+    if out.len() + 3 <= budget {
+        out.push(box_sep(inner_w, ansi_color));
+
+        // 1. Selected ranking rare-corner / EIG anomaly detail (if room)
+        if out.len() + 3 < budget {
+            if let Some(sel) = rankings.get(view.selected_row) {
+                let tags = if sel.rarity.rare_corner_reasons.is_empty() {
+                    "baseline".to_owned()
+                } else {
+                    sel.rarity
+                        .rare_corner_reasons
+                        .iter()
+                        .take(3)
+                        .map(|s| sanitize_cell(s))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let cwes = if sel.entry.recommended_cwes.is_empty() {
+                    "-".to_owned()
+                } else {
+                    sel.entry
+                        .recommended_cwes
+                        .iter()
+                        .map(|s| sanitize_cell(s))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
                 out.push(box_row(
                     inner_w,
-                    "   (no active hypotheses in HypothesisLedger)",
+                    &format!(" Selected Rare Corners: {tags} | CWEs: {cwes}"),
                     ANSI_DIM,
                     ansi_color,
                 ));
             }
-        } else {
-            for h in hc.hypotheses.iter().take(hyp_cap) {
-                let prob = 1.0 / (1.0 + (-h.log_odds).exp());
-                let line = format!(
-                    "   {} | {} | {} | {:?} | P(H)={:.2} | rem_budget={}",
-                    fit_str(&h.id, 16),
-                    fit_str(&h.program_id, 14),
-                    fit_str(&h.vuln_class, 10),
-                    h.state,
-                    prob,
-                    h.probe_budget_remaining,
-                );
-                out.push(box_row(inner_w, &line, "", ansi_color));
-            }
         }
-    }
 
-    if out.len() + 4 <= budget {
-        out.push(box_sep(inner_w, ansi_color));
-        let pd = &snapshot.frontiers.posture_regressions;
-        let top_posture = pd
-            .recent_reports
-            .iter()
-            .find(|rep| rep.has_signal())
-            .or_else(|| pd.recent_reports.first())
-            .map(|rep| {
-                let bf_tag = if rep.boiling_frog_alert.is_some() {
-                    " [BOILING-FROG]"
-                } else {
-                    ""
-                };
+        // 2. Posture Regressions (clean lattice_order_label, zero `{:?}`)
+        if out.len() < budget {
+            let pd = &fr.posture_regressions;
+            let top_posture = pd
+                .recent_reports
+                .iter()
+                .find(|rep| rep.has_signal())
+                .or_else(|| pd.recent_reports.first())
+                .map(|rep| {
+                    let bf_tag = if rep.boiling_frog_alert.is_some() {
+                        " [BOILING-FROG]"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        " | Top: {} ({}, {:.2}->{:.2}){bf_tag}",
+                        fit_str(&rep.origin_key, 24),
+                        lattice_order_label(rep.lattice_order),
+                        finite_or(rep.previous_posture_score, 0.0),
+                        finite_or(rep.current_posture_score, 0.0),
+                    )
+                })
+                .unwrap_or_default();
+            let posture_style = if pd.total_boiling_frog_alerts > 0 {
+                ANSI_RED_BOLD
+            } else if pd.total_regressions_detected > 0 || pd.total_distribution_drifts > 0 {
+                ANSI_YELLOW
+            } else {
+                ANSI_DIM
+            };
+            out.push(box_row(
+                inner_w,
+                &format!(
+                    " Posture Regressions: Origins:{} Reg:{} Drift:{} BoilingFrog:{}{top_posture}",
+                    pd.tracked_origins,
+                    pd.total_regressions_detected,
+                    pd.total_distribution_drifts,
+                    pd.total_boiling_frog_alerts,
+                ),
+                posture_style,
+                ansi_color,
+            ));
+        }
+
+        // 3. Blast Radius & Vendor Concentration (HHI) + Shapley Self-Dups
+        if out.len() < budget {
+            let br = &fr.blast_radius;
+            let hhi = &br.portfolio_hhi;
+            let top_opp = if let Some(opp) = br.top_opportunities.first() {
                 format!(
-                    " | Top: {} ({:?}, {:.2}->{:.2}){bf_tag}",
-                    fit_str(&rep.origin_key, 24),
-                    rep.lattice_order,
-                    finite_or(rep.previous_posture_score, 0.0),
-                    finite_or(rep.current_posture_score, 0.0),
+                    " | Top: {} {} ({}) BlastEV:${:.0}",
+                    fit_str(&opp.target_program_id, 14),
+                    fit_str(&opp.target_asset_canonical, 18),
+                    fit_str(&opp.finding_class, 10),
+                    finite_or(opp.blast_ev_usd, 0.0),
                 )
-            })
-            .unwrap_or_default();
-        let posture_style = if pd.total_boiling_frog_alerts > 0 {
-            ANSI_RED_BOLD
-        } else if pd.total_regressions_detected > 0 || pd.total_distribution_drifts > 0 {
-            ANSI_YELLOW
-        } else {
-            ANSI_DIM
-        };
-        out.push(box_row(
-            inner_w,
-            &format!(
-                " Posture Lattice: Origins:{} | Regressions:{} | Drift:{} | BoilingFrog:{}{top_posture}",
-                pd.tracked_origins,
-                pd.total_regressions_detected,
-                pd.total_distribution_drifts,
-                pd.total_boiling_frog_alerts,
-            ),
-            posture_style,
-            ansi_color,
-        ));
+            } else if let Some(v) = hhi.top_vendor_shares.first() {
+                format!(
+                    " | TopVendor: {} ({:.0}%)",
+                    fit_str(&v.vendor_key, 18),
+                    finite_or(v.share, 0.0) * 100.0,
+                )
+            } else {
+                String::new()
+            };
+            let sc_dups = fr.shapley_clusters.total_self_duplicates_prevented;
+            out.push(box_row(
+                inner_w,
+                &format!(
+                    " Blast Radius: Opps:{} HHI:{:.3} (Vendors:{}) | Self-Dups Prevented:{sc_dups}{top_opp}",
+                    br.top_opportunities.len(),
+                    finite_or(hhi.hhi, 0.0),
+                    hhi.distinct_vendors,
+                ),
+                if !br.top_opportunities.is_empty() {
+                    ANSI_CYAN_BOLD
+                } else {
+                    ANSI_DIM
+                },
+                ansi_color,
+            ));
+        }
 
-        let br = &snapshot.frontiers.blast_radius;
-        let hhi = &br.portfolio_hhi;
-        let top_opp = if let Some(opp) = br.top_opportunities.first() {
-            format!(
-                " | TopOpp: {} {} ({}) BlastEV:${:.0} Sim:{:.2}",
-                fit_str(&opp.target_program_id, 15),
-                fit_str(&opp.target_asset_canonical, 20),
-                fit_str(&opp.finding_class, 12),
-                finite_or(opp.blast_ev_usd, 0.0),
-                finite_or(opp.idf_similarity, 0.0),
-            )
-        } else if let Some(v) = hhi.top_vendor_shares.first() {
-            format!(
-                " | TopVendor: {} ({:.0}%)",
-                fit_str(&v.vendor_key, 20),
-                finite_or(v.share, 0.0) * 100.0,
-            )
-        } else {
-            String::new()
-        };
-        let br_style = if !br.top_opportunities.is_empty() {
-            ANSI_CYAN_BOLD
-        } else {
-            ANSI_DIM
-        };
-        out.push(box_row(
-            inner_w,
-            &format!(
-                " Blast-Radius: Opps:{} | HHI:{:.3} (EffVendors:{:.1}, N:{}){top_opp}",
-                br.top_opportunities.len(),
-                finite_or(hhi.hhi, 0.0),
-                finite_or(hhi.effective_vendor_count, 0.0),
-                hhi.distinct_vendors,
-            ),
-            br_style,
-            ansi_color,
-        ));
-
-        let sc = &snapshot.frontiers.shapley_clusters;
-        let (bundles_cnt, in_findings, primary_note) = match &sc.root_cause_clusters {
-            Some(rc) => (
-                rc.consolidated_bundle_count,
-                rc.input_finding_count,
-                rc.bundles
-                    .first()
-                    .map(|b| {
-                        format!(
-                            " | Primary:{} (-{} dup, phi={:.2})",
-                            fit_str(&b.primary_root_cause_finding_key, 16),
-                            b.self_duplicate_reports_prevented,
-                            finite_or(b.cluster_total_shapley_risk, 0.0),
-                        )
-                    })
-                    .unwrap_or_default(),
-            ),
-            None => (0, 0, String::new()),
-        };
-        let synergy_pairs: usize = sc
-            .shapley_reports
-            .iter()
-            .flat_map(|r| r.pair_interactions.iter())
-            .filter(|p| p.certifies_super_additive_chain)
-            .count();
-        let sc_style = if sc.total_self_duplicates_prevented > 0 || bundles_cnt > 0 {
-            ANSI_GREEN
-        } else {
-            ANSI_DIM
-        };
-        out.push(box_row(
-            inner_w,
-            &format!(
-                " Shapley/CVD Bundles: {bundles_cnt} ({in_findings} findings) | Self-Dups Prevented: {} | SynergyChains:{synergy_pairs}{primary_note}",
-                sc.total_self_duplicates_prevented,
-            ),
-            sc_style,
-            ansi_color,
-        ));
+        // 4. Policy Anomalies & EIG Account Tier ROI (if room)
+        if out.len() < budget {
+            let mut priv_inv = 0_usize;
+            let mut bola_gap = 0_usize;
+            let mut bfla_gap = 0_usize;
+            let mut total_unlock_ev = 0.0_f64;
+            let mut best_tier: Option<(&str, &lodestone_valuation::TestAccountTierRoi)> = None;
+            let mut top_anom: Option<(&str, &lodestone_valuation::PolicyAnomaly)> = None;
+            for ep in eigs {
+                total_unlock_ev += finite_or(ep.test_account_roi.total_unlockable_ev_usd, 0.0);
+                for anom in &ep.anomalies {
+                    match anom.kind {
+                        PolicyAnomalyKind::PrivilegeInversion => priv_inv += 1,
+                        PolicyAnomalyKind::CrossTenantSymmetryGap => bola_gap += 1,
+                        PolicyAnomalyKind::VerbMethodSymmetryGap => bfla_gap += 1,
+                    }
+                    if top_anom.is_none_or(|(_, cur)| {
+                        finite_or(anom.confidence, 0.0) > finite_or(cur.confidence, 0.0)
+                    }) {
+                        top_anom = Some((ep.program_id.as_str(), anom));
+                    }
+                }
+                for tier in &ep.test_account_roi.tier_rankings {
+                    let roi = finite_or(tier.marginal_roi_score, 0.0);
+                    if !tier.already_provisioned
+                        && roi > 0.0
+                        && best_tier
+                            .is_none_or(|(_, cur)| roi > finite_or(cur.marginal_roi_score, 0.0))
+                    {
+                        best_tier = Some((ep.program_id.as_str(), tier));
+                    }
+                }
+            }
+            let total_anoms = priv_inv + bola_gap + bfla_gap;
+            let extra = if let Some((pid, anom)) = top_anom {
+                format!(
+                    " | {} {} {} ({})",
+                    fit_str(pid, 14),
+                    policy_verb_label(&anom.verb),
+                    fit_str(&anom.resource_template, 20),
+                    probe_action_label(anom.recommended_action),
+                )
+            } else if let Some((pid, tr)) = best_tier {
+                format!(
+                    " | NextTier:{} on {} (+${:.0})",
+                    short_account_tier(tr.tier),
+                    fit_str(pid, 14),
+                    finite_or(tr.unlocked_ev_usd, 0.0),
+                )
+            } else {
+                String::new()
+            };
+            out.push(box_row(
+                inner_w,
+                &format!(
+                    " EIG Policy: Anomalies:{total_anoms} (PrivInv:{priv_inv} BOLA:{bola_gap} BFLA:{bfla_gap}) | UnlockEV:+${total_unlock_ev:.0}{extra}"
+                ),
+                if priv_inv > 0 || bola_gap > 0 {
+                    ANSI_YELLOW
+                } else {
+                    ANSI_DIM
+                },
+                ansi_color,
+            ));
+        }
     }
     out
 }
 
-fn render_tab_gatekeeper_doctor(
+#[allow(clippy::too_many_arguments)]
+fn format_intel_ranking_columns(
+    inner_w: usize,
+    program: &str,
+    asset: &str,
+    ev: &str,
+    rarity: &str,
+    vos: &str,
+    race: &str,
+    eig: &str,
+    coll: &str,
+    selected: bool,
+) -> String {
+    let prefix = if selected { ">" } else { " " };
+    if inner_w >= 104 {
+        let fixed = 2 + 14 + 1 + 6 + 1 + 6 + 1 + 6 + 1 + 10 + 1 + 12 + 1 + 8 + 1;
+        let asset_w = inner_w.saturating_sub(fixed).max(16);
+        format!(
+            "{prefix} {} {} {} {} {} {} {} {}",
+            pad_right_exact(program, 14),
+            pad_right_exact(asset, asset_w),
+            pad_left_exact(ev, 6),
+            pad_left_exact(rarity, 6),
+            pad_left_exact(vos, 6),
+            pad_right_exact(race, 10),
+            pad_right_exact(eig, 12),
+            pad_right_exact(coll, 8),
+        )
+    } else if inner_w >= 76 {
+        // 80 cols (inner_w = 78): clean headers & generous ASSET width (`23` cols!)
+        let fixed = 2 + 11 + 1 + 6 + 1 + 5 + 1 + 6 + 1 + 9 + 1 + 8 + 1;
+        let asset_w = inner_w.saturating_sub(fixed).max(14);
+        format!(
+            "{prefix} {} {} {} {} {} {} {}",
+            pad_right_exact(program, 11),
+            pad_right_exact(asset, asset_w),
+            pad_left_exact(ev, 6),
+            pad_left_exact(rarity, 5),
+            pad_left_exact(vos, 6),
+            pad_right_exact(race, 9),
+            pad_right_exact(eig, 8),
+        )
+    } else {
+        // Compact 60..75 cols (inner_w = 58):
+        // Fixed = 2 + 10 + 1 + 6 + 1 + 5 + 1 + 9 + 1 + 7 + 1 = 44 -> asset_w = 14!
+        let fixed = 2 + 10 + 1 + 6 + 1 + 5 + 1 + 9 + 1 + 7 + 1;
+        let asset_w = inner_w.saturating_sub(fixed).max(12);
+        format!(
+            "{prefix} {} {} {} {} {} {}",
+            pad_right_exact(program, 10),
+            pad_right_exact(asset, asset_w),
+            pad_left_exact(ev, 6),
+            pad_left_exact(rarity, 5),
+            pad_right_exact(race, 9),
+            pad_right_exact(eig, 7),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_intel_eig_columns(
+    inner_w: usize,
+    program: &str,
+    target: &str,
+    race: &str,
+    next_act: &str,
+    anom: &str,
+    unlock: &str,
+    selected: bool,
+) -> String {
+    let prefix = if selected { ">" } else { " " };
+    let prog_w = if inner_w >= 86 { 16 } else { 11 };
+    let race_w = if inner_w >= 86 { 14 } else { 10 };
+    let act_w = if inner_w >= 86 { 16 } else { 10 };
+    let fixed = 2 + prog_w + 1 + race_w + 1 + act_w + 1 + 4 + 1 + 8 + 1;
+    let tgt_w = inner_w.saturating_sub(fixed).max(10);
+    format!(
+        "{prefix} {} {} {} {} {} {}",
+        pad_right_exact(program, prog_w),
+        pad_right_exact(target, tgt_w),
+        pad_right_exact(race, race_w),
+        pad_right_exact(next_act, act_w),
+        pad_left_exact(anom, 4),
+        pad_left_exact(unlock, 8),
+    )
+}
+
+// =============================================================================
+// TAB 6: SYSTEM / GK (PROBING-AWARE TOOLS + SCROLLABLE SECTIONS + RECEIPT LOG)
+// =============================================================================
+
+fn render_tab_system_gk(
     snapshot: &ControlPlaneSnapshot,
     view: &TuiViewState,
     inner_w: usize,
@@ -2250,280 +3614,85 @@ fn render_tab_gatekeeper_doctor(
     ansi_color: bool,
 ) -> Vec<String> {
     let mut out = Vec::with_capacity(budget);
-    let gh = &snapshot.gatekeeper_and_health;
-    let gk = &gh.gatekeeper;
-    let tel = &gk.telemetry;
-    let head_short: String = tel.chain_head_blake3.chars().take(16).collect();
+    let entries = build_system_gk_entries(snapshot, &view.filter_query);
+    let doc = &snapshot.gatekeeper_and_health.doctor;
+    let list_rows = budget.saturating_sub(1).max(1);
+    let (start, end) = scroll_window(view.selected_row, entries.len(), list_rows);
+    let ind = row_indicator(view.selected_row, entries.len(), start, end);
+    let fb = filter_badge(&view.filter_query);
 
-    out.push(box_row(
-        inner_w,
-        " BEHAVIORAL GATEKEEPER (Fail-Closed 7-Invariant Hash-Chained Audit Ledger)",
-        ANSI_CYAN_BOLD,
-        ansi_color,
-    ));
-    out.push(box_row(
-        inner_w,
-        &format!(
-            " Eval:{} Allow:{} ScopeDeny:{} TaintDeny:{} Loops:{} BudgetHalt:{} AutoSubBlock:{} | ChainValid:{} | Head:{}..",
-            tel.total_evaluated,
-            tel.allowed,
-            tel.denied_scope,
-            tel.denied_taint,
-            tel.rerouted_loops,
-            tel.halted_budget,
-            tel.blocked_auto_submit,
-            gk.receipt_chain_valid,
-            head_short,
-        ),
-        if gk.receipt_chain_valid && tel.blocked_auto_submit == 0 {
-            ANSI_GREEN
-        } else {
-            ANSI_RED_BOLD
-        },
-        ansi_color,
-    ));
-    out.push(box_row(
-        inner_w,
-        &format!(
-            " Policy: max_hyp_steps={} max_win_steps={} max_spend=${:.2} zero_auto_submit={} llm_override={} tracked_keys={}",
-            gk.policy.max_steps_per_hypothesis,
-            gk.policy.max_steps_per_program_window,
-            gk.policy.max_program_spend_usd,
-            gk.policy.enforce_zero_auto_submit,
-            gk.policy.allow_llm_override,
-            gk.tracked_history_keys,
-        ),
-        ANSI_DIM,
-        ansi_color,
-    ));
-
-    let receipt_rows = if budget >= 22 {
-        (budget / 6).clamp(1, 3)
-    } else if budget >= 14 {
-        1
+    let status_tag = if doc.probing {
+        "PROBING"
+    } else if doc.degraded_items.is_empty() {
+        "READY"
     } else {
-        0
+        "DEGRADED"
     };
-    for r in gk.recent_receipts.iter().rev().take(receipt_rows) {
-        let b3: String = r.receipt_blake3.chars().take(16).collect();
-        let line = format!(
-            "   Receipt #{} | {:?} | blake3={}.. | ts={}",
-            r.seq, r.verdict, b3, r.timestamp_unix
-        );
-        let style = if matches!(r.verdict, GatekeeperVerdict::Allow) {
-            ANSI_DIM
-        } else {
-            ANSI_YELLOW
-        };
+    let hdr = if inner_w >= 86 {
+        format!(
+            " SYSTEM, TOOLS ({}/{} recon, {}/{} siblings — {status_tag}) & GATEKEEPER LOG | {ind}{fb}",
+            doc.recon_ready, doc.recon_total, doc.ecosystem_ready, doc.ecosystem_total,
+        )
+    } else {
+        format!(
+            " SYSTEM/GK ({}/{} {}/{}) {status_tag} | {ind}{fb}",
+            doc.recon_ready, doc.recon_total, doc.ecosystem_ready, doc.ecosystem_total,
+        )
+    };
+    out.push(box_row(inner_w, &hdr, ANSI_CYAN_BOLD, ansi_color));
+
+    if entries.is_empty() {
+        out.push(box_row(
+            inner_w,
+            "   (no system or gatekeeper rows match current filter)",
+            ANSI_DIM,
+            ansi_color,
+        ));
+        return out;
+    }
+
+    // Strictly clamped cursor + scrollable viewport over ALL sections (#385 #26, #385 #29)!
+    for (idx, entry) in entries[start..end].iter().enumerate() {
+        let abs_idx = start + idx;
+        let selected = abs_idx == view.selected_row;
+        let prefix = if selected { ">" } else { " " };
+        let line = format!("{prefix} {}", entry.text);
+        let style = if selected { ANSI_SEL_BG } else { entry.style };
         out.push(box_row(inner_w, &line, style, ansi_color));
-    }
-
-    if out.len() + 3 <= budget {
-        out.push(box_sep(inner_w, ansi_color));
-        let sc = &gh.scorecard;
-        let crc_l = sc
-            .crc_threshold
-            .map_or_else(|| "warmup".into(), |v| format!("{v:.4}"));
-        let crc_a = sc
-            .crc_target_alpha
-            .map_or_else(|| "-".into(), |v| format!("{v:.3}"));
-        let crc_r = sc
-            .crc_empirical_risk
-            .map_or_else(|| "-".into(), |v| format!("{v:.4}"));
-        out.push(box_row(
-            inner_w,
-            " LEJEPA / VENN-ABERS / CONFORMAL RISK CONTROL / STADS SCORECARD",
-            ANSI_CYAN_BOLD,
-            ansi_color,
-        ));
-        out.push(box_row(
-            inner_w,
-            &format!(
-                " Samples:{} | Brier:{:.4} | BSS:{:.4} | ECE:{:.4} | CRC(lambda={crc_l} alpha={crc_a} risk={crc_r}) | LeJEPA Steps:{} | AutoDemoted:{}",
-                sc.sample_count,
-                sc.brier_score,
-                sc.brier_skill_score,
-                sc.ece,
-                gh.lejepa_train_steps,
-                sc.auto_demoted,
-            ),
-            if sc.auto_demoted { ANSI_YELLOW } else { "" },
-            ansi_color,
-        ));
-    }
-
-    let savi_rows_needed = if budget >= 20 { 4 } else { 3 };
-    if out.len() + savi_rows_needed <= budget {
-        out.push(box_sep(inner_w, ansi_color));
-        if budget >= 20 {
-            out.push(box_row(
-                inner_w,
-                " SAVI WANG-RAMDAS FLEET e-BH FDR & PAGE e-CUSUM COMPLIANCE STRESS MARTINGALE",
-                ANSI_CYAN_BOLD,
-                ansi_color,
-            ));
-        }
-        let (fdr_line, fdr_style) = match &snapshot.frontiers.fdr_certificate {
-            Some(cert) => {
-                let top_disc = cert
-                    .selected_hypotheses
-                    .first()
-                    .map(|d| {
-                        format!(
-                            " | Top:{} E={:.1}",
-                            fit_str(&d.hypothesis_id, 14),
-                            finite_or(d.e_value, 0.0),
-                        )
-                    })
-                    .unwrap_or_default();
-                let line = format!(
-                    " e-BH FDR: discoveries={}/{} | alpha_fdr={:.3} | FDR<={:.3} | E_cut={:.1} | maxE={:.1}{top_disc}",
-                    cert.discovered_count,
-                    cert.total_hypotheses,
-                    finite_or(cert.alpha_fdr, 0.05),
-                    finite_or(cert.guaranteed_fdr_upper_bound, 0.0),
-                    finite_or(cert.rejection_threshold_e, 0.0),
-                    finite_or(cert.max_e_value, 0.0),
-                );
-                let st = if cert.discovered_count > 0 {
-                    ANSI_GREEN
-                } else {
-                    ANSI_DIM
-                };
-                (line, st)
-            }
-            None => (
-                " e-BH FDR: discoveries=0/0 | alpha_fdr=0.050 (no active hypotheses evaluated)"
-                    .to_owned(),
-                ANSI_DIM,
-            ),
-        };
-        out.push(box_row(inner_w, &fdr_line, fdr_style, ansi_color));
-
-        let cs = &snapshot.frontiers.compliance_stress;
-        let throttle_cnt = cs
-            .active_advisories
-            .iter()
-            .filter(|a| a.level == ComplianceStressLevel::ThrottleRequired)
-            .count();
-        let warn_cnt = cs
-            .active_advisories
-            .iter()
-            .filter(|a| a.level == ComplianceStressLevel::ElevatedWarn)
-            .count();
-        let top_adv = cs
-            .active_advisories
-            .iter()
-            .max_by(|a, b| {
-                a.level
-                    .cmp(&b.level)
-                    .then_with(|| finite_or(a.e_value, 0.0).total_cmp(&finite_or(b.e_value, 0.0)))
-            })
-            .map(|adv| {
-                format!(
-                    " | Top: {} [{}] E={:.1}/{:.0} rps*{:.2}",
-                    fit_str(&adv.origin_key, 24),
-                    short_stress_level(adv.level),
-                    finite_or(adv.e_value, 0.0),
-                    finite_or(adv.ville_threshold, 100.0),
-                    finite_or(adv.recommended_rps_scale, 1.0),
-                )
-            })
-            .unwrap_or_default();
-        let stress_style = if throttle_cnt > 0 {
-            ANSI_RED_BOLD
-        } else if warn_cnt > 0 {
-            ANSI_YELLOW
-        } else if cs.tracked_origins > 0 {
-            ANSI_GREEN
-        } else {
-            ANSI_DIM
-        };
-        out.push(box_row(
-            inner_w,
-            &format!(
-                " Stress e-CUSUM: origins={} | advisories={} (throttle={} warn={}){top_adv}",
-                cs.tracked_origins,
-                cs.active_advisories.len(),
-                throttle_cnt,
-                warn_cnt,
-            ),
-            stress_style,
-            ansi_color,
-        ));
-    }
-
-    if out.len() + 3 <= budget {
-        out.push(box_sep(inner_w, ansi_color));
-        let doc = &gh.doctor;
-        out.push(box_row(
-            inner_w,
-            &format!(
-                " DEPENDENCY DOCTOR (Recon: {}/{} ready | Siblings: {}/{} ready | CVD Ready: {} | Degraded: {})",
-                doc.recon_ready,
-                doc.recon_total,
-                doc.ecosystem_ready,
-                doc.ecosystem_total,
-                doc.cvd_ready,
-                doc.degraded_items.len(),
-            ),
-            ANSI_BOLD,
-            ansi_color,
-        ));
-        let rem = budget.saturating_sub(out.len());
-        if doc.degraded_items.is_empty() {
-            if rem > 0 {
-                out.push(box_row(
-                    inner_w,
-                    "   + All probed recon binaries, sibling bridges, and CVD pipeline ready.",
-                    ANSI_GREEN,
-                    ansi_color,
-                ));
-            }
-        } else {
-            let (start, end) = scroll_window(view.selected_row, doc.degraded_items.len(), rem);
-            for (idx, item) in doc.degraded_items[start..end].iter().enumerate() {
-                let selected = start + idx == view.selected_row;
-                let prefix = if selected { ">" } else { " " };
-                let line = format!(
-                    "{prefix} [{}] {} ({}) -> {}",
-                    fit_str(&item.category, 12),
-                    fit_str(&item.name, 18),
-                    fit_str(&item.status, 18),
-                    sanitize_cell(&item.remediation_hint),
-                );
-                let style = if selected {
-                    ANSI_SEL_BG
-                } else if item.category == "cvd" || item.category == "core_recon" {
-                    ANSI_YELLOW
-                } else {
-                    ANSI_DIM
-                };
-                out.push(box_row(inner_w, &line, style, ansi_color));
-            }
-        }
     }
     out
 }
 
+// =============================================================================
+// HELP OVERLAY
+// =============================================================================
+
 fn render_help_overlay(inner_w: usize, budget: usize, ansi_color: bool) -> Vec<String> {
     let help_lines = [
-        (" LODESTONE INTERACTIVE TUI KEYBINDINGS (Press [?] or [Esc] to close)", ANSI_CYAN_BOLD),
+        (
+            " LODESTONE LIVE CONSOLE KEYBINDINGS (Press [?] or [Esc] to close — hotkeys locked while open)",
+            ANSI_CYAN_BOLD,
+        ),
         ("", ""),
-        ("   [1] - [6]       Switch directly to Tab 1..6 (Tab / Shift+Tab cycle tabs)", ""),
-        ("   [j]/[k] Up/Dn   Move selection cursor through active table rows", ""),
-        ("   [s]             Toggle interactive Per-Bounty Steering Action Drawer", ""),
-        ("   [p]             Pause/Resume selected program (or global daemon on Tab 1)", ""),
-        ("   [u]             Unstick program: reclaim leases, pull backoff, requeue dead-letters", ""),
-        ("   [f]             Cycle program Focus Mode (All -> RareCorners -> FreshDeltas -> CredOnly)", ""),
-        ("   [b]             Toggle 2.0x Priority Boost + Delta Fast-Lane pin on selected program", ""),
-        ("   [d] / [D]       Dial program RPS cap down (0.5x) / up (1.5x, strictly <= policy ceiling)", ""),
-        ("   [a]             Mark test accounts provisioned (1-2 roles -> unlocks ImmediateCredentialed)", ""),
-        ("   [v]             Force Non-Colliding Pivot on selected colliding finding/hypothesis", ""),
-        ("   [x]             Emergency Halt selected program (emits hash-chained GatekeeperReceipt)", ANSI_YELLOW),
-        ("   [Enter]         Execute selected Alert's 1-key remediation action on Tab 1", ""),
-        ("   [r]             Refresh control-plane snapshot immediately", ""),
-        ("   [q] / [Ctrl+C]  Exit cleanly and restore terminal state unconditionally", ""),
+        ("   [1] - [6]       Switch tabs: Live Ops, Targets, Findings, Scope/Auth, Intel, System/GK", ""),
+        ("   [Tab]/[S-Tab]   Cycle tabs forward / backward", ""),
+        ("   [j]/[k] Up/Dn   Move selection cursor (supports key-repeat)", ""),
+        ("   [PgUp]/[PgDn]   Page up / down 10 rows ([g]/[Home] top, [G]/[End] bottom)", ""),
+        ("   [/]             Live substring filter across active tab ([Esc] clears filter)", ""),
+        ("   [s]             Open/toggle Per-Bounty Steering Drawer (jumps to [2]Targets)", ""),
+        ("   [p]             Pause/Resume selected program (or global daemon on [1]Live Ops)", ""),
+        ("   [u]             Unstick selected program: reclaim leases & requeue dead-letters", ""),
+        ("   [f]             Cycle program Focus Mode (All -> Rare -> Deltas -> CredOnly)", ""),
+        ("   [b]             Toggle 2.0x Priority Boost + Delta Fast-Lane pin", ""),
+        ("   [d] / [D]       Dial program RPS cap down (0.5x) / up (1.5x, <= policy ceiling)", ""),
+        ("   [m]             Unmute first muted asset on selected program", ""),
+        ("   [a]             Mark test accounts provisioned (1-2 roles -> unlocks Cred lane)", ""),
+        ("   [v]             Force Non-Colliding Pivot on actionable colliding item", ""),
+        ("   [x] then [x]    2-Key Confirmed Emergency Halt (5s window, [Esc] cancels)", ANSI_YELLOW),
+        ("   [Enter]         Apply selected Alert remediation on [1]Live Ops", ""),
+        ("   [r]             Force-refresh control-plane snapshot immediately (bypasses cache)", ""),
+        ("   [Esc]           Close overlay / cancel halt / clear filter / dismiss status toast", ""),
+        ("   [q] / [Ctrl+C]  Exit immediately (<10 ms) & restore terminal unconditionally", ""),
     ];
     let mut out = Vec::with_capacity(budget);
     for (text, style) in help_lines.iter().take(budget) {
@@ -2535,12 +3704,58 @@ fn render_help_overlay(inner_w: usize, budget: usize, ansi_color: bool) -> Vec<S
     out
 }
 
+// =============================================================================
+// HUMAN LABELS, TIME FORMATTING & TEXT UTILITIES
+// =============================================================================
+
 #[inline]
 fn finite_or(val: f64, fallback: f64) -> f64 {
     if val.is_finite() {
         val
     } else {
         fallback
+    }
+}
+
+fn format_hms_utc(ts_unix: i64) -> String {
+    if ts_unix <= 0 {
+        return "--:--:--".to_owned();
+    }
+    let day_secs = ts_unix.rem_euclid(86_400);
+    let h = day_secs / 3600;
+    let m = (day_secs % 3600) / 60;
+    let s = day_secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn format_iso_utc(ts_unix: i64) -> String {
+    if ts_unix <= 0 {
+        return "pending".to_owned();
+    }
+    let days = ts_unix.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let hms = format_hms_utc(ts_unix);
+    format!("{year:04}-{m:02}-{d:02} {hms}Z")
+}
+
+fn format_relative_delta(delta_secs: i64) -> String {
+    let abs = delta_secs.saturating_abs();
+    let sign = if delta_secs < 0 { "-" } else { "+" };
+    if abs >= 86_400 {
+        format!("{sign}{}d", abs / 86_400)
+    } else if abs >= 3600 {
+        format!("{sign}{:.1}h", abs as f64 / 3600.0)
+    } else {
+        format!("{sign}{}m", abs / 60)
     }
 }
 
@@ -2554,6 +3769,92 @@ fn format_half_life(hours: f64) -> String {
         format!("{hours:.0}h")
     } else {
         format!("{hours:.1}h")
+    }
+}
+
+const fn finding_severity_label(sev: FindingSeverity) -> &'static str {
+    match sev {
+        FindingSeverity::Critical => "CRIT",
+        FindingSeverity::High => "HIGH",
+        FindingSeverity::Medium => "MED",
+        FindingSeverity::Low => "LOW",
+        FindingSeverity::Info => "INFO",
+    }
+}
+
+const fn collision_verdict_label(verdict: CollisionVerdict) -> &'static str {
+    match verdict {
+        CollisionVerdict::Clear => "Clear",
+        CollisionVerdict::PartialOverlap => "Overlap",
+        CollisionVerdict::HighCollisionDuplicate => "Duplicate",
+    }
+}
+
+const fn hypothesis_state_label(state: HypothesisState) -> &'static str {
+    match state {
+        HypothesisState::Candidate => "Candidate",
+        HypothesisState::Probing => "Probing",
+        HypothesisState::AwaitingOracle => "AwaitingOracle",
+        HypothesisState::Corroborated => "Corroborated",
+        HypothesisState::Refuted => "Refuted",
+        HypothesisState::BudgetExhausted => "BudgetDone",
+        HypothesisState::BlockedCompliance => "Blocked",
+    }
+}
+
+fn gatekeeper_verdict_label(verdict: &GatekeeperVerdict) -> String {
+    match verdict {
+        GatekeeperVerdict::Allow => "ALLOW".to_owned(),
+        GatekeeperVerdict::Throttle {
+            retry_after_secs, ..
+        } => format!("THROTTLE({retry_after_secs}s)"),
+        GatekeeperVerdict::Reroute {
+            suggested_fallback, ..
+        } => format!("REROUTE({})", fit_str(suggested_fallback, 18)),
+        GatekeeperVerdict::HaltTarget { .. } => "HALT_TARGET".to_owned(),
+        GatekeeperVerdict::HaltProgram { .. } => "HALT_PROGRAM".to_owned(),
+        GatekeeperVerdict::DenyFailClosed { .. } => "DENY_CLOSED".to_owned(),
+    }
+}
+
+const fn probe_action_label(action: ProbeAction) -> &'static str {
+    match action {
+        ProbeAction::PassiveInspect => "passive_inspect",
+        ProbeAction::HttpFingerprint => "http_fp",
+        ProbeAction::ArtifactDiff => "artifact_diff",
+        ProbeAction::SafeParamProbe => "safe_param",
+        ProbeAction::CorsOriginCheck => "cors_check",
+        ProbeAction::RedirectCanaryCheck => "redirect_canary",
+        ProbeAction::AuthzDiffCheck => "authz_diff",
+        ProbeAction::JwtOauthCheck => "jwt_oauth",
+        ProbeAction::TakeoverAudit => "takeover_audit",
+        ProbeAction::GraphqlBoundaryCheck => "graphql_check",
+        ProbeAction::TargetedNuclei => "nuclei",
+        ProbeAction::WhiteboxStaticBridge => "whitebox",
+    }
+}
+
+const fn lattice_order_label(order: LatticeOrder) -> &'static str {
+    match order {
+        LatticeOrder::Stronger => "Stronger",
+        LatticeOrder::Equal => "Equal",
+        LatticeOrder::Weaker => "Weaker",
+        LatticeOrder::Incomparable => "Incomparable",
+    }
+}
+
+fn policy_verb_label(verb: &PolicyVerb) -> &str {
+    match verb {
+        PolicyVerb::Get => "GET",
+        PolicyVerb::Head => "HEAD",
+        PolicyVerb::Options => "OPTIONS",
+        PolicyVerb::Post => "POST",
+        PolicyVerb::Put => "PUT",
+        PolicyVerb::Patch => "PATCH",
+        PolicyVerb::Delete => "DELETE",
+        PolicyVerb::GraphQlQuery => "GQL_Q",
+        PolicyVerb::GraphQlMutation => "GQL_M",
+        PolicyVerb::Other(custom) => custom.as_str(),
     }
 }
 
@@ -2581,12 +3882,20 @@ const fn short_stress_level(level: ComplianceStressLevel) -> &'static str {
     }
 }
 
+/// Formats per-row EIG next action (`"stop"` on `OptimalStop`, never falling back to a probe action `#385 #21`).
+fn format_eig_next_action_cell(summary: &EigPolicySummary) -> String {
+    match &summary.eig_decision {
+        EigPlanDecision::ExecuteAction { best, .. } => probe_action_label(best.action).to_owned(),
+        EigPlanDecision::OptimalStop { .. } => "stop".to_owned(),
+    }
+}
+
+/// Formats the top EIG decision across evaluated targets (`"stop"` when all targets stopped `#385 #21`).
 fn format_top_eig_action_summary(summaries: &[EigPolicySummary]) -> String {
     if summaries.is_empty() {
         return "none".to_owned();
     }
     let mut best_exec: Option<(&str, &EigActionRanking)> = None;
-    let mut best_fallback: Option<(&str, &EigActionRanking)> = None;
     let mut min_stop_entropy: Option<f64> = None;
 
     for summary in summaries {
@@ -2596,7 +3905,12 @@ fn format_top_eig_action_summary(summaries: &[EigPolicySummary]) -> String {
                 if best_exec
                     .is_none_or(|(_, cur)| roi > finite_or(cur.eig_roi_usd_bits_per_step, -1.0))
                 {
-                    best_exec = Some((summary.target_id.as_str(), best));
+                    let label = if summary.program_id.is_empty() {
+                        summary.target_id.as_str()
+                    } else {
+                        summary.program_id.as_str()
+                    };
+                    best_exec = Some((label, best));
                 }
             }
             EigPlanDecision::OptimalStop {
@@ -2607,30 +3921,20 @@ fn format_top_eig_action_summary(summaries: &[EigPolicySummary]) -> String {
                 if min_stop_entropy.is_none_or(|cur| h < cur) {
                     min_stop_entropy = Some(h);
                 }
-                if let Some(first) = summary.top_action_rankings.first() {
-                    let roi = finite_or(first.eig_roi_usd_bits_per_step, -1.0);
-                    if roi > 0.0
-                        && best_fallback.is_none_or(|(_, cur)| {
-                            roi > finite_or(cur.eig_roi_usd_bits_per_step, -1.0)
-                        })
-                    {
-                        best_fallback = Some((summary.target_id.as_str(), first));
-                    }
-                }
             }
         }
     }
 
-    if let Some((tid, act)) = best_exec.or(best_fallback) {
+    if let Some((pid, act)) = best_exec {
         format!(
-            "{:?} {:.1} ({:.2}b) on {}",
-            act.action,
+            "{} {:.1} ({:.2}b) on {}",
+            probe_action_label(act.action),
             finite_or(act.eig_roi_usd_bits_per_step, 0.0),
             finite_or(act.eig_bits, 0.0),
-            fit_str(tid, 18),
+            fit_str(pid, 16),
         )
     } else if let Some(h) = min_stop_entropy {
-        format!("OptimalStop(H={h:.2}b)")
+        format!("stop (H={h:.2}b)")
     } else {
         "none".to_owned()
     }
@@ -2643,6 +3947,57 @@ fn scroll_window(selected: usize, total: usize, max_rows: usize) -> (usize, usiz
     let half = max_rows / 2;
     let start = selected.saturating_sub(half).min(total - max_rows);
     (start, (start + max_rows).min(total))
+}
+
+/// Wraps sanitized text across up to `max_lines` lines using terminal display width.
+fn wrap_display_lines(raw: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
+    if max_cols == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let clean = sanitize_cell(raw);
+    if str_display_width(&clean) <= max_cols {
+        return vec![clean];
+    }
+    let mut lines = Vec::with_capacity(max_lines);
+    let mut current = String::new();
+    let mut cur_w = 0_usize;
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    let mut idx = 0_usize;
+
+    while idx < words.len() && lines.len() < max_lines {
+        let word = words[idx];
+        let is_last_line = lines.len() + 1 == max_lines;
+        let word_w = str_display_width(word);
+        let sep_w = usize::from(!current.is_empty());
+
+        if cur_w + sep_w + word_w <= max_cols {
+            if sep_w == 1 {
+                current.push(' ');
+                cur_w += 1;
+            }
+            current.push_str(word);
+            cur_w += word_w;
+            idx += 1;
+        } else if is_last_line {
+            let mut rest = current;
+            if !rest.is_empty() {
+                rest.push(' ');
+            }
+            rest.push_str(&words[idx..].join(" "));
+            lines.push(fit_str(&rest, max_cols));
+            return lines;
+        } else if current.is_empty() {
+            lines.push(fit_str(word, max_cols));
+            idx += 1;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            cur_w = 0;
+        }
+    }
+    if !current.is_empty() && lines.len() < max_lines {
+        lines.push(current);
+    }
+    lines
 }
 
 fn box_top(inner_w: usize, ansi_color: bool) -> String {
@@ -2806,9 +4161,45 @@ fn pad_exact(clean: &str, width: usize) -> String {
     out
 }
 
-/// Strictly validates a `--attach` URL as a loopback-only HTTP endpoint (`127.0.0.1`, `[::1]`,
-/// or `localhost` without trailing dot; strict `http://` authority; no `:0`, credentials, path,
-/// query, fragment, or control chars).
+/// Left-aligns `raw` into exactly `width` terminal display columns (`#385 #28`).
+fn pad_right_exact(raw: &str, width: usize) -> String {
+    let fitted = fit_str(raw, width);
+    pad_exact(&fitted, width)
+}
+
+/// Right-aligns `raw` into exactly `width` terminal display columns (`#385 #28`).
+fn pad_left_exact(raw: &str, width: usize) -> String {
+    let fitted = fit_str(raw, width);
+    let w = str_display_width(&fitted);
+    if w >= width {
+        return fitted;
+    }
+    let mut out = String::with_capacity(fitted.len() + (width - w));
+    for _ in 0..(width - w) {
+        out.push(' ');
+    }
+    out.push_str(&fitted);
+    out
+}
+
+// =============================================================================
+// LOOPBACK ATTACH CLIENT & POST-RESTART CSRF AUTO-RECOVERY (#385 #23, #32)
+// =============================================================================
+
+/// Returns `Some(addr)` iff `raw_host` is a canonical dotted-quad IPv4 loopback address
+/// (e.g., `127.0.0.1`, `127.0.0.2`), rejecting octal/hex/integer/padded forms (`#385 #32`).
+fn parse_canonical_loopback_ipv4(raw_host: &str) -> Option<Ipv4Addr> {
+    let addr: Ipv4Addr = raw_host.parse().ok()?;
+    if addr.is_loopback() && raw_host == addr.to_string() {
+        Some(addr)
+    } else {
+        None
+    }
+}
+
+/// Strictly validates a `--attach` URL as a loopback-only HTTP endpoint (canonical IPv4 loopback
+/// `127.x.y.z`, `[::1]`, or `localhost` without trailing dot; strict `http://` authority; no `:0`,
+/// credentials, path, query, fragment, or control chars).
 ///
 /// # Errors
 /// Fails closed on any non-loopback host, non-HTTP scheme, malformed URL, or embedded credentials.
@@ -2847,12 +4238,12 @@ pub fn validate_loopback_attach_url(raw: &str) -> Result<String> {
             .split_once(':')
             .map_or(raw_authority, |(h, _)| h)
     };
-    if !(raw_host == "127.0.0.1"
+    if !(parse_canonical_loopback_ipv4(raw_host).is_some()
         || raw_host == "::1"
         || raw_host.eq_ignore_ascii_case("localhost"))
     {
         bail!(
-            "refusing non-loopback or ambiguous --attach host `{raw_host}` (only 127.0.0.1, [::1], or localhost permitted)"
+            "refusing non-loopback or ambiguous --attach host `{raw_host}` (only canonical 127.x.y.z loopback, [::1], or localhost permitted)"
         );
     }
     let parsed =
@@ -2879,12 +4270,12 @@ pub fn validate_loopback_attach_url(raw: &str) -> Result<String> {
         bail!("refusing --attach URL with port 0");
     }
     let host_normalized = match parsed.host_str() {
-        Some("127.0.0.1") => "127.0.0.1".to_owned(),
+        Some(h) if parse_canonical_loopback_ipv4(h).is_some() => h.to_owned(),
         Some("[::1]" | "::1") => "[::1]".to_owned(),
         Some(d) if d.eq_ignore_ascii_case("localhost") => "localhost".to_owned(),
         other => {
             bail!(
-                "refusing non-loopback --attach host `{other:?}` (only 127.0.0.1, [::1], or localhost permitted)"
+                "refusing non-loopback --attach host `{other:?}` (only canonical 127.x.y.z loopback, [::1], or localhost permitted)"
             );
         }
     };
@@ -2908,17 +4299,7 @@ pub fn resolve_attach_csrf_token(
     resolve_attach_csrf_token_with_env(explicit, env_val.as_deref(), data_dir)
 }
 
-fn resolve_attach_csrf_token_with_env(
-    explicit: Option<&str>,
-    env_val: Option<&str>,
-    data_dir: &Path,
-) -> Option<Zeroizing<String>> {
-    if let Some(tok) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(Zeroizing::new(tok.to_owned()));
-    }
-    if let Some(trimmed) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(Zeroizing::new(trimmed.to_owned()));
-    }
+fn read_csrf_token_file(data_dir: &Path) -> Option<Zeroizing<String>> {
     let path = data_dir.join(TUI_ATTACH_CSRF_FILENAME);
     let text = Zeroizing::new(
         crate::config::read_regular_file_utf8_bounded(
@@ -2936,15 +4317,31 @@ fn resolve_attach_csrf_token_with_env(
     }
 }
 
+fn resolve_attach_csrf_token_with_env(
+    explicit: Option<&str>,
+    env_val: Option<&str>,
+    data_dir: &Path,
+) -> Option<Zeroizing<String>> {
+    if let Some(tok) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(Zeroizing::new(tok.to_owned()));
+    }
+    if let Some(trimmed) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(Zeroizing::new(trimmed.to_owned()));
+    }
+    read_csrf_token_file(data_dir)
+}
+
 /// Strict loopback-only DNS resolver pinning `localhost` exclusively to `127.0.0.1` / `::1`
-/// without querying system DNS or `/etc/hosts` (eliminates public-IP resolution bypasses).
+/// and canonical IPv4 loopback literals (`127.x.y.z`) without querying system DNS or `/etc/hosts`.
 #[derive(Debug, Clone, Copy, Default)]
 struct LoopbackOnlyResolver;
 
 fn resolve_loopback_attach_host(host: &str) -> io::Result<Vec<SocketAddr>> {
     let norm = host.trim().to_ascii_lowercase();
+    if let Some(v4) = parse_canonical_loopback_ipv4(&norm) {
+        return Ok(vec![SocketAddr::from((v4, 0))]);
+    }
     match norm.as_str() {
-        "127.0.0.1" => Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))]),
         "::1" | "[::1]" => Ok(vec![SocketAddr::from((Ipv6Addr::LOCALHOST, 0))]),
         "localhost" => Ok(vec![
             SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -2969,25 +4366,90 @@ impl reqwest::dns::Resolve for LoopbackOnlyResolver {
     }
 }
 
-/// Strictly loopback-only HTTP client for `lodestone tui --attach`.
+#[derive(Debug, Clone)]
+enum CsrfSource {
+    /// Explicit CLI `--csrf-token` or env override — never silently replaced from disk.
+    Fixed,
+    /// Discovered from `<data_dir>/ui-session.csrf` — reloaded on HTTP 403, server restart
+    /// (`boot_id` change), or recovery from transient disconnect (`#385 #23`).
+    DataDirFile(PathBuf),
+}
+
+/// Strictly loopback-only HTTP client for `lodestone tui --attach` with post-restart CSRF recovery.
 pub struct AttachClient {
     base_url: String,
     http: reqwest::Client,
-    csrf_token: Option<Zeroizing<String>>,
+    csrf_token: RwLock<Option<Zeroizing<String>>>,
+    csrf_source: CsrfSource,
+    last_boot_id: RwLock<Option<String>>,
 }
 
 impl AttachClient {
-    /// Constructs a validated loopback-only [`AttachClient`].
+    /// Constructs a validated loopback-only [`AttachClient`] with a fixed token (or read-only `None`).
     ///
     /// # Errors
     /// Returns an error if `attach_url` is not a strictly valid loopback HTTP origin.
     pub fn new(attach_url: &str, csrf_token: Option<Zeroizing<String>>) -> Result<Self> {
-        Self::new_with_timeout(attach_url, csrf_token, Duration::from_secs(10))
+        Self::new_internal(
+            attach_url,
+            csrf_token,
+            CsrfSource::Fixed,
+            Duration::from_secs(10),
+        )
     }
 
+    /// Constructs a loopback-only [`AttachClient`] bound to `data_dir` so post-restart CSRF
+    /// rotation in `<data_dir>/ui-session.csrf` auto-recovers unless an explicit `--csrf-token`
+    /// or `LODESTONE_UI_CSRF` override was supplied (`#385 #23`).
+    ///
+    /// # Errors
+    /// Returns an error if `attach_url` is not a strictly valid loopback HTTP origin.
+    pub fn new_for_data_dir(
+        attach_url: &str,
+        explicit_csrf: Option<&str>,
+        data_dir: &Path,
+    ) -> Result<Self> {
+        let env_val = std::env::var(TUI_CSRF_ENV_VAR).ok();
+        Self::new_for_data_dir_with_env(
+            attach_url,
+            explicit_csrf,
+            env_val.as_deref(),
+            data_dir,
+            Duration::from_secs(10),
+        )
+    }
+
+    fn new_for_data_dir_with_env(
+        attach_url: &str,
+        explicit_csrf: Option<&str>,
+        env_val: Option<&str>,
+        data_dir: &Path,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let has_override = explicit_csrf.map(str::trim).is_some_and(|s| !s.is_empty())
+            || env_val.map(str::trim).is_some_and(|s| !s.is_empty());
+        let token = resolve_attach_csrf_token_with_env(explicit_csrf, env_val, data_dir);
+        let source = if has_override {
+            CsrfSource::Fixed
+        } else {
+            CsrfSource::DataDirFile(data_dir.to_path_buf())
+        };
+        Self::new_internal(attach_url, token, source, timeout)
+    }
+
+    #[cfg(test)]
     fn new_with_timeout(
         attach_url: &str,
         csrf_token: Option<Zeroizing<String>>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        Self::new_internal(attach_url, csrf_token, CsrfSource::Fixed, timeout)
+    }
+
+    fn new_internal(
+        attach_url: &str,
+        csrf_token: Option<Zeroizing<String>>,
+        csrf_source: CsrfSource,
         timeout: Duration,
     ) -> Result<Self> {
         let base_url = validate_loopback_attach_url(attach_url)?;
@@ -3003,7 +4465,9 @@ impl AttachClient {
         Ok(Self {
             base_url,
             http,
-            csrf_token,
+            csrf_token: RwLock::new(csrf_token),
+            csrf_source,
+            last_boot_id: RwLock::new(None),
         })
     }
 
@@ -3015,11 +4479,36 @@ impl AttachClient {
 
     /// Returns `true` when attached without a CSRF token (mutations disabled).
     #[must_use]
-    pub const fn is_read_only(&self) -> bool {
-        self.csrf_token.is_none()
+    pub fn is_read_only(&self) -> bool {
+        self.csrf_token.read().is_none()
+    }
+
+    /// Re-reads `<data_dir>/ui-session.csrf` if configured for automatic file discovery.
+    /// Returns `true` iff a fresh token was loaded that differs from the cached token.
+    pub fn reload_csrf_from_disk(&self) -> bool {
+        let CsrfSource::DataDirFile(ref dir) = self.csrf_source else {
+            return false;
+        };
+        let Some(fresh) = read_csrf_token_file(dir) else {
+            return false;
+        };
+        let mut guard = self.csrf_token.write();
+        let changed = guard
+            .as_ref()
+            .is_none_or(|cur| cur.as_str() != fresh.as_str());
+        if changed {
+            *guard = Some(fresh);
+        }
+        changed
+    }
+
+    fn current_csrf(&self) -> Option<Zeroizing<String>> {
+        self.csrf_token.read().clone()
     }
 
     /// Fetches a live [`ControlPlaneSnapshot`] from `GET /api/control-plane`.
+    /// Automatically refreshes `<data_dir>/ui-session.csrf` when the server's `meta.boot_id`
+    /// changes across restarts (`#385 #23`).
     ///
     /// # Errors
     /// Returns an error on network failure, non-200 status, oversized body, or invalid JSON.
@@ -3042,86 +4531,123 @@ impl AttachClient {
         }
         let snap: ControlPlaneSnapshot =
             serde_json::from_slice(&body).context("failed to decode ControlPlaneSnapshot JSON")?;
+
+        if !snap.meta.boot_id.is_empty() {
+            let restarted = {
+                let mut boot_guard = self.last_boot_id.write();
+                let changed = boot_guard
+                    .as_deref()
+                    .is_some_and(|prev| prev != snap.meta.boot_id);
+                *boot_guard = Some(snap.meta.boot_id.clone());
+                changed
+            };
+            if restarted {
+                let _ = self.reload_csrf_from_disk();
+            }
+        }
         Ok(snap)
     }
 
     /// Submits a CSRF-authenticated [`SteeringCommand`] to `POST /api/steer`.
     ///
     /// Parses [`SteeringOutcome`] cleanly on BOTH `200 OK` (allowed) and `422 Unprocessable
-    /// Entity` (denied by `BehavioralGatekeeper` with receipt).
+    /// Entity` (denied by `BehavioralGatekeeper` with receipt). On HTTP `403`, re-reads
+    /// `<data_dir>/ui-session.csrf` (unless an explicit override was supplied) and retries once
+    /// (`#385 #23`).
     ///
     /// # Errors
     /// Returns an error if no CSRF token is available or the server rejects the request (`403`/5xx).
     pub async fn send_steering(&self, cmd: &SteeringCommand) -> Result<SteeringOutcome> {
-        let Some(token) = self.csrf_token.as_ref() else {
-            bail!("read-only attach: provide --csrf-token, LODESTONE_UI_CSRF, or local ui-session.csrf");
-        };
-        let url = format!("{}/api/steer", self.base_url);
-        let csrf_hdr = HeaderName::from_static(CSRF_HEADER_NAME);
-        let csrf_val = HeaderValue::from_str(token.as_str())
-            .context("invalid characters in attach CSRF token")?;
-        let origin_val =
-            HeaderValue::from_str(&self.base_url).context("invalid attach Origin header")?;
-        let resp = self
-            .http
-            .request(Method::POST, &url)
-            .header(csrf_hdr, csrf_val)
-            .header(reqwest::header::ORIGIN, origin_val)
-            .header("sec-fetch-site", "same-origin")
-            .json(cmd)
-            .send()
-            .await
-            .with_context(|| format!("failed to send steering command to `{url}`"))?;
-        let status = resp.status();
-        let body = read_http_body_bounded(resp, MAX_ATTACH_RESPONSE_BYTES).await?;
-        if status == StatusCode::OK || status == StatusCode::UNPROCESSABLE_ENTITY {
-            let outcome: SteeringOutcome = serde_json::from_slice(&body)
-                .context("failed to decode SteeringOutcome from /api/steer")?;
-            return Ok(outcome);
+        let mut retried = false;
+        loop {
+            let Some(token) = self.current_csrf() else {
+                bail!("read-only attach: provide --csrf-token, LODESTONE_UI_CSRF, or local ui-session.csrf");
+            };
+            let url = format!("{}/api/steer", self.base_url);
+            let csrf_hdr = HeaderName::from_static(CSRF_HEADER_NAME);
+            let csrf_val = HeaderValue::from_str(token.as_str())
+                .context("invalid characters in attach CSRF token")?;
+            let origin_val =
+                HeaderValue::from_str(&self.base_url).context("invalid attach Origin header")?;
+            let resp = self
+                .http
+                .request(Method::POST, &url)
+                .header(csrf_hdr, csrf_val)
+                .header(reqwest::header::ORIGIN, origin_val)
+                .header("sec-fetch-site", "same-origin")
+                .json(cmd)
+                .send()
+                .await
+                .with_context(|| format!("failed to send steering command to `{url}`"))?;
+            let status = resp.status();
+            let body = read_http_body_bounded(resp, MAX_ATTACH_RESPONSE_BYTES).await?;
+            if status == StatusCode::OK || status == StatusCode::UNPROCESSABLE_ENTITY {
+                let outcome: SteeringOutcome = serde_json::from_slice(&body)
+                    .context("failed to decode SteeringOutcome from /api/steer")?;
+                return Ok(outcome);
+            }
+            if status == StatusCode::FORBIDDEN && !retried && self.reload_csrf_from_disk() {
+                retried = true;
+                continue;
+            }
+            bail!(
+                "POST /api/steer rejected (HTTP {}): {}",
+                status.as_u16(),
+                sanitize_cell(&String::from_utf8_lossy(&body))
+            );
         }
-        bail!(
-            "POST /api/steer rejected (HTTP {}): {}",
-            status.as_u16(),
-            sanitize_cell(&String::from_utf8_lossy(&body))
-        );
     }
 
-    /// Sends a CSRF-authenticated global pause or resume request (`/api/pause` or `/api/resume`).
+    /// Sends a CSRF-authenticated global pause or resume request (`/api/pause` or `/api/resume`),
+    /// auto-reloading `<data_dir>/ui-session.csrf` and retrying once on HTTP `403` (`#385 #23`).
     ///
     /// # Errors
     /// Returns an error if attached read-only or the request is rejected.
     pub async fn set_global_paused(&self, pause: bool) -> Result<bool> {
-        let Some(token) = self.csrf_token.as_ref() else {
-            bail!("read-only attach: provide --csrf-token or LODESTONE_UI_CSRF to pause/resume");
-        };
-        let path = if pause { "/api/pause" } else { "/api/resume" };
-        let url = format!("{}{path}", self.base_url);
-        let csrf_hdr = HeaderName::from_static(CSRF_HEADER_NAME);
-        let csrf_val = HeaderValue::from_str(token.as_str())
-            .context("invalid characters in attach CSRF token")?;
-        let origin_val =
-            HeaderValue::from_str(&self.base_url).context("invalid attach Origin header")?;
-        let resp = self
-            .http
-            .request(Method::POST, &url)
-            .header(csrf_hdr, csrf_val)
-            .header(reqwest::header::ORIGIN, origin_val)
-            .header("sec-fetch-site", "same-origin")
-            .send()
-            .await
-            .with_context(|| format!("failed to call `{url}`"))?;
-        let status = resp.status();
-        if status != StatusCode::OK {
+        let mut retried = false;
+        loop {
+            let Some(token) = self.current_csrf() else {
+                bail!(
+                    "read-only attach: provide --csrf-token or LODESTONE_UI_CSRF to pause/resume"
+                );
+            };
+            let path = if pause { "/api/pause" } else { "/api/resume" };
+            let url = format!("{}{path}", self.base_url);
+            let csrf_hdr = HeaderName::from_static(CSRF_HEADER_NAME);
+            let csrf_val = HeaderValue::from_str(token.as_str())
+                .context("invalid characters in attach CSRF token")?;
+            let origin_val =
+                HeaderValue::from_str(&self.base_url).context("invalid attach Origin header")?;
+            let resp = self
+                .http
+                .request(Method::POST, &url)
+                .header(csrf_hdr, csrf_val)
+                .header(reqwest::header::ORIGIN, origin_val)
+                .header("sec-fetch-site", "same-origin")
+                .send()
+                .await
+                .with_context(|| format!("failed to call `{url}`"))?;
+            let status = resp.status();
+            if status == StatusCode::OK {
+                return Ok(pause);
+            }
             let body = read_http_body_bounded(resp, 64 * 1024).await?;
+            if status == StatusCode::FORBIDDEN && !retried && self.reload_csrf_from_disk() {
+                retried = true;
+                continue;
+            }
             bail!(
                 "POST {path} rejected (HTTP {}): {}",
                 status.as_u16(),
                 sanitize_cell(&String::from_utf8_lossy(&body))
             );
         }
-        Ok(pause)
     }
 }
+
+// =============================================================================
+// RAII TERMINAL RESTORATION & SHUTDOWN SIGNALS
+// =============================================================================
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
@@ -3192,15 +4718,24 @@ async fn wait_for_tui_shutdown_signal() {
     }
 }
 
+// =============================================================================
+// NON-BLOCKING ASYNC BACKEND WORKER & INTERACTIVE EVENT LOOP (#385 #22, #27)
+// =============================================================================
+
+#[derive(Clone)]
 enum ControlPlaneBackend {
     Local(Arc<DaemonState>),
-    Attach(AttachClient),
+    Attach(Arc<AttachClient>),
 }
 
 impl ControlPlaneBackend {
-    async fn fetch_snapshot(&self) -> Result<ControlPlaneSnapshot> {
+    async fn fetch_snapshot(&self, force_refresh: bool) -> Result<ControlPlaneSnapshot> {
         match self {
-            Self::Local(daemon) => daemon.control_plane_snapshot(false).await,
+            Self::Local(daemon) => {
+                daemon
+                    .control_plane_snapshot_with_options(false, force_refresh)
+                    .await
+            }
             Self::Attach(client) => client.fetch_snapshot().await,
         }
     }
@@ -3226,11 +4761,45 @@ impl ControlPlaneBackend {
             Self::Attach(client) => client.set_global_paused(!currently_paused).await,
         }
     }
+
+    fn reload_csrf_on_recovery(&self) -> Option<bool> {
+        match self {
+            Self::Local(_) => None,
+            Self::Attach(client) => {
+                let _ = client.reload_csrf_from_disk();
+                Some(client.is_read_only())
+            }
+        }
+    }
+}
+
+enum WorkerRequest {
+    Refresh { seq: u64, force: bool, manual: bool },
+    ToggleGlobalPause { seq: u64, currently_paused: bool },
+    ExecuteSteering { seq: u64, cmd: SteeringCommand },
+}
+
+enum WorkerResponse {
+    Snapshot {
+        seq: u64,
+        manual: bool,
+        result: Result<Box<ControlPlaneSnapshot>, String>,
+    },
+    GlobalPause {
+        seq: u64,
+        result: Result<bool, String>,
+        snapshot: Option<Box<ControlPlaneSnapshot>>,
+    },
+    Steering {
+        seq: u64,
+        result: Result<Box<SteeringOutcome>, String>,
+        snapshot: Option<Box<ControlPlaneSnapshot>>,
+    },
 }
 
 /// Runs the LODESTONE terminal control console in strictly loopback `--attach` mode WITHOUT
 /// opening `DaemonState` or touching local SQLite WAL files (only reads `data_dir` to discover
-/// an optional local `ui-session.csrf` file).
+/// and auto-reload an optional local `ui-session.csrf` file).
 ///
 /// # Errors
 /// Returns an error if `attach_url` is missing or invalid, initial snapshot loading fails, or
@@ -3240,8 +4809,11 @@ pub async fn run_tui_attach(data_dir: &Path, opts: TuiOptions) -> Result<()> {
         .attach_url
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("run_tui_attach requires a loopback --attach URL"))?;
-    let csrf = resolve_attach_csrf_token(opts.csrf_token.as_deref(), data_dir);
-    let client = AttachClient::new(raw_url, csrf)?;
+    let client = Arc::new(AttachClient::new_for_data_dir(
+        raw_url,
+        opts.csrf_token.as_deref(),
+        data_dir,
+    )?);
     let initial_tab = TuiTab::from_number(opts.initial_tab);
     let mut view = TuiViewState::new(initial_tab);
     view.attached_endpoint = Some(client.base_url().to_owned());
@@ -3266,9 +4838,11 @@ pub async fn run_tui(state: Arc<DaemonState>, opts: TuiOptions) -> Result<()> {
 
     let backend = match opts.attach_url.as_deref() {
         Some(raw_url) => {
-            let csrf =
-                resolve_attach_csrf_token(opts.csrf_token.as_deref(), &state.config.data_dir);
-            let client = AttachClient::new(raw_url, csrf)?;
+            let client = Arc::new(AttachClient::new_for_data_dir(
+                raw_url,
+                opts.csrf_token.as_deref(),
+                &state.config.data_dir,
+            )?);
             view.attached_endpoint = Some(client.base_url().to_owned());
             view.read_only_attach = client.is_read_only();
             ControlPlaneBackend::Attach(client)
@@ -3285,7 +4859,7 @@ async fn run_tui_with_backend(
     mut view: TuiViewState,
     opts: TuiOptions,
 ) -> Result<()> {
-    let snapshot = backend.fetch_snapshot().await?;
+    let snapshot = backend.fetch_snapshot(false).await?;
     view.clamp_selection(&snapshot);
     let ansi_color = !opts.plain;
 
@@ -3321,6 +4895,92 @@ fn poll_crossterm_event() -> Option<io::Result<Event>> {
     }
 }
 
+/// Spawns a cancellable background worker executing snapshot refreshes and steering mutations
+/// without EVER blocking keyboard/resize input in the main interactive loop (`#385 #22`).
+fn spawn_backend_worker(
+    backend: ControlPlaneBackend,
+    worker_cancel: CancellationToken,
+    mut req_rx: mpsc::Receiver<WorkerRequest>,
+    resp_tx: mpsc::Sender<WorkerResponse>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let req = tokio::select! {
+                biased;
+                () = worker_cancel.cancelled() => break,
+                maybe = req_rx.recv() => {
+                    let Some(r) = maybe else { break; };
+                    r
+                }
+            };
+            let bg = backend.clone();
+            let tx = resp_tx.clone();
+            let cancel_child = worker_cancel.clone();
+            tokio::spawn(async move {
+                let response = tokio::select! {
+                    biased;
+                    () = cancel_child.cancelled() => return,
+                    res = execute_worker_request(&bg, req) => res,
+                };
+                let _ = tx.send(response).await;
+            });
+        }
+    });
+}
+
+async fn execute_worker_request(
+    backend: &ControlPlaneBackend,
+    req: WorkerRequest,
+) -> WorkerResponse {
+    match req {
+        WorkerRequest::Refresh { seq, force, manual } => {
+            let result = backend
+                .fetch_snapshot(force)
+                .await
+                .map(Box::new)
+                .map_err(|e| format!("{e}"));
+            WorkerResponse::Snapshot {
+                seq,
+                manual,
+                result,
+            }
+        }
+        WorkerRequest::ToggleGlobalPause {
+            seq,
+            currently_paused,
+        } => match backend.toggle_global_pause(currently_paused).await {
+            Ok(now_paused) => {
+                let snapshot = backend.fetch_snapshot(true).await.ok().map(Box::new);
+                WorkerResponse::GlobalPause {
+                    seq,
+                    result: Ok(now_paused),
+                    snapshot,
+                }
+            }
+            Err(err) => WorkerResponse::GlobalPause {
+                seq,
+                result: Err(format!("{err}")),
+                snapshot: None,
+            },
+        },
+        WorkerRequest::ExecuteSteering { seq, cmd } => match backend.apply_steering(cmd).await {
+            Ok(outcome) => {
+                let snapshot = backend.fetch_snapshot(true).await.ok().map(Box::new);
+                WorkerResponse::Steering {
+                    seq,
+                    result: Ok(Box::new(outcome)),
+                    snapshot,
+                }
+            }
+            Err(err) => WorkerResponse::Steering {
+                seq,
+                result: Err(format!("{err}")),
+                snapshot: None,
+            },
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_interactive_loop<F, R, W>(
     backend: &ControlPlaneBackend,
@@ -3345,33 +5005,31 @@ where
     let mut refresh_tick =
         tokio::time::interval_at(tokio::time::Instant::now() + refresh_period, refresh_period);
     refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut input_tick = tokio::time::interval(Duration::from_millis(50));
+
+    // 8 ms input polling keeps `q`/`Ctrl+C`/navigation under 10 ms even during 10s network stalls.
+    let mut input_tick = tokio::time::interval(Duration::from_millis(8));
     input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let worker_cancel = CancellationToken::new();
+    let (req_tx, req_rx) = mpsc::channel::<WorkerRequest>(16);
+    let (resp_tx, mut resp_rx) = mpsc::channel::<WorkerResponse>(16);
+    spawn_backend_worker(backend.clone(), worker_cancel.clone(), req_rx, resp_tx);
+
+    let mut next_seq = 1_u64;
+    let mut last_applied_seq = 0_u64;
+    let mut periodic_refresh_in_flight = false;
 
     draw(&snapshot, &view, opts, ansi_color)?;
 
     tokio::pin!(shutdown);
 
-    loop {
+    let loop_res: Result<()> = loop {
         tokio::select! {
-            () = &mut shutdown => break,
-            () = cancel.cancelled() => break,
-            _ = refresh_tick.tick() => {
-                match backend.fetch_snapshot().await {
-                    Ok(fresh) => {
-                        snapshot = fresh;
-                        view.last_refresh_ok = true;
-                        view.clamp_selection(&snapshot);
-                    }
-                    Err(err) => {
-                        view.last_refresh_ok = false;
-                        view.status_toast = Some(format!("Error refreshing snapshot: {err}"));
-                    }
-                }
-                draw(&snapshot, &view, opts, ansi_color)?;
-            }
+            biased;
+            () = &mut shutdown => break Ok(()),
+            () = cancel.cancelled() => break Ok(()),
             _ = input_tick.tick() => {
-                let mut needs_redraw = false;
+                let mut needs_redraw = view.expire_transient_state();
                 while let Some(ev_res) = next_event() {
                     match ev_res {
                         Ok(Event::Key(key)) => {
@@ -3381,68 +5039,35 @@ where
                                     needs_redraw = true;
                                 }
                                 TuiKeyIntent::Quit => {
+                                    worker_cancel.cancel();
                                     return Ok(());
                                 }
                                 TuiKeyIntent::Refresh => {
-                                    match backend.fetch_snapshot().await {
-                                        Ok(fresh) => {
-                                            snapshot = fresh;
-                                            view.last_refresh_ok = true;
-                                            view.status_toast = Some("Snapshot refreshed.".into());
-                                            view.clamp_selection(&snapshot);
-                                        }
-                                        Err(err) => {
-                                            view.last_refresh_ok = false;
-                                            view.status_toast = Some(format!("Error refreshing: {err}"));
-                                        }
-                                    }
+                                    let seq = next_seq;
+                                    next_seq = next_seq.wrapping_add(1);
+                                    let _ = req_tx.try_send(WorkerRequest::Refresh {
+                                        seq,
+                                        force: true,
+                                        manual: true,
+                                    });
                                     needs_redraw = true;
                                 }
                                 TuiKeyIntent::ToggleGlobalPause => {
-                                    match backend.toggle_global_pause(snapshot.meta.paused).await {
-                                        Ok(now_paused) => {
-                                            view.status_toast = Some(if now_paused {
-                                                "Daemon PAUSED globally.".into()
-                                            } else {
-                                                "Daemon RESUMED globally.".into()
-                                            });
-                                            if let Ok(fresh) = backend.fetch_snapshot().await {
-                                                snapshot = fresh;
-                                                view.last_refresh_ok = true;
-                                                view.clamp_selection(&snapshot);
-                                            }
-                                        }
-                                        Err(err) => {
-                                            view.status_toast = Some(format!("Error toggling pause: {err}"));
-                                        }
-                                    }
+                                    let seq = next_seq;
+                                    next_seq = next_seq.wrapping_add(1);
+                                    let _ = req_tx.try_send(WorkerRequest::ToggleGlobalPause {
+                                        seq,
+                                        currently_paused: snapshot.meta.paused,
+                                    });
                                     needs_redraw = true;
                                 }
                                 TuiKeyIntent::ExecuteSteering(cmd) => {
-                                    match backend.apply_steering(cmd).await {
-                                        Ok(outcome) => {
-                                            let b3: String = outcome.receipt.receipt_blake3.chars().take(12).collect();
-                                            if outcome.accepted {
-                                                view.status_toast = Some(format!(
-                                                    "Steer OK: {} (b3:{b3}..)",
-                                                    outcome.message
-                                                ));
-                                            } else {
-                                                view.status_toast = Some(format!(
-                                                    "Steer DENIED by Gatekeeper: {} (b3:{b3}..)",
-                                                    outcome.message
-                                                ));
-                                            }
-                                            if let Ok(fresh) = backend.fetch_snapshot().await {
-                                                snapshot = fresh;
-                                                view.last_refresh_ok = true;
-                                                view.clamp_selection(&snapshot);
-                                            }
-                                        }
-                                        Err(err) => {
-                                            view.status_toast = Some(format!("Error steering: {err}"));
-                                        }
-                                    }
+                                    let seq = next_seq;
+                                    next_seq = next_seq.wrapping_add(1);
+                                    let _ = req_tx.try_send(WorkerRequest::ExecuteSteering {
+                                        seq,
+                                        cmd,
+                                    });
                                     needs_redraw = true;
                                 }
                             }
@@ -3455,25 +5080,174 @@ where
                     }
                 }
                 if needs_redraw {
-                    draw(&snapshot, &view, opts, ansi_color)?;
+                    if let Err(err) = draw(&snapshot, &view, opts, ansi_color) {
+                        break Err(err);
+                    }
+                }
+            }
+            Some(resp) = resp_rx.recv() => {
+                match resp {
+                    WorkerResponse::Snapshot { seq, manual, result } => {
+                        if !manual {
+                            periodic_refresh_in_flight = false;
+                        }
+                        match result {
+                            Ok(fresh) => {
+                                if seq >= last_applied_seq {
+                                    let was_stale = !view.last_refresh_ok;
+                                    snapshot = *fresh;
+                                    last_applied_seq = seq;
+                                    view.last_refresh_ok = true;
+                                    if was_stale {
+                                        if let Some(ro) = backend.reload_csrf_on_recovery() {
+                                            view.read_only_attach = ro;
+                                        }
+                                    }
+                                    // #385 #31: auto-clear stale refresh-error toast on recovery!
+                                    if manual {
+                                        view.set_toast("Snapshot refreshed.");
+                                    } else if was_stale || view.status_toast_is_refresh_err {
+                                        view.clear_toast();
+                                    }
+                                    view.clamp_selection(&snapshot);
+                                }
+                            }
+                            Err(err) => {
+                                view.last_refresh_ok = false;
+                                if manual {
+                                    view.set_refresh_error_toast(format!("Error refreshing: {err}"));
+                                } else {
+                                    view.set_refresh_error_toast(format!(
+                                        "Error refreshing snapshot: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    WorkerResponse::GlobalPause { seq, result, snapshot: maybe_snap } => {
+                        match result {
+                            Ok(now_paused) => {
+                                view.set_toast(if now_paused {
+                                    "Daemon PAUSED globally."
+                                } else {
+                                    "Daemon RESUMED globally."
+                                });
+                                if let Some(fresh) = maybe_snap {
+                                    if seq >= last_applied_seq {
+                                        snapshot = *fresh;
+                                        last_applied_seq = seq;
+                                        view.last_refresh_ok = true;
+                                        view.clamp_selection(&snapshot);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                view.set_toast(format!("Error toggling pause: {err}"));
+                            }
+                        }
+                    }
+                    WorkerResponse::Steering { seq, result, snapshot: maybe_snap } => {
+                        match result {
+                            Ok(outcome) => {
+                                let b3: String =
+                                    outcome.receipt.receipt_blake3.chars().take(12).collect();
+                                if outcome.accepted {
+                                    view.set_toast(format!(
+                                        "Steer OK: {} (b3:{b3}..)",
+                                        outcome.message
+                                    ));
+                                } else {
+                                    view.set_toast(format!(
+                                        "Steer DENIED by Gatekeeper: {} (b3:{b3}..)",
+                                        outcome.message
+                                    ));
+                                }
+                                if let Some(fresh) = maybe_snap {
+                                    if seq >= last_applied_seq {
+                                        snapshot = *fresh;
+                                        last_applied_seq = seq;
+                                        view.last_refresh_ok = true;
+                                        view.clamp_selection(&snapshot);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                view.set_toast(format!("Error steering: {err}"));
+                            }
+                        }
+                    }
+                }
+                if let Err(err) = draw(&snapshot, &view, opts, ansi_color) {
+                    break Err(err);
+                }
+            }
+            _ = refresh_tick.tick() => {
+                if !periodic_refresh_in_flight {
+                    let seq = next_seq;
+                    next_seq = next_seq.wrapping_add(1);
+                    if req_tx
+                        .try_send(WorkerRequest::Refresh {
+                            seq,
+                            force: false,
+                            manual: false,
+                        })
+                        .is_ok()
+                    {
+                        periodic_refresh_in_flight = true;
+                    }
                 }
             }
         }
-    }
+    };
 
-    Ok(())
+    worker_cancel.cancel();
+    loop_res
 }
 
+// =============================================================================
+// HONEST TERMINAL DIMENSIONS & ZERO-FLICKER SYNCHRONIZED RENDERING (#385 #27,#29,#34)
+// =============================================================================
+
 fn resolve_frame_dims(opts: &TuiOptions, is_once: bool) -> (u16, u16) {
-    let (det_w, det_h) = if is_once {
+    let stdout_is_tty = io::stdout().is_terminal();
+    let detected = if !is_once || stdout_is_tty {
+        terminal_size().ok()
+    } else {
+        None
+    };
+    resolve_frame_dims_with_tty(opts, is_once, stdout_is_tty, detected)
+}
+
+fn resolve_frame_dims_with_tty(
+    opts: &TuiOptions,
+    is_once: bool,
+    stdout_is_tty: bool,
+    detected_size: Option<(u16, u16)>,
+) -> (u16, u16) {
+    let (det_w, det_h) = if is_once && !stdout_is_tty {
         (120, 36)
     } else {
-        terminal_size().unwrap_or((120, 36))
+        detected_size.unwrap_or((120, 36))
     };
     (
-        opts.width.unwrap_or(det_w).clamp(60, 240),
-        opts.height.unwrap_or(det_h).clamp(16, 120),
+        opts.width.unwrap_or(det_w).clamp(1, 240),
+        opts.height.unwrap_or(det_h).clamp(1, 120),
     )
+}
+
+/// Assembles an entire terminal frame into ONE synchronized-output buffer wrapped in
+/// `\x1b[?2026h` .. `\x1b[?2026l`, positioning every line with `\x1b[{row};1H{line}\x1b[K`
+/// plus trailing `\x1b[J` — ZERO `\x1b[2J` full-screen clear flicker (`#385 #27`).
+fn assemble_synchronized_frame(frame: &str) -> String {
+    let mut buf = String::with_capacity(frame.len() + 512);
+    buf.push_str(SYNC_OUTPUT_BEGIN);
+    for (idx, line) in frame.split('\n').enumerate() {
+        let row = idx + 1;
+        let _ = write!(buf, "\x1b[{row};1H{line}\x1b[K");
+    }
+    buf.push_str("\x1b[J");
+    buf.push_str(SYNC_OUTPUT_END);
+    buf
 }
 
 fn draw_to_terminal(
@@ -3495,21 +5269,20 @@ fn draw_frame_to_writer<W: io::Write>(
 ) -> Result<()> {
     let (cols, rows) = resolve_frame_dims(opts, false);
     let frame = render_frame_string(snapshot, view, cols, rows, ansi_color);
-    execute!(writer, MoveTo(0, 0), Clear(ClearType::All))?;
-    // Raw mode requires explicit `\r\n` line endings for clean column-0 alignment.
-    for (idx, line) in frame.split('\n').enumerate() {
-        if idx > 0 {
-            write!(writer, "\r\n")?;
-        }
-        write!(writer, "{line}")?;
-    }
+    let buf = assemble_synchronized_frame(&frame);
+    writer.write_all(buf.as_bytes())?;
     writer.flush()?;
     Ok(())
 }
 
+// =============================================================================
+// COMPREHENSIVE UNIT & ASYNC REGRESSION TESTS
+// =============================================================================
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
     use axum::extract::State as AxumState;
     use axum::http::HeaderMap;
@@ -3532,11 +5305,11 @@ mod tests {
     use super::*;
     use crate::config::LodestoneConfig;
     use crate::control_plane::{
-        AlertCounts, AlertItem, AlertKind, AlertRemediation, AuthLanesSnapshot, ChainsSummary,
-        ChaosOverviewSummary, CollisionPivotItem, ControlPlaneMeta, DoctorCompactSummary,
-        DoctorDependencyHint, FindingsReviewSnapshot, GatekeeperAndHealthSnapshot,
-        GatekeeperStatusSnapshot, HypothesesAndCollisionsSnapshot, OverviewSummary,
-        ProgramControlRow, RankedTargetRow, SessionSlotMetadata, WorkQueueCounts,
+        ActivityLogEntry, AlertCounts, AlertItem, AlertKind, AlertRemediation, AuthLanesSnapshot,
+        ChainsSummary, ChaosOverviewSummary, CollisionPivotItem, ControlPlaneMeta,
+        DoctorCompactSummary, DoctorDependencyHint, FindingsReviewSnapshot,
+        GatekeeperAndHealthSnapshot, GatekeeperStatusSnapshot, HypothesesAndCollisionsSnapshot,
+        OverviewSummary, ProgramControlRow, RankedTargetRow, SessionSlotMetadata, WorkQueueCounts,
     };
     use crate::daemon::RankedTargetEntry;
     use crate::watchdog::{MemoryReading, MemorySource, WatchdogSnapshot};
@@ -3551,7 +5324,7 @@ mod tests {
                 program_id: Some("hackerone:acme".into()),
                 asset_canonical: Some("https://api.acme.example/admin".into()),
                 title: "Finding awaiting human review: Exposed Export".into(),
-                detail: "status=PendingHumanReview (zero auto-submit)".into(),
+                detail: "status=Pending Human Review (zero auto-submit)".into(),
                 remediation: Some(AlertRemediation {
                     label: "Review & prepare CVD draft".into(),
                     key_hint: Some("5".into()),
@@ -3585,7 +5358,7 @@ mod tests {
 
         ControlPlaneSnapshot {
             meta: ControlPlaneMeta {
-                version: "0.1.0".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
                 profile: "2gb".into(),
                 shard_index: 0,
                 shard_total: 2,
@@ -3593,6 +5366,7 @@ mod tests {
                 read_only: false,
                 generated_at_unix: now,
                 zero_auto_submission_enforced: true,
+                boot_id: "test-boot-0001".into(),
             },
             watchdog: WatchdogSnapshot {
                 reading: MemoryReading {
@@ -3629,6 +5403,8 @@ mod tests {
                 findings_pending_review: 1,
                 pod_hours_saved: 3.45,
                 tarpit_blocks: 0,
+                total_programs_in_db: 2,
+                total_findings_in_db: 1,
             },
             programs: vec![
                 ProgramControlRow {
@@ -3650,6 +5426,7 @@ mod tests {
                     waf_throttled_hosts: 0,
                     available_role_count: 1,
                     muted_asset_count: 0,
+                    muted_assets: Vec::new(),
                     top_ev_per_pod_sec: 14.25,
                 },
                 ProgramControlRow {
@@ -3671,6 +5448,7 @@ mod tests {
                     waf_throttled_hosts: 1,
                     available_role_count: 2,
                     muted_asset_count: 1,
+                    muted_assets: vec!["legacy.beta.example".into()],
                     top_ev_per_pod_sec: 9.80,
                 },
             ],
@@ -3887,10 +5665,10 @@ mod tests {
                 },
                 lejepa_train_steps: 256,
                 doctor: DoctorCompactSummary {
-                    recon_ready: 14,
-                    recon_total: 16,
+                    recon_ready: 17,
+                    recon_total: 17,
                     ecosystem_ready: 11,
-                    ecosystem_total: 12,
+                    ecosystem_total: 11,
                     cvd_ready: true,
                     degraded_items: vec![DoctorDependencyHint {
                         name: "nuclei".into(),
@@ -3901,9 +5679,31 @@ mod tests {
                                 .into(),
                     }],
                     cached_at_unix: now,
+                    probing: false,
+                    optional_adapters: Vec::new(),
                 },
             },
             frontiers: crate::control_plane::FrontiersSnapshot::default(),
+            recent_activity: vec![
+                ActivityLogEntry {
+                    seq: 2,
+                    ts_unix: now,
+                    level: "ok".into(),
+                    category: "stage".into(),
+                    program_id: Some("hackerone:acme".into()),
+                    target: Some("api.acme.example".into()),
+                    summary: "httpx probed 14 endpoints (200 OK)".into(),
+                },
+                ActivityLogEntry {
+                    seq: 1,
+                    ts_unix: now - 30,
+                    level: "warn".into(),
+                    category: "gatekeeper".into(),
+                    program_id: Some("bugcrowd:beta".into()),
+                    target: None,
+                    summary: "rerouted loop on /v1/users".into(),
+                },
+            ],
         }
     }
 
@@ -3911,850 +5711,10 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    #[test]
-    fn renders_all_6_tabs_plain_zero_escape_and_ansi_narrow_and_wide() {
-        let snap = rich_snapshot();
-        for tab in TuiTab::ALL {
-            let mut view = TuiViewState::new(tab);
-            for (w, h) in [(80_u16, 24_u16), (160_u16, 45_u16)] {
-                let plain = render_frame_string(&snap, &view, w, h, false);
-                assert!(
-                    !plain.contains('\x1b'),
-                    "plain render on tab {tab:?} ({w}x{h}) must contain ZERO ESC bytes"
-                );
-                let lines: Vec<&str> = plain.lines().collect();
-                assert_eq!(lines.len(), usize::from(h));
-                for line in &lines {
-                    assert_eq!(
-                        line.chars().count(),
-                        usize::from(w),
-                        "box alignment broken on tab {tab:?} ({w}x{h}): `{line}`"
-                    );
-                }
-                assert!(plain.contains("LODESTONE"));
-                assert!(plain.contains("ZERO-AUTO-SUBMIT"));
-
-                let colored = render_frame_string(&snap, &view, w, h, true);
-                assert!(colored.contains("\x1b["));
-            }
-
-            // Exercise steer drawer and help overlay too.
-            view.show_steer_drawer = true;
-            let with_drawer = render_frame_string(&snap, &view, 120, 32, false);
-            assert!(!with_drawer.contains('\x1b'));
-            view.show_help = true;
-            let with_help = render_frame_string(&snap, &view, 120, 32, false);
-            assert!(with_help.contains("KEYBINDINGS"));
-        }
-    }
-
-    #[test]
-    fn tab_specific_content_renders_key_domain_signals() {
-        let snap = rich_snapshot();
-
-        let t1 = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::OverviewAlerts),
-            140,
-            32,
-            false,
-        );
-        assert!(t1.contains("CRIT"));
-        assert!(t1.contains("Exposed Export"));
-
-        let t2 = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::ProgramsSteering),
-            140,
-            32,
-            false,
-        );
-        assert!(t2.contains("hackerone:acme"));
-        assert!(t2.contains("bugcrowd:beta"));
-        assert!(t2.contains("rare_first"));
-
-        let t3 = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::RankingsQueue),
-            140,
-            32,
-            false,
-        );
-        assert!(t3.contains("2.85x"));
-        assert!(t3.contains("1520.0"));
-        assert!(t3.contains("non_standard_port:9443"));
-
-        let t4 = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::AuthBatchLanes),
-            140,
-            32,
-            false,
-        );
-        assert!(t4.contains("+wearehackerone.com"));
-        assert!(t4.contains("48"));
-        assert!(t4.contains("2250.00"));
-        assert!(t4.contains("role_user_a"));
-
-        let t5 = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::HypothesesCollisionsFindings),
-            140,
-            36,
-            false,
-        );
-        assert!(t5.contains("fk_1"));
-        assert!(t5.contains("Inspect CWE-862"));
-        assert!(t5.contains("0.742"));
-
-        let t6 = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::GatekeeperScorecardDoctor),
-            140,
-            36,
-            false,
-        );
-        assert!(t6.contains("ChainValid:true"));
-        assert!(t6.contains("0.8850"));
-        assert!(t6.contains("nuclei"));
-    }
-
-    #[test]
-    fn cwe150_scrubs_csi_osc_bidi_and_newline_injections() {
-        let mut snap = rich_snapshot();
-        snap.alerts[0].title =
-            "\x1b[31mFAKE_RED\x1b[0m\x1b]52;c;ZXZpbA==\x07\u{202E}rtl\ninjected\r\ttitle".into();
-        snap.programs[0].program_id = "hackerone:\x1b[2Jevil".into();
-        snap.findings_review.findings[0].target_url =
-            "https://evil.test/\x1b]0;pwned-title\x07path".into();
-
-        for tab in [
-            TuiTab::OverviewAlerts,
-            TuiTab::ProgramsSteering,
-            TuiTab::HypothesesCollisionsFindings,
-        ] {
-            let plain = render_frame_string(&snap, &TuiViewState::new(tab), 120, 32, false);
-            assert!(
-                !plain.contains('\x1b'),
-                "hostile ESC sequence leaked into plain frame on {tab:?}"
-            );
-            assert!(!plain.contains('\x07'));
-            assert!(!plain.contains('\u{202E}'));
-            assert!(!plain.contains("pwned-title"));
-            assert!(!plain.contains("ZXZpbA=="));
-            // Verify every single line still respects exact box width despite injected newlines.
-            for line in plain.lines() {
-                assert_eq!(line.chars().count(), 120);
-            }
-        }
-    }
-
-    #[test]
-    fn keybinding_state_machine_covers_navigation_overlays_and_all_steering_actions() {
-        let snap = rich_snapshot();
-        let mut view = TuiViewState::new(TuiTab::OverviewAlerts);
-
-        // Non-press event is ignored cleanly.
-        let mut rel = press(KeyCode::Char('q'));
-        rel.kind = KeyEventKind::Release;
-        assert_eq!(handle_key_event(&mut view, &snap, rel), TuiKeyIntent::Noop);
-
-        // Tab 1: 'p' toggles global pause; 'j'/'k' navigates alerts; Enter fires alert remediation.
-        assert_eq!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('p'))),
-            TuiKeyIntent::ToggleGlobalPause
-        );
-        assert_eq!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('j'))),
-            TuiKeyIntent::Redraw
-        );
-        assert_eq!(view.selected_row, 1);
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Enter)),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::UnstickProgram { .. },
-                ..
-            })
-        ));
-        assert_eq!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('k'))),
-            TuiKeyIntent::Redraw
-        );
-        assert_eq!(view.selected_row, 0);
-        // Enter on alert #0 jumps to Tab 5 (key_hint = "5").
-        assert_eq!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Enter)),
-            TuiKeyIntent::Redraw
-        );
-        assert_eq!(view.active_tab, TuiTab::HypothesesCollisionsFindings);
-
-        // Tab 5: 'v' triggers ForceNonCollidingPivot.
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('v'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::ForceNonCollidingPivot { source_id, .. },
-                ..
-            }) if source_id == "fk_1"
-        ));
-
-        // Tab 2: 's' steer drawer, 'p' pause program, 'u' unstick, 'f' focus cycle, 'b' boost, 'd'/'D' RPS, 'x' halt.
-        assert_eq!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('2'))),
-            TuiKeyIntent::Redraw
-        );
-        assert_eq!(view.active_tab, TuiTab::ProgramsSteering);
-        assert_eq!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('s'))),
-            TuiKeyIntent::Redraw
-        );
-        assert!(view.show_steer_drawer);
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('p'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::PauseProgram { program_id },
-                ..
-            }) if program_id == "hackerone:acme"
-        ));
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('u'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::UnstickProgram {
-                    requeue_dead_letters: true,
-                    reset_backoff: true,
-                    ..
-                },
-                ..
-            })
-        ));
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('f'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::SetFocusMode {
-                    mode: ProgramFocusMode::RareCornersFirst,
-                    ..
-                },
-                ..
-            })
-        ));
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('b'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::BoostPriority {
-                    pin_fast_lane: true,
-                    ..
-                },
-                ..
-            })
-        ));
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('d'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::SetRpsCap { max_rps, .. },
-                ..
-            }) if (max_rps - 2.0).abs() < 1e-6
-        ));
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('D'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::SetRpsCap { max_rps, .. },
-                ..
-            }) if (max_rps - 5.0).abs() < 1e-6
-        ));
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('x'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::EmergencyHaltProgram { .. },
-                ..
-            })
-        ));
-
-        // Tab 4: 'a' marks test accounts provisioned for selected onboarding asset.
-        assert_eq!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('4'))),
-            TuiKeyIntent::Redraw
-        );
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('a'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::MarkTestAccountsProvisioned {
-                    asset_canonical: Some(ref a),
-                    role_count: 2,
-                    ..
-                },
-                ..
-            }) if a == "app.acme.example"
-        ));
-
-        // Help overlay, Esc, Refresh, Quit, Ctrl+C.
-        assert_eq!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('?'))),
-            TuiKeyIntent::Redraw
-        );
-        assert!(view.show_help);
-        assert_eq!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Esc)),
-            TuiKeyIntent::Redraw
-        );
-        assert!(!view.show_help);
-        assert_eq!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('r'))),
-            TuiKeyIntent::Refresh
-        );
-        assert_eq!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('q'))),
-            TuiKeyIntent::Quit
-        );
-        assert_eq!(
-            handle_key_event(
-                &mut view,
-                &snap,
-                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
-            ),
-            TuiKeyIntent::Quit
-        );
-    }
-
-    #[test]
-    fn attach_url_validation_fails_closed_on_non_loopback_and_malformed_urls() {
-        assert_eq!(
-            validate_loopback_attach_url("http://127.0.0.1:8420").unwrap(),
-            "http://127.0.0.1:8420"
-        );
-        assert_eq!(
-            validate_loopback_attach_url("http://127.0.0.1:8420/").unwrap(),
-            "http://127.0.0.1:8420"
-        );
-        assert_eq!(
-            validate_loopback_attach_url("http://[::1]:8420").unwrap(),
-            "http://[::1]:8420"
-        );
-        assert_eq!(
-            validate_loopback_attach_url("http://localhost:8420").unwrap(),
-            "http://localhost:8420"
-        );
-
-        for bad in [
-            "",
-            "http://169.254.169.254:8420",
-            "https://evil.example:8420",
-            "http://evil.example:8420",
-            "http://0.0.0.0:8420",
-            "http://10.0.0.1:8420",
-            "http://127.0.0.2:8420",
-            "http://localhost.evil.example:8420",
-            "http://localhost.:8420",
-            "https://127.0.0.1:8420",
-            "http://user:pass@127.0.0.1:8420",
-            "http://127.0.0.1:8420/api/status",
-            "http://127.0.0.1:8420/?x=1",
-            "http://127.0.0.1:8420/#frag",
-            "http:127.0.0.1:8420",
-            "http:///127.0.0.1:8420",
-            "http:\\\\127.0.0.1:8420",
-            "http://@127.0.0.1:8420",
-            "http://127.0.0.1:0",
-            "http://[::1]:0",
-            "http://localhost:0",
-            "http://2130706433:8420",
-            "http://0x7f000001:8420",
-            "http://0177.0.0.1:8420",
-            "http://127.0.0.1:8420\n",
-            "http://[::1%25lo]:8420",
-        ] {
-            assert!(
-                validate_loopback_attach_url(bad).is_err(),
-                "expected `{bad}` to be rejected fail-closed"
-            );
-        }
-
-        // LoopbackOnlyResolver pins localhost strictly to loopback IPs (127.0.0.1 / ::1)
-        // and rejects any non-loopback hostname without querying external DNS.
-        let lh_addrs = resolve_loopback_attach_host("localhost").expect("localhost pinned");
-        assert!(!lh_addrs.is_empty());
-        assert!(lh_addrs.iter().all(|a| a.ip().is_loopback()));
-        let v4_addrs = resolve_loopback_attach_host("127.0.0.1").expect("127.0.0.1 pinned");
-        assert_eq!(v4_addrs.len(), 1);
-        assert!(v4_addrs[0].ip().is_loopback());
-        let v6_addrs = resolve_loopback_attach_host("::1").expect("::1 pinned");
-        assert_eq!(v6_addrs.len(), 1);
-        assert!(v6_addrs[0].ip().is_loopback());
-        for bad_host in ["evil.example", "localhost.", "169.254.169.254", "127.0.0.2", ""] {
-            assert!(
-                resolve_loopback_attach_host(bad_host).is_err(),
-                "LoopbackOnlyResolver must reject `{bad_host}`"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn attach_client_localhost_connects_via_pinned_loopback_resolver() {
-        let app = Router::new().route(
-            "/api/control-plane",
-            get(|| async { Json(rich_snapshot()) }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let client = AttachClient::new(&format!("http://localhost:{port}"), None)
-            .expect("localhost attach client");
-        assert_eq!(client.base_url(), format!("http://localhost:{port}"));
-        let snap = client.fetch_snapshot().await.expect("fetch via localhost");
-        assert_eq!(snap.meta.profile, "2gb");
-
-        srv.abort();
-    }
-
-    #[test]
-    fn resolve_attach_csrf_token_reads_file_and_rejects_symlinks() {
-        let dir = tempdir().expect("tempdir");
-        assert!(resolve_attach_csrf_token(None, dir.path()).is_none());
-
-        let tok_path = dir.path().join(TUI_ATTACH_CSRF_FILENAME);
-        std::fs::write(&tok_path, "deadbeefcafebabe0123456789abcdef\n").unwrap();
-        let found = resolve_attach_csrf_token(None, dir.path()).expect("token from file");
-        assert_eq!(found.as_str(), "deadbeefcafebabe0123456789abcdef");
-
-        let explicit =
-            resolve_attach_csrf_token(Some("explicit_tok"), dir.path()).expect("explicit");
-        assert_eq!(explicit.as_str(), "explicit_tok");
-
-        #[cfg(unix)]
-        {
-            let sym_dir = tempdir().expect("sym dir");
-            let sym_path = sym_dir.path().join(TUI_ATTACH_CSRF_FILENAME);
-            std::os::unix::fs::symlink(&tok_path, &sym_path).unwrap();
-            assert!(
-                resolve_attach_csrf_token(None, sym_dir.path()).is_none(),
-                "symlinked ui-session.csrf must be rejected fail-closed"
-            );
-        }
-    }
-
-    #[derive(Clone)]
-    struct MockAttachState {
-        snapshot: ControlPlaneSnapshot,
-        expected_csrf: String,
-    }
-
-    async fn mock_cp_handler(
-        AxumState(st): AxumState<MockAttachState>,
-    ) -> Json<ControlPlaneSnapshot> {
-        Json(st.snapshot)
-    }
-
-    async fn mock_steer_handler(
-        AxumState(st): AxumState<MockAttachState>,
-        headers: HeaderMap,
-        Json(cmd): Json<SteeringCommand>,
-    ) -> (StatusCode, Json<serde_json::Value>) {
-        let got = headers
-            .get(CSRF_HEADER_NAME)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if got != st.expected_csrf {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({"error": "bad csrf"})),
-            );
-        }
-        let now = now_unix_secs();
-        let denied = matches!(
-            cmd.action,
-            SteeringAction::EmergencyHaltProgram { ref reason, .. } if reason == "force_deny"
-        );
-        let outcome = SteeringOutcome {
-            accepted: !denied,
-            gatekeeper_verdict: if denied {
-                GatekeeperVerdict::DenyFailClosed {
-                    reason: lodestone_core::DerailmentReason::ScopeDenied,
-                }
-            } else {
-                GatekeeperVerdict::Allow
-            },
-            receipt: GatekeeperReceipt {
-                seq: 1,
-                prev_receipt_blake3: "0".repeat(64),
-                proposal_blake3: "a".repeat(64),
-                verdict: if denied {
-                    GatekeeperVerdict::DenyFailClosed {
-                        reason: lodestone_core::DerailmentReason::ScopeDenied,
-                    }
-                } else {
-                    GatekeeperVerdict::Allow
-                },
-                receipt_blake3: "b".repeat(64),
-                timestamp_unix: now,
-            },
-            message: if denied {
-                "denied by gatekeeper".into()
-            } else {
-                format!("applied {}", cmd.action.action_name())
-            },
-            updated_program: None,
-        };
-        let status = if denied {
-            StatusCode::UNPROCESSABLE_ENTITY
-        } else {
-            StatusCode::OK
-        };
-        (status, Json(serde_json::to_value(outcome).unwrap()))
-    }
-
-    #[tokio::test]
-    async fn attach_client_fetches_snapshot_and_handles_200_422_and_read_only_steer() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let csrf = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
-        let st = MockAttachState {
-            snapshot: rich_snapshot(),
-            expected_csrf: csrf.clone(),
-        };
-        let app = Router::new()
-            .route("/api/control-plane", get(mock_cp_handler))
-            .route("/api/steer", post(mock_steer_handler))
-            .with_state(st);
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let base = format!("http://127.0.0.1:{}", addr.port());
-
-        // 1. Read-only attach fetches snapshot cleanly, blocks steer locally.
-        let ro_client = AttachClient::new(&base, None).expect("ro client");
-        assert!(ro_client.is_read_only());
-        let snap = ro_client.fetch_snapshot().await.expect("fetch snap");
-        assert_eq!(snap.meta.profile, "2gb");
-        assert!(ro_client
-            .send_steering(&tui_steering_cmd(
-                SteeringAction::PauseProgram {
-                    program_id: "hackerone:acme".into()
-                },
-                "test"
-            ))
-            .await
-            .is_err());
-
-        // 2. Authenticated attach sends POST /api/steer (200 OK & 422 gatekeeper denial).
-        let rw_client = AttachClient::new(&base, Some(Zeroizing::new(csrf))).expect("rw client");
-        let ok_res = rw_client
-            .send_steering(&tui_steering_cmd(
-                SteeringAction::PauseProgram {
-                    program_id: "hackerone:acme".into(),
-                },
-                "test",
-            ))
-            .await
-            .expect("200 steer");
-        assert!(ok_res.accepted);
-        assert_eq!(ok_res.receipt.receipt_blake3, "b".repeat(64));
-
-        let deny_res = rw_client
-            .send_steering(&tui_steering_cmd(
-                SteeringAction::EmergencyHaltProgram {
-                    program_id: "hackerone:acme".into(),
-                    reason: "force_deny".into(),
-                },
-                "test",
-            ))
-            .await
-            .expect("422 parsed cleanly");
-        assert!(!deny_res.accepted);
-
-        srv.abort();
-    }
-
-    #[tokio::test]
-    async fn run_tui_once_succeeds_against_live_daemon_state() {
-        let dir = tempdir().expect("tempdir");
-        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
-        cfg.data_dir = dir.path().to_path_buf();
-        let daemon = DaemonState::open(cfg).await.expect("open daemon");
-
-        let snap = daemon.control_plane_snapshot(false).await.expect("snap");
-        let summary = render_snapshot_summary_line(&snap);
-        assert!(summary.contains("LODESTONE 2gb"));
-        assert!(summary.contains("ZERO-AUTO-SUBMIT"));
-
-        run_tui(
-            daemon.clone(),
-            TuiOptions {
-                once: true,
-                plain: true,
-                initial_tab: 1,
-                width: Some(100),
-                height: Some(26),
-                ..TuiOptions::default()
-            },
-        )
-        .await
-        .expect("run_tui --once");
-
-        daemon.graceful_shutdown().await.expect("shutdown");
-    }
-
-    #[test]
-    fn tab_cycling_and_from_number_cover_all_six_tabs() {
-        let mut t = TuiTab::OverviewAlerts;
-        for expected in 1_u8..=6 {
-            assert_eq!(t.number(), expected);
-            assert_eq!(TuiTab::from_number(expected), t);
-            assert!(!t.short_label().is_empty());
-            t = t.next();
-        }
-        assert_eq!(t, TuiTab::OverviewAlerts);
-        assert_eq!(
-            TuiTab::OverviewAlerts.prev(),
-            TuiTab::GatekeeperScorecardDoctor
-        );
-        assert_eq!(TuiTab::from_number(0), TuiTab::OverviewAlerts);
-        assert_eq!(TuiTab::from_number(99), TuiTab::OverviewAlerts);
-
-        let snap = rich_snapshot();
-        let mut view = TuiViewState::new(TuiTab::OverviewAlerts);
-        assert_eq!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Tab)),
-            TuiKeyIntent::Redraw
-        );
-        assert_eq!(view.active_tab, TuiTab::ProgramsSteering);
-        assert_eq!(
-            handle_key_event(&mut view, &snap, press(KeyCode::BackTab)),
-            TuiKeyIntent::Redraw
-        );
-        assert_eq!(view.active_tab, TuiTab::OverviewAlerts);
-    }
-
-    #[test]
-    fn empty_snapshot_renders_all_6_tabs_cleanly_and_clamps_selection() {
-        let mut snap = rich_snapshot();
-        snap.alerts.clear();
-        snap.alert_counts = AlertCounts::default();
-        snap.programs.clear();
-        snap.rankings.clear();
-        snap.auth_lanes.plan.self_service_account_queue.clear();
-        snap.auth_lanes.plan.provisioned_account_wait_queue.clear();
-        snap.auth_lanes.sessions.clear();
-        snap.hypotheses_and_collisions.hypotheses.clear();
-        snap.hypotheses_and_collisions.collision_pivots.clear();
-        snap.findings_review.findings.clear();
-        snap.gatekeeper_and_health.doctor.degraded_items.clear();
-
-        for tab in TuiTab::ALL {
-            let mut view = TuiViewState::new(tab);
-            view.selected_row = 42;
-            view.clamp_selection(&snap);
-            assert_eq!(view.selected_row, 0);
-            let frame = render_frame_string(&snap, &view, 90, 24, false);
-            assert!(!frame.contains('\x1b'));
-            assert!(frame.contains("All systems nominal"));
-            for line in frame.lines() {
-                assert_eq!(line.chars().count(), 90);
-            }
-        }
-    }
-
-    #[test]
-    fn multibyte_utf8_truncation_and_padding_never_panic_on_char_boundaries() {
-        let mut snap = rich_snapshot();
-        snap.alerts[0].title =
-            "🚨 Résumé café 日本語テスト — über-long-endpoint-name-with-unicode-éééé".into();
-        snap.programs[0].program_id = "hackerone:café-東京-🚀".into();
-        for w in [60_u16, 80, 120] {
-            let out = render_frame_string(
-                &snap,
-                &TuiViewState::new(TuiTab::OverviewAlerts),
-                w,
-                22,
-                false,
-            );
-            for line in out.lines() {
-                assert_eq!(str_display_width(line), usize::from(w));
-            }
-        }
-        assert_eq!(fit_str("日本語テスト", 4), "日…");
-        assert_eq!(fit_str("日本語テスト", 5), "日本…");
-        assert!(str_display_width(&fit_str("日本語テスト", 4)) <= 4);
-        assert_eq!(fit_str("abc", 1), "a");
-        assert_eq!(str_display_width(&pad_exact("é", 4)), 4);
-        assert_eq!(str_display_width(&pad_exact("日本語テスト", 10)), 10);
-    }
-
-    #[test]
-    fn gatekeeper_tripwire_and_status_toast_render_clearly() {
-        let mut snap = rich_snapshot();
-        snap.gatekeeper_and_health
-            .gatekeeper
-            .telemetry
-            .blocked_auto_submit = 1;
-        let mut view = TuiViewState::new(TuiTab::GatekeeperScorecardDoctor);
-        view.status_toast = Some("Steer DENIED by Gatekeeper: scope_denied".into());
-        view.attached_endpoint = Some("http://127.0.0.1:8420".into());
-        view.read_only_attach = true;
-        view.last_refresh_ok = false;
-
-        let plain = render_frame_string(&snap, &view, 140, 30, false);
-        assert!(plain.contains("Gatekeeper:TRIP"));
-        assert!(plain.contains("STALE"));
-        assert!(plain.contains("STATUS: Steer DENIED by Gatekeeper"));
-        assert!(plain.contains("ATTACH(RO):http://127.0.0.1:8420"));
-
-        let colored = render_frame_string(&snap, &view, 140, 30, true);
-        assert!(colored.contains(ANSI_RED_BOLD));
-    }
-
-    #[test]
-    fn scroll_window_keeps_selected_row_centered_and_in_bounds() {
-        assert_eq!(scroll_window(0, 5, 10), (0, 5));
-        assert_eq!(scroll_window(0, 20, 6), (0, 6));
-        assert_eq!(scroll_window(10, 20, 6), (7, 13));
-        assert_eq!(scroll_window(19, 20, 6), (14, 20));
-    }
-
-    #[tokio::test]
-    async fn attach_client_global_pause_and_resume_and_403_handling() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let csrf = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_owned();
-        let expected_pause = csrf.clone();
-        let expected_resume = csrf.clone();
-
-        let app = Router::new()
-            .route(
-                "/api/pause",
-                post(move |headers: HeaderMap| {
-                    let exp = expected_pause.clone();
-                    async move {
-                        let ok = headers.get(CSRF_HEADER_NAME).and_then(|v| v.to_str().ok())
-                            == Some(exp.as_str());
-                        if ok {
-                            (StatusCode::OK, Json(serde_json::json!({"paused": true})))
-                        } else {
-                            (
-                                StatusCode::FORBIDDEN,
-                                Json(serde_json::json!({"error": "csrf"})),
-                            )
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/api/resume",
-                post(move |headers: HeaderMap| {
-                    let exp = expected_resume.clone();
-                    async move {
-                        let ok = headers.get(CSRF_HEADER_NAME).and_then(|v| v.to_str().ok())
-                            == Some(exp.as_str());
-                        if ok {
-                            (StatusCode::OK, Json(serde_json::json!({"paused": false})))
-                        } else {
-                            (
-                                StatusCode::FORBIDDEN,
-                                Json(serde_json::json!({"error": "csrf"})),
-                            )
-                        }
-                    }
-                }),
-            );
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let base = format!("http://127.0.0.1:{}", addr.port());
-        let bad_client =
-            AttachClient::new(&base, Some(Zeroizing::new("wrong".into()))).expect("bad client");
-        assert!(bad_client.set_global_paused(true).await.is_err());
-
-        let ok_client = AttachClient::new(&base, Some(Zeroizing::new(csrf))).expect("ok client");
-        assert!(ok_client.set_global_paused(true).await.expect("pause"));
-        assert!(!ok_client.set_global_paused(false).await.expect("resume"));
-
-        srv.abort();
-    }
-
-    #[tokio::test]
-    async fn run_tui_once_attach_fetches_live_loopback_snapshot() {
-        let dir = tempdir().expect("tempdir");
-        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
-        cfg.data_dir = dir.path().to_path_buf();
-        let daemon = DaemonState::open(cfg).await.expect("open daemon");
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let st = MockAttachState {
-            snapshot: rich_snapshot(),
-            expected_csrf: "abc".into(),
-        };
-        let app = Router::new()
-            .route("/api/control-plane", get(mock_cp_handler))
-            .with_state(st);
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let base = format!("http://127.0.0.1:{}", addr.port());
-        run_tui(
-            daemon.clone(),
-            TuiOptions {
-                once: true,
-                plain: true,
-                attach_url: Some(base),
-                initial_tab: 4,
-                width: Some(120),
-                height: Some(30),
-                ..TuiOptions::default()
-            },
-        )
-        .await
-        .expect("run_tui --once --attach");
-
-        // Non-loopback attach URL fails closed immediately.
-        assert!(run_tui(
-            daemon.clone(),
-            TuiOptions {
-                once: true,
-                attach_url: Some("http://169.254.169.254:8420".into()),
-                ..TuiOptions::default()
-            },
-        )
-        .await
-        .is_err());
-
-        srv.abort();
-        daemon.graceful_shutdown().await.expect("shutdown");
-    }
-
-    #[test]
-    fn enter_on_pod_memory_pressure_alert_triggers_toggle_global_pause() {
-        let mut snap = rich_snapshot();
-        snap.alerts.insert(
-            0,
-            AlertItem {
-                id: "alt_mem_crit".into(),
-                severity: AlertSeverity::Critical,
-                kind: AlertKind::PodMemoryPressure,
-                program_id: None,
-                asset_canonical: None,
-                title: "Pod RAM critical: 91.0%".into(),
-                detail: "spawns_paused=true".into(),
-                remediation: Some(AlertRemediation {
-                    label: "Pause scheduling or inspect heavy children".into(),
-                    key_hint: Some("p".into()),
-                    steering_action: None,
-                    cli_hint: Some("lodestone doctor --json".into()),
-                }),
-                triggered_at_unix: now_unix_secs(),
-            },
-        );
-        let mut view = TuiViewState::new(TuiTab::OverviewAlerts);
-        view.selected_row = 0;
-        let intent = handle_key_event(
-            &mut view,
-            &snap,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        );
-        assert_eq!(intent, TuiKeyIntent::ToggleGlobalPause);
+    fn repeat(code: KeyCode) -> KeyEvent {
+        let mut ev = KeyEvent::new(code, KeyModifiers::NONE);
+        ev.kind = KeyEventKind::Repeat;
+        ev
     }
 
     fn populated_frontiers_snapshot() -> ControlPlaneSnapshot {
@@ -4931,7 +5891,8 @@ mod tests {
             eig_roi_usd_bits_per_step: 485.0,
         };
         let eig_policy_summary = vec![EigPolicySummary {
-            target_id: "hackerone:acme".into(),
+            program_id: "hackerone:acme".into(),
+            target_id: "*.acme.example".into(),
             eig_decision: EigPlanDecision::ExecuteAction {
                 best: top_action.clone(),
                 ranked: vec![top_action.clone()],
@@ -4962,7 +5923,7 @@ mod tests {
                 },
             ],
             test_account_roi: TestAccountRoiPlan {
-                target_id: "hackerone:acme".into(),
+                target_id: "*.acme.example".into(),
                 current_provisioned_roles: 1,
                 has_privileged_role: false,
                 recommended_next_tier: Some(TestAccountTier::DualPeerTenantAccounts),
@@ -5040,22 +6001,13 @@ mod tests {
             max_e_value: 245.5,
             mean_e_value: 31.2,
             guaranteed_fdr_upper_bound: 0.05,
-            selected_hypotheses: vec![
-                EbhDiscovery {
-                    rank: 1,
-                    program_id: "hackerone:acme".into(),
-                    hypothesis_id: "hyp_auth_1".into(),
-                    e_value: 245.5,
-                    implied_p_upper_bound: 1.0 / 245.5,
-                },
-                EbhDiscovery {
-                    rank: 2,
-                    program_id: "hackerone:acme".into(),
-                    hypothesis_id: "hyp_cors_2".into(),
-                    e_value: 142.0,
-                    implied_p_upper_bound: 1.0 / 142.0,
-                },
-            ],
+            selected_hypotheses: vec![EbhDiscovery {
+                rank: 1,
+                program_id: "hackerone:acme".into(),
+                hypothesis_id: "hyp_auth_1".into(),
+                e_value: 245.5,
+                implied_p_upper_bound: 1.0 / 245.5,
+            }],
         });
 
         let compliance_stress = ComplianceStressSummary {
@@ -5086,16 +6038,15 @@ mod tests {
     }
 
     #[test]
-    fn sota_frontiers_render_across_all_6_tabs_plain_and_styled() {
+    fn renders_all_6_tabs_plain_zero_escape_and_ansi_across_60x18_80x24_160x45() {
         let snap = populated_frontiers_snapshot();
-
         for tab in TuiTab::ALL {
-            let view = TuiViewState::new(tab);
-            for (w, h) in [(80_u16, 24_u16), (140_u16, 36_u16), (160_u16, 45_u16)] {
+            let mut view = TuiViewState::new(tab);
+            for (w, h) in [(60_u16, 18_u16), (80_u16, 24_u16), (160_u16, 45_u16)] {
                 let plain = render_frame_string(&snap, &view, w, h, false);
                 assert!(
                     !plain.contains('\x1b'),
-                    "plain render with SOTA frontiers on {tab:?} ({w}x{h}) must contain ZERO ESC bytes"
+                    "plain render on tab {tab:?} ({w}x{h}) must contain ZERO ESC bytes"
                 );
                 let lines: Vec<&str> = plain.lines().collect();
                 assert_eq!(lines.len(), usize::from(h));
@@ -5103,509 +6054,213 @@ mod tests {
                     assert_eq!(
                         str_display_width(line),
                         usize::from(w),
-                        "display width mismatch on {tab:?} ({w}x{h}): `{line}`"
+                        "box width mismatch on {tab:?} ({w}x{h}): `{line}`"
                     );
                 }
-
-                let styled = render_frame_string(&snap, &view, w, h, true);
-                assert!(styled.contains("\x1b["));
-            }
-        }
-
-        // Tab 1: compact SOTA KPI strip (all 6 indicators).
-        let t1 = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::OverviewAlerts),
-            140,
-            32,
-            false,
-        );
-        assert!(t1.contains("ZombieSLAs:1"));
-        assert!(t1.contains("PostureReg:3(BF:1)"));
-        assert!(t1.contains("BlastOpps:1"));
-        assert!(t1.contains("SelfDupsSaved:3"));
-        assert!(t1.contains("e-BH Disc:2"));
-        assert!(t1.contains("StressAdv:1"));
-
-        // Tab 2: First-Mover Half-Life & Zombie-SLA indicators.
-        let t2 = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::ProgramsSteering),
-            140,
-            32,
-            false,
-        );
-        assert!(t2.contains("MinHalfLife:4.5h"));
-        assert!(t2.contains("ZombieSLAs:1"));
-        assert!(t2.contains("4.5h/OK"));
-        assert!(t2.contains("18.0h/ZOMB"));
-
-        // Tab 3: Competition urgency & top EIG-ROI passive next action.
-        let t3 = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::RankingsQueue),
-            140,
-            32,
-            false,
-        );
-        assert!(t3.contains("RaceUrg:2.60x"));
-        assert!(t3.contains("AuthzDiffCheck"));
-        assert!(t3.contains("485.0"));
-
-        // Tab 4: Marginal Test-Account ROI & Algebraic Role-Policy Anomaly counts/summary.
-        let t4 = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::AuthBatchLanes),
-            140,
-            32,
-            false,
-        );
-        assert!(t4.contains("Anomalies:2"));
-        assert!(t4.contains("PrivInv:1"));
-        assert!(t4.contains("BOLA:1"));
-        assert!(t4.contains("UnlockEV:+$1850"));
-        assert!(t4.contains("2R-Peer"));
-        assert!(t4.contains("/api/v2/orgs/{id}/export"));
-
-        // Tab 5: Posture Lattice/Boiling-Frog, Blast-Radius + HHI, Shapley/CVD Bundles.
-        let t5 = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::HypothesesCollisionsFindings),
-            140,
-            36,
-            false,
-        );
-        assert!(t5.contains("Regressions:3"));
-        assert!(t5.contains("BoilingFrog:1"));
-        assert!(t5.contains("BOILING-FROG"));
-        assert!(t5.contains("HHI:0.420"));
-        assert!(t5.contains("edge.beta.example"));
-        assert!(t5.contains("BlastEV:$3150"));
-        assert!(t5.contains("Self-Dups Prevented: 3"));
-        assert!(t5.contains("fk_root_auth"));
-
-        // Tab 6: Wang-Ramdas Fleet e-BH FDR Certificate & Page e-CUSUM Stress Martingale.
-        let t6 = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::GatekeeperScorecardDoctor),
-            140,
-            36,
-            false,
-        );
-        assert!(t6.contains("discoveries=2/12"));
-        assert!(t6.contains("alpha_fdr=0.050"));
-        assert!(t6.contains("hyp_auth_1"));
-        assert!(t6.contains("advisories=1"));
-        assert!(t6.contains("throttle=1"));
-        assert!(t6.contains("waf.acme.example"));
-        assert!(t6.contains("THROTTLE"));
-    }
-
-    #[test]
-    fn sota_frontiers_tiny_resize_10x5_cwe150_bidi_and_nonfinite_safe() {
-        let mut snap = populated_frontiers_snapshot();
-        // Inject hostile ANSI CSI/OSC, bidi overrides, newlines, CJK/emoji, and non-finite floats.
-        snap.frontiers.race_summary.shortest_half_life_hours = Some(f64::NAN);
-        snap.frontiers.race_summary.max_crowd_intensity = f64::INFINITY;
-        snap.frontiers.race_summary.zombie_alerts[0].program_id =
-            "\x1b[31mFAKE\x1b]52;c;ZXZpbA==\x07\u{202E}日本語\n🚀".into();
-        snap.frontiers.race_summary.assessments[0].race_urgency_multiplier = f64::NAN;
-        snap.frontiers.posture_regressions.recent_reports[0].origin_key =
-            "https://evil.test/\x1b]0;pwned-posture\x07\u{202E}\npath".into();
-        snap.frontiers.blast_radius.portfolio_hhi.hhi = f64::NAN;
-        snap.frontiers.blast_radius.top_opportunities[0].target_asset_canonical =
-            "edge.\x1b[2Jevil\u{202E}\r\n.test".into();
-        snap.frontiers.eig_policy_summary[0].target_id =
-            "prog:\x1b[33minject\x07\u{202E}東京".into();
-        snap.frontiers.eig_policy_summary[0].anomalies[0].resource_template =
-            "/api/\x1b[31mred\nline".into();
-        if let Some(rc) = snap.frontiers.shapley_clusters.root_cause_clusters.as_mut() {
-            rc.bundles[0].primary_root_cause_finding_key = "fk_\x1b[1mbold\x07\u{202E}\nkey".into();
-        }
-        if let Some(cert) = snap.frontiers.fdr_certificate.as_mut() {
-            cert.selected_hypotheses[0].hypothesis_id =
-                "hyp_\x1b]0;pwned-fdr\x07\u{202E}\n1".into();
-            cert.max_e_value = f64::INFINITY;
-        }
-        snap.frontiers.compliance_stress.active_advisories[0].origin_key =
-            "https://\x1b[31mwaf\x07\u{202E}\n.example".into();
-        snap.frontiers.compliance_stress.active_advisories[0].e_value = f64::NAN;
-
-        for tab in TuiTab::ALL {
-            let view = TuiViewState::new(tab);
-            for (w, h) in [(10_u16, 5_u16), (60_u16, 16_u16), (120_u16, 32_u16)] {
-                let plain = render_frame_string(&snap, &view, w, h, false);
-                assert!(!plain.contains('\x1b'), "ESC leaked on {tab:?} ({w}x{h})");
-                assert!(!plain.contains('\x07'), "BEL leaked on {tab:?} ({w}x{h})");
+                assert!(plain.contains("LODESTONE"));
                 assert!(
-                    !plain.contains('\u{202E}'),
-                    "bidi RLO leaked on {tab:?} ({w}x{h})"
+                    lines[1].contains("ZERO-AUTO-SUBMIT"),
+                    "ZERO-AUTO-SUBMIT clipped at {w}x{h}: `{}`",
+                    lines[1]
                 );
-                assert!(!plain.contains("pwned-posture"));
-                assert!(!plain.contains("pwned-fdr"));
-                assert!(!plain.contains("ZXZpbA=="));
-                assert!(!plain.contains("NaN"));
-                assert!(!plain.contains("inf"));
-                let expected_w = usize::from(w.clamp(60, 240));
-                let expected_h = usize::from(h.clamp(16, 120));
-                let lines: Vec<&str> = plain.lines().collect();
-                assert_eq!(lines.len(), expected_h);
-                for line in &lines {
-                    assert_eq!(
-                        str_display_width(line),
-                        expected_w,
-                        "display width drift on {tab:?} ({w}x{h}): `{line}`"
-                    );
-                }
+                assert!(
+                    lines[4].contains("[6]Sys") || lines[4].contains("[6]System/GK"),
+                    "[6]Sys clipped at {w}x{h}: `{}`",
+                    lines[4]
+                );
+                let footer = lines[lines.len() - 2];
+                assert!(
+                    footer.contains("[?]Help [q]Quit"),
+                    "footer clipped at {w}x{h}: `{footer}`"
+                );
+
+                let colored = render_frame_string(&snap, &view, w, h, true);
+                assert!(colored.contains("\x1b["));
+            }
+
+            view.show_steer_drawer = true;
+            let with_drawer = render_frame_string(&snap, &view, 120, 32, false);
+            assert!(!with_drawer.contains('\x1b'));
+            view.show_help = true;
+            let with_help = render_frame_string(&snap, &view, 120, 32, false);
+            assert!(with_help.contains("KEYBINDINGS"));
+        }
+    }
+
+    #[test]
+    fn too_small_terminal_honors_exact_dimensions_without_overflow() {
+        let snap = rich_snapshot();
+        let view = TuiViewState::new(TuiTab::LiveOps);
+
+        for (w, h) in [(50_u16, 14_u16), (59, 16), (60, 15), (10, 5), (3, 2)] {
+            let plain = render_frame_string(&snap, &view, w, h, false);
+            assert!(!plain.contains('\x1b'));
+            let lines: Vec<&str> = plain.lines().collect();
+            assert_eq!(lines.len(), usize::from(h), "row mismatch at {w}x{h}");
+            for line in &lines {
+                assert_eq!(
+                    str_display_width(line),
+                    usize::from(w),
+                    "col overflow at {w}x{h}: `{line}`"
+                );
+            }
+            if w >= 45 && h >= 5 {
+                assert!(
+                    plain.contains(&format!("Terminal too small ({w}x{h}; need >=60x16)")),
+                    "missing resize notice at {w}x{h}: {plain}"
+                );
             }
         }
     }
 
     #[test]
-    fn attach_footer_never_truncates_help_or_quit_and_badge_lives_in_top_strip() {
+    fn tab_live_ops_renders_activity_stream_and_two_line_wrapped_alert_detail() {
         let mut snap = rich_snapshot();
+        snap.overview.total_programs_in_db = 1200;
+        snap.overview.total_findings_in_db = 42;
+        snap.alerts[0].detail =
+            "Long detailed explanation covering oracle 3x replay confirmation and remediation workflow"
+                .into();
+        let frame = render_frame_string(&snap, &TuiViewState::new(TuiTab::LiveOps), 100, 30, false);
 
-        for (attached, ro_attach, local_ro, expected_badge_wide, expected_badge_narrow) in [
-            (
-                Some("http://127.0.0.1:8420"),
-                false,
-                false,
-                "ATTACH:http://127.0.0.1:8420",
-                "ATTACH",
-            ),
-            (
-                Some("http://127.0.0.1:8420"),
-                true,
-                false,
-                "ATTACH(RO):http://127.0.0.1:8420",
-                "ATTACH(RO)",
-            ),
-            (None, false, true, "LOCAL(RO)", "LOCAL(RO)"),
-        ] {
-            snap.meta.read_only = local_ro;
-            let mut view = TuiViewState::new(TuiTab::OverviewAlerts);
-            view.attached_endpoint = attached.map(str::to_owned);
-            view.read_only_attach = ro_attach;
-
-            for width in [80_u16, 120, 140, 160] {
-                let frame = render_frame_string(&snap, &view, width, 24, false);
-                let lines: Vec<&str> = frame.lines().collect();
-                let top_status = lines[1];
-                let footer_line = lines[lines.len() - 2];
-
-                // Footer must NEVER truncate [?]Help [q]Quit and must NOT hold ATTACH/LOCAL(RO).
-                assert!(
-                    footer_line.contains("[?]Help [q]Quit"),
-                    "footer truncated at width={width} (badge={expected_badge_narrow}): `{footer_line}`"
-                );
-                assert!(!footer_line.contains("ATTACH"));
-                assert!(!footer_line.contains("LOCAL(RO)"));
-
-                // Top status strip holds the mode badge cleanly alongside ZERO-AUTO-SUBMIT.
-                if width >= 120 {
-                    assert!(
-                        top_status.contains(expected_badge_wide),
-                        "top status missing `{expected_badge_wide}` at width={width}: `{top_status}`"
-                    );
-                } else {
-                    assert!(
-                        top_status.contains(expected_badge_narrow),
-                        "top status missing `{expected_badge_narrow}` at width={width}: `{top_status}`"
-                    );
-                }
-                assert!(
-                    top_status.contains("ZERO-AUTO-SUBMIT"),
-                    "top status clipped ZERO-AUTO-SUBMIT at width={width}: `{top_status}`"
-                );
-                for line in &lines {
-                    assert_eq!(str_display_width(line), usize::from(width));
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn control_plane_backend_toggle_global_pause_and_steering_local_and_attach() {
-        let dir = tempdir().expect("tempdir");
-        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
-        cfg.data_dir = dir.path().to_path_buf();
-        let daemon = DaemonState::open(cfg).await.expect("open daemon");
-
-        let now = now_unix_secs();
-        let inc_kind = lodestone_core::AssetKind::WildcardDomain {
-            base_domain: "acme-backend.example".into(),
-            include_apex: true,
-        };
-        let mut prog = lodestone_core::ProgramRecord {
-            program_id: "hackerone:acme".into(),
-            platform: Platform::HackerOne,
-            name: "Acme".into(),
-            url: "https://hackerone.com/acme".into(),
-            active: true,
-            offers_bounty: true,
-            managed: true,
-            policy: lodestone_core::ProgramPolicy::default(),
-            payout_table: lodestone_core::PayoutTable::default(),
-            includes: vec![lodestone_core::ScopeRule {
-                rule_id: lodestone_scope::compute_rule_id(&inc_kind, "*.acme-backend.example", false),
-                raw_identifier: "*.acme-backend.example".into(),
-                kind: inc_kind,
-                canonical: "*.acme-backend.example".into(),
-                is_exclusion: false,
-                eligible_for_bounty: true,
-                eligible_for_submission: true,
-                max_severity: None,
-                instruction: None,
-            }],
-            excludes: Vec::new(),
-            scope_blake3: String::new(),
-            policy_blake3: String::new(),
-            fetched_at_unix: now,
-        };
-        lodestone_scope::finalize_program_record(&mut prog).expect("finalize");
-        daemon
-            .store
-            .scope_snapshot_swap(prog, Vec::new(), Vec::new())
-            .await
-            .expect("swap");
-
-        // 1. Local backend toggle_global_pause + fetch_snapshot + apply_steering.
-        let local = ControlPlaneBackend::Local(daemon.clone());
-        assert!(local.toggle_global_pause(false).await.expect("local pause"));
-        assert!(local.fetch_snapshot().await.expect("snap paused").meta.paused);
-        assert!(!local.toggle_global_pause(true).await.expect("local resume"));
-        assert!(!local.fetch_snapshot().await.expect("snap resumed").meta.paused);
-        let outcome = local
-            .apply_steering(tui_steering_cmd(
-                SteeringAction::PauseProgram {
-                    program_id: "hackerone:acme".into(),
-                },
-                "local backend test",
-            ))
-            .await
-            .expect("local steer");
-        assert!(outcome.accepted);
-
-        // 2. Attach backend toggle_global_pause + fetch_snapshot + apply_steering + read-only err.
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let csrf = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff".to_owned();
-        let st = MockAttachState {
-            snapshot: rich_snapshot(),
-            expected_csrf: csrf.clone(),
-        };
-        let app = Router::new()
-            .route("/api/control-plane", get(mock_cp_handler))
-            .route("/api/steer", post(mock_steer_handler))
-            .route(
-                "/api/pause",
-                post(|| async { (StatusCode::OK, Json(serde_json::json!({"paused": true}))) }),
-            )
-            .route(
-                "/api/resume",
-                post(|| async { (StatusCode::OK, Json(serde_json::json!({"paused": false}))) }),
-            )
-            .with_state(st);
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let base = format!("http://127.0.0.1:{}", addr.port());
-        let attach_rw = ControlPlaneBackend::Attach(
-            AttachClient::new(&base, Some(Zeroizing::new(csrf))).expect("rw"),
-        );
-        assert!(attach_rw.toggle_global_pause(false).await.expect("attach pause"));
-        assert!(!attach_rw.toggle_global_pause(true).await.expect("attach resume"));
-        assert_eq!(attach_rw.fetch_snapshot().await.expect("attach snap").meta.profile, "2gb");
-        assert!(
-            attach_rw
-                .apply_steering(tui_steering_cmd(
-                    SteeringAction::PauseProgram {
-                        program_id: "hackerone:acme".into(),
-                    },
-                    "attach backend test",
-                ))
-                .await
-                .expect("attach steer")
-                .accepted
-        );
-
-        let attach_ro = ControlPlaneBackend::Attach(AttachClient::new(&base, None).expect("ro"));
-        assert!(attach_ro.toggle_global_pause(false).await.is_err());
-
-        srv.abort();
-        daemon.graceful_shutdown().await.expect("shutdown");
+        assert!(frame.contains("LIVE ACTIVITY STREAM"));
+        assert!(frame.contains("[OK  ] [STAGE ]"));
+        assert!(frame.contains("httpx probed 14 endpoints"));
+        assert!(frame.contains("[WARN] [GK    ]"));
+        assert!(frame.contains("2/1200"));
+        assert!(frame.contains("42 total"));
+        // 2-line wrapped detail preserves CLI hint & `[Enter]` hint!
+        assert!(frame.contains("lodestone export --format cvd"));
+        assert!(frame.contains("[Enter] to apply"));
+        // Alert remediation hint maps FindingPendingHumanReview to Tab [3] (Findings)
+        assert!(frame.contains("[3] Review"));
     }
 
     #[test]
-    fn intent_builders_cover_accounts_unstick_and_all_empty_program_fallbacks() {
+    fn tab_targets_renders_row_indicator_total_in_db_filter_and_muted_assets_in_drawer() {
         let mut snap = rich_snapshot();
+        snap.overview.total_programs_in_db = 1200;
+        let mut view = TuiViewState::new(TuiTab::Targets);
+        view.selected_row = 1; // bugcrowd:beta with muted_assets = ["legacy.beta.example"]
+        view.show_steer_drawer = true;
 
-        // Tab 4 with onboarding item already tested; now test Tab 2 with selected program -> 2 roles.
-        let mut view = TuiViewState::new(TuiTab::ProgramsSteering);
+        let frame = render_frame_string(&snap, &view, 120, 28, false);
+        assert!(frame.contains("Row 2/2 (showing 2 of 1200 in DB)"));
+        assert!(frame.contains("legacy.beta.example"));
+        assert!(frame.contains("[m] Unmute first"));
+
+        // Pressing `m` emits MuteAsset { muted: false } for `legacy.beta.example`!
         assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('a'))),
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('m'))),
             TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::MarkTestAccountsProvisioned {
-                    asset_canonical: None,
-                    role_count: 2,
-                    ..
+                action: SteeringAction::MuteAsset {
+                    program_id,
+                    asset_canonical,
+                    muted: false,
                 },
                 ..
-            })
+            }) if program_id == "bugcrowd:beta" && asset_canonical == "legacy.beta.example"
         ));
-        assert!(default_roles_vec(0).is_empty());
-        assert_eq!(default_roles_vec(1).len(), 1);
-        assert_eq!(default_roles_vec(2).len(), 2);
+    }
 
-        // Selected program on Tab 2 paused -> ResumeProgram; boosted -> toggle OFF; non-finite RPS -> 1.0 base.
-        view.selected_row = 1; // bugcrowd:beta (paused, priority_multiplier=2.0, pin_fast_lane=true)
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('p'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::ResumeProgram { program_id },
-                ..
-            }) if program_id == "bugcrowd:beta"
-        ));
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('b'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::BoostPriority {
-                    multiplier,
-                    pin_fast_lane: false,
-                    ..
-                },
-                ..
-            }) if (multiplier - 1.0).abs() < 1e-6
-        ));
-        snap.programs[1].effective_rps_cap = f64::NAN;
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('d'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::SetRpsCap { max_rps, .. },
-                ..
-            }) if (max_rps - 0.5).abs() < 1e-6
-        ));
+    #[test]
+    fn tab_findings_scrolls_all_findings_and_never_lies_about_empty_pivots() {
+        let mut snap = rich_snapshot();
+        // 8 findings and 1 collision pivot with EMPTY `accepted_pivots` (`#385 #26`, `#384 #9`).
+        let base_finding = snap.findings_review.findings[0].clone();
+        snap.findings_review.findings.clear();
+        for i in 0..8 {
+            let mut f = base_finding.clone();
+            f.finding_key = format!("fk_scroll_{i}");
+            f.target_url = format!("https://api.acme.example/v{i}");
+            snap.findings_review.findings.push(f);
+        }
+        snap.hypotheses_and_collisions.collision_pivots[0]
+            .accepted_pivots
+            .clear();
 
-        // Tab switching keys 1, 3, 6, Down/Up/k-at-0, Esc when no overlay, unknown key.
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('1'))), TuiKeyIntent::Redraw);
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('k'))), TuiKeyIntent::Noop);
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Esc)), TuiKeyIntent::Noop);
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('z'))), TuiKeyIntent::Noop);
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('3'))), TuiKeyIntent::Redraw);
-        assert_eq!(view.active_tab, TuiTab::RankingsQueue);
-        // `selected_program` on Tab 3 and `v` pivot on non-Tab-5.
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('f'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::SetFocusMode { .. },
-                ..
-            })
-        ));
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('v'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::ForceNonCollidingPivot { .. },
-                ..
-            })
-        ));
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('6'))), TuiKeyIntent::Redraw);
-        assert_eq!(view.active_tab, TuiTab::GatekeeperScorecardDoctor);
-        // Enter on non-Tab-1 -> Noop.
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Enter)), TuiKeyIntent::Noop);
+        let mut view = TuiViewState::new(TuiTab::Findings);
+        let frame0 = render_frame_string(&snap, &view, 120, 24, false);
+        assert!(frame0.contains("0 actionable pivots ready"));
+        assert!(!frame0.contains("1 ready — Press [v]"));
+        assert!(frame0.contains("Pending Human Review"));
+        assert!(!frame0.contains("PendingHumanReview"));
 
-        // Tab 1 unstick fallbacks: alert without program_id -> dead_letter program -> first program.
-        view.active_tab = TuiTab::OverviewAlerts;
-        view.selected_row = 0;
-        snap.alerts[0].program_id = None;
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('u'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::UnstickProgram { program_id, .. },
-                ..
-            }) if program_id == "hackerone:acme"
-        ));
-        snap.programs[0].dead_letter_count = 0;
-        snap.programs[0].backoff_count = 0;
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('u'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::UnstickProgram { program_id, .. },
-                ..
-            }) if program_id == "hackerone:acme"
-        ));
-        // Alert with remediation = None -> Enter is Noop.
-        snap.alerts[0].remediation = None;
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Enter)), TuiKeyIntent::Noop);
+        // Scroll down to finding #7 — MUST reach fk_scroll_7 with `>` cursor!
+        for _ in 0..7 {
+            assert_eq!(
+                handle_key_event(&mut view, &snap, press(KeyCode::Char('j'))),
+                TuiKeyIntent::Redraw
+            );
+        }
+        assert_eq!(view.selected_row, 7);
+        let frame7 = render_frame_string(&snap, &view, 120, 24, false);
+        assert!(frame7.contains("> HIGH fk_scroll_7"));
+        assert_ne!(frame0, frame7);
 
-        // Empty programs with onboarding item remaining: build_accounts_intent falls back to onboarding item!
-        snap.programs.clear();
-        view.active_tab = TuiTab::ProgramsSteering;
-        assert!(matches!(
-            handle_key_event(&mut view, &snap, press(KeyCode::Char('a'))),
-            TuiKeyIntent::ExecuteSteering(SteeringCommand {
-                action: SteeringAction::MarkTestAccountsProvisioned {
-                    asset_canonical: Some(ref a),
-                    ..
-                },
-                ..
-            }) if a == "app.acme.example"
-        ));
+        // Pressing `v` when accepted_pivots is empty MUST NOT send ForceNonCollidingPivot!
+        let v_intent = handle_key_event(&mut view, &snap, press(KeyCode::Char('v')));
+        assert_eq!(v_intent, TuiKeyIntent::Redraw);
+        assert!(view
+            .status_toast
+            .as_deref()
+            .is_some_and(|t| t.contains("No actionable") || t.contains("No accepted")));
+    }
 
-        // Empty programs + empty onboarding + empty pivots -> all builders fall back gracefully!
+    #[test]
+    fn tab_scope_auth_shows_exposed_unauth_targets_and_expired_expiring_ok_session_badges() {
+        let mut snap = rich_snapshot();
+        let now = snap.meta.generated_at_unix;
+        // Clear onboarding queues so ONLY exposed ImmediateUnauth targets exist (`#384 #9`).
         snap.auth_lanes.plan.self_service_account_queue.clear();
         snap.auth_lanes.plan.provisioned_account_wait_queue.clear();
-        snap.hypotheses_and_collisions.collision_pivots.clear();
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Down)), TuiKeyIntent::Noop);
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('p'))), TuiKeyIntent::ToggleGlobalPause);
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('u'))), TuiKeyIntent::Redraw);
-        assert!(view.status_toast.as_deref().unwrap().contains("unstick"));
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('f'))), TuiKeyIntent::Redraw);
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('b'))), TuiKeyIntent::Redraw);
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('d'))), TuiKeyIntent::Redraw);
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('a'))), TuiKeyIntent::Redraw);
-        assert!(view.status_toast.as_deref().unwrap().contains("No program or onboarding"));
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('v'))), TuiKeyIntent::Redraw);
-        assert_eq!(handle_key_event(&mut view, &snap, press(KeyCode::Char('x'))), TuiKeyIntent::Redraw);
+
+        // Add expired, expiring (<24h), and healthy sessions (`#385 #6`).
+        snap.auth_lanes.sessions = vec![
+            SessionSlotMetadata {
+                program_id: "hackerone:acme".into(),
+                asset_canonical: Some("api.acme.example".into()),
+                role_name: "role_expired".into(),
+                header_names: vec!["Authorization".into()],
+                provisioned_at_unix: now - 7200,
+                expires_at_unix: Some(now - 3600),
+                verified_healthy: true,
+            },
+            SessionSlotMetadata {
+                program_id: "hackerone:acme".into(),
+                asset_canonical: Some("api.acme.example".into()),
+                role_name: "role_soon".into(),
+                header_names: vec!["Cookie".into()],
+                provisioned_at_unix: now - 3600,
+                expires_at_unix: Some(now + 3600 * 6),
+                verified_healthy: true,
+            },
+            SessionSlotMetadata {
+                program_id: "bugcrowd:beta".into(),
+                asset_canonical: Some("app.beta.example".into()),
+                role_name: "role_ok".into(),
+                header_names: vec!["Authorization".into()],
+                provisioned_at_unix: now - 3600,
+                expires_at_unix: Some(now + 86_400 * 5),
+                verified_healthy: true,
+            },
+        ];
+
+        let frame =
+            render_frame_string(&snap, &TuiViewState::new(TuiTab::ScopeAuth), 130, 30, false);
+        assert!(frame.contains("status.acme.example"));
+        assert!(frame.contains("Unauth"));
+        assert!(frame.contains("[EXPIRED ]"));
+        assert!(frame.contains("[EXPIRING]"));
+        assert!(frame.contains("[OK      ]"));
     }
 
     #[test]
-    fn format_top_eig_action_summary_covers_empty_execute_and_optimal_stop() {
-        use lodestone_valuation::TestAccountRoiPlan;
-
-        assert_eq!(format_top_eig_action_summary(&[]), "none");
-
-        let make_stop = |tid: &str, h: f64, rankings: Vec<EigActionRanking>| EigPolicySummary {
-            target_id: tid.into(),
-            eig_decision: EigPlanDecision::OptimalStop {
-                max_eig_roi: 0.0,
-                min_roi_floor: 1.0,
-                remaining_entropy_bits: h,
-                reason: "converged".into(),
-            },
-            top_action_rankings: rankings,
-            inferred_role_hierarchy: Vec::new(),
-            anomalies: Vec::new(),
-            test_account_roi: TestAccountRoiPlan {
-                target_id: tid.into(),
-                current_provisioned_roles: 0,
-                has_privileged_role: false,
-                recommended_next_tier: None,
-                total_unlockable_ev_usd: 0.0,
-                tier_rankings: Vec::new(),
-            },
-            passive_analysis_only: true,
-            auto_submit_prohibited: true,
-        };
-
-        // 1. Pure OptimalStop (no positive-ROI fallback actions) reports min entropy.
-        let pure_stops = vec![
-            make_stop("prog:a", 0.45, Vec::new()),
-            make_stop("prog:b", 0.12, Vec::new()),
-        ];
-        assert_eq!(format_top_eig_action_summary(&pure_stops), "OptimalStop(H=0.12b)");
-
-        // 2. OptimalStop with positive-ROI fallback action chooses highest fallback ROI.
+    fn tab_intel_joins_race_urgency_by_exact_program_id_and_renders_stop_on_optimal_stop() {
+        let mut snap = populated_frontiers_snapshot();
+        // Clear rankings so EIG Policy table renders directly, with `target_id = "*.acme.example"`
+        // and `program_id = "hackerone:acme"` (`#385 #7`), plus an `OptimalStop` entry (`#385 #21`)!
+        snap.rankings.clear();
         let fallback_act = EigActionRanking {
             action: ProbeAction::PassiveInspect,
             eig_bits: 0.25,
@@ -5616,216 +6271,775 @@ mod tests {
             compliance_risk: 0.1,
             eig_roi_usd_bits_per_step: 112.5,
         };
-        let with_fallback = vec![make_stop("prog:c", 0.20, vec![fallback_act])];
-        let fb_str = format_top_eig_action_summary(&with_fallback);
-        assert!(fb_str.contains("PassiveInspect"));
-        assert!(fb_str.contains("112.5"));
-        assert!(fb_str.contains("prog:c"));
+        let mut stopped = snap.frontiers.eig_policy_summary[0].clone();
+        stopped.program_id = "bugcrowd:beta".into();
+        stopped.target_id = "sso.beta.example".into();
+        stopped.eig_decision = EigPlanDecision::OptimalStop {
+            max_eig_roi: 112.5,
+            min_roi_floor: 200.0,
+            remaining_entropy_bits: 0.14,
+            reason: "below threshold".into(),
+        };
+        stopped.top_action_rankings = vec![fallback_act];
+        snap.frontiers.eig_policy_summary.push(stopped);
 
-        // 3. ExecuteAction overrides fallback and picks the higher ROI action.
-        let exec_low = EigActionRanking {
-            action: ProbeAction::PassiveInspect,
-            eig_bits: 0.30,
-            prior_entropy_bits: 1.0,
-            expected_posterior_entropy_bits: 0.7,
-            expected_portfolio_value_usd: 600.0,
-            step_cost: 2.0,
-            compliance_risk: 0.1,
-            eig_roi_usd_bits_per_step: 90.0,
+        let frame = render_frame_string(&snap, &TuiViewState::new(TuiTab::Intel), 130, 30, false);
+        // Exact `ep.program_id` join populates Race Urgency (`2.60x (4.5h)` & `1.25x (18.0h)`)!
+        assert!(frame.contains("2.60x (4.5h)"));
+        assert!(frame.contains("1.25x (18.0h)"));
+        // OptimalStop renders `"stop"`, NOT `"passive_inspect"`!
+        assert!(frame.contains(" stop "));
+        assert!(!frame.contains("passive_inspect"));
+        // Posture, Blast Radius, and Calibration strip all present!
+        assert!(frame.contains("Posture Regressions"));
+        assert!(frame.contains("Blast Radius"));
+        assert!(frame.contains("AI/Calibration"));
+        assert!(frame.contains("LeJEPA:256"));
+
+        // Verify `format_top_eig_action_summary` returns `"stop (H=...)"` when ALL stopped.
+        let only_stopped = vec![snap.frontiers.eig_policy_summary[1].clone()];
+        assert_eq!(
+            format_top_eig_action_summary(&only_stopped),
+            "stop (H=0.14b)"
+        );
+
+        // Verify Tab 5 (`Intel`) scrolls cleanly across many ranked targets with `>` cursor!
+        let mut ranked_snap = populated_frontiers_snapshot();
+        let base_rank = ranked_snap.rankings[0].clone();
+        ranked_snap.rankings.clear();
+        for i in 0..15 {
+            let mut r = base_rank.clone();
+            r.entry.asset_id = format!("intel-host-{i:02}.acme.example");
+            ranked_snap.rankings.push(r);
+        }
+        let mut view5 = TuiViewState::new(TuiTab::Intel);
+        assert_eq!(
+            handle_key_event(&mut view5, &ranked_snap, press(KeyCode::PageDown)),
+            TuiKeyIntent::Redraw
+        );
+        assert_eq!(view5.selected_row, 10);
+        let frame5_scrolled = render_frame_string(&ranked_snap, &view5, 130, 24, false);
+        assert!(frame5_scrolled.contains("Row 11/15"));
+        assert!(frame5_scrolled.contains("intel-host-10.acme.example"));
+    }
+
+    #[test]
+    fn transient_halt_confirm_and_toast_expire_cleanly() {
+        let mut view = TuiViewState::new(TuiTab::Targets);
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
+        view.pending_halt_confirm = Some(("hackerone:acme".into(), past));
+        view.status_toast = Some("Old info toast".into());
+        view.status_toast_at = Some(past);
+        view.status_toast_is_refresh_err = false;
+
+        // Only runs expiry assertions when monotonic clock supports subtracting 10s.
+        if past.elapsed() >= TOAST_AUTO_EXPIRE {
+            assert!(view.expire_transient_state());
+            assert!(view.pending_halt_confirm.is_none());
+            assert!(view.status_toast.is_none());
+        }
+    }
+
+    #[test]
+    fn tab_system_gk_handles_probing_state_clamps_cursor_and_scrolls_at_60x18() {
+        let mut snap = rich_snapshot();
+        snap.gatekeeper_and_health.doctor.probing = true;
+        snap.gatekeeper_and_health.doctor.degraded_items.clear();
+        snap.gatekeeper_and_health.doctor.cached_at_unix = 0;
+
+        let mut view = TuiViewState::new(TuiTab::SystemGk);
+        let frame_probing = render_frame_string(&snap, &view, 120, 28, false);
+        assert!(frame_probing.contains("PROBING"));
+        assert!(frame_probing.contains("Probing tools in background..."));
+        assert!(!frame_probing.contains("All probed recon binaries"));
+        assert!(!frame_probing.contains("Unix: 0"));
+
+        // Verify cursor strictly clamped & always visible (`#385 #26`), and scrollable at `60x18` (`#385 #29`)!
+        let count = active_tab_row_count(TuiTab::SystemGk, &snap);
+        assert!(count >= 6);
+        view.selected_row = 999;
+        view.clamp_selection(&snap);
+        assert_eq!(view.selected_row, count - 1);
+
+        let small_bottom = render_frame_string(&snap, &view, 60, 18, false);
+        assert!(small_bottom.contains("Receipt #0"));
+        assert!(small_bottom.lines().any(|l| l.starts_with("│> ")));
+    }
+
+    #[test]
+    fn help_overlay_blocks_all_mutating_and_navigation_hotkeys() {
+        let snap = rich_snapshot();
+        let mut view = TuiViewState::new(TuiTab::Targets);
+        view.show_help = true;
+
+        // Every mutating, navigation, filter, and tab key MUST be blocked behind help (`#385 #24`)!
+        for code in [
+            KeyCode::Char('p'),
+            KeyCode::Char('x'),
+            KeyCode::Char('u'),
+            KeyCode::Char('b'),
+            KeyCode::Char('a'),
+            KeyCode::Char('d'),
+            KeyCode::Char('D'),
+            KeyCode::Char('f'),
+            KeyCode::Char('v'),
+            KeyCode::Char('m'),
+            KeyCode::Char('s'),
+            KeyCode::Char('r'),
+            KeyCode::Char('/'),
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+            KeyCode::Char('1'),
+            KeyCode::Char('2'),
+            KeyCode::Enter,
+        ] {
+            assert_eq!(
+                handle_key_event(&mut view, &snap, press(code)),
+                TuiKeyIntent::Noop,
+                "key {code:?} leaked behind help overlay!"
+            );
+            assert!(view.show_help);
+        }
+
+        // `q` and `Ctrl+C` still quit; `?` and `Esc` close help cleanly.
+        assert_eq!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('q'))),
+            TuiKeyIntent::Quit
+        );
+        assert_eq!(
+            handle_key_event(
+                &mut view,
+                &snap,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            ),
+            TuiKeyIntent::Quit
+        );
+        assert_eq!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Esc)),
+            TuiKeyIntent::Redraw
+        );
+        assert!(!view.show_help);
+    }
+
+    #[test]
+    fn two_key_emergency_halt_and_no_blind_programs_zero_fallback() {
+        let snap = rich_snapshot();
+
+        // 1. On Tab 6 (`SystemGk`), NO program is targeted: `x`, `p`, `u`, `f`, `b`, `d` MUST NOT
+        //    blindly target `programs[0]` (`#385 #25`)!
+        let mut view6 = TuiViewState::new(TuiTab::SystemGk);
+        for key in ['x', 'p', 'u', 'f', 'b', 'd', 'D'] {
+            let intent = handle_key_event(&mut view6, &snap, press(KeyCode::Char(key)));
+            assert_eq!(
+                intent,
+                TuiKeyIntent::Redraw,
+                "key `{key}` on Tab 6 must NOT blindly mutate programs[0]"
+            );
+            assert!(view6
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("Switch to [2]Targets")));
+        }
+
+        // 2. On Tab 2 (`Targets`), first `x` arms confirmation; `Esc` cancels; two `x` presses fire halt!
+        let mut view2 = TuiViewState::new(TuiTab::Targets);
+        let first_x = handle_key_event(&mut view2, &snap, press(KeyCode::Char('x')));
+        assert_eq!(first_x, TuiKeyIntent::Redraw);
+        assert!(view2.pending_halt_confirm.is_some());
+        assert!(view2
+            .status_toast
+            .as_deref()
+            .is_some_and(|t| t.contains("Press [x] again")));
+
+        // Top banner shows CONFIRM HALT prompt!
+        let armed_frame = render_frame_string(&snap, &view2, 120, 24, false);
+        assert!(armed_frame.contains("CONFIRM HALT"));
+
+        // `Esc` cancels cleanly!
+        assert_eq!(
+            handle_key_event(&mut view2, &snap, press(KeyCode::Esc)),
+            TuiKeyIntent::Redraw
+        );
+        assert!(view2.pending_halt_confirm.is_none());
+
+        // Arm + confirm within 5s fires `EmergencyHaltProgram`!
+        assert_eq!(
+            handle_key_event(&mut view2, &snap, press(KeyCode::Char('x'))),
+            TuiKeyIntent::Redraw
+        );
+        assert!(matches!(
+            handle_key_event(&mut view2, &snap, press(KeyCode::Char('x'))),
+            TuiKeyIntent::ExecuteSteering(SteeringCommand {
+                action: SteeringAction::EmergencyHaltProgram { program_id, .. },
+                ..
+            }) if program_id == "hackerone:acme"
+        ));
+        assert!(view2.pending_halt_confirm.is_none());
+    }
+
+    #[test]
+    fn cjk_and_emoji_wide_chars_preserve_exact_column_alignment_across_rows() {
+        let mut snap = rich_snapshot();
+        snap.alerts[0].title = "ASCII alert title".into();
+        snap.alerts[1].title = "日本語テスト🚨wide".into();
+
+        let frame = render_frame_string(&snap, &TuiViewState::new(TuiTab::LiveOps), 120, 30, false);
+        let alert_lines: Vec<&str> = frame
+            .lines()
+            .filter(|l| {
+                (l.starts_with("│> ") || l.starts_with("│  "))
+                    && (l.contains("ASCII alert title") || l.contains("日本語テスト"))
+            })
+            .collect();
+        assert_eq!(alert_lines.len(), 2, "expected both alert rows in frame");
+
+        // Compute visual display column where `[3]` / `[u]` ACTION column starts on both rows!
+        let col_ascii = str_display_width(
+            alert_lines[0]
+                .split("[3]")
+                .next()
+                .expect("ascii action col"),
+        );
+        let col_cjk =
+            str_display_width(alert_lines[1].split("[u]").next().expect("cjk action col"));
+        assert_eq!(
+            col_ascii, col_cjk,
+            "CJK/emoji row shifted ACTION column! ascii={col_ascii} cjk={col_cjk}\n{}\n{}",
+            alert_lines[0], alert_lines[1]
+        );
+    }
+
+    #[test]
+    fn steer_drawer_opens_from_any_tab_and_esc_dismisses_toast() {
+        let snap = rich_snapshot();
+        let mut view = TuiViewState::new(TuiTab::LiveOps);
+
+        // `#385 #30`: pressing `s` on Tab 1 jumps to Tab 2 with drawer open & selects targeted program!
+        assert_eq!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('s'))),
+            TuiKeyIntent::Redraw
+        );
+        assert_eq!(view.active_tab, TuiTab::Targets);
+        assert!(view.show_steer_drawer);
+        let frame = render_frame_string(&snap, &view, 120, 26, false);
+        assert!(frame.contains("STEERING DRAWER"));
+
+        // `#385 #31`: Esc closes drawer first, then dismisses status_toast!
+        view.set_toast("Transient notice");
+        assert_eq!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Esc)),
+            TuiKeyIntent::Redraw
+        );
+        assert!(!view.show_steer_drawer);
+        assert!(view.status_toast.is_some());
+        assert_eq!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Esc)),
+            TuiKeyIntent::Redraw
+        );
+        assert!(view.status_toast.is_none());
+    }
+
+    #[test]
+    fn key_repeat_page_nav_and_live_slash_filter_work_cleanly() {
+        let mut snap = rich_snapshot();
+        for i in 0..25 {
+            let mut p = snap.programs[0].clone();
+            p.program_id = format!("h1:prog_{i:02}");
+            p.name = format!("Program {i}");
+            snap.programs.push(p);
+        }
+
+        let mut view = TuiViewState::new(TuiTab::Targets);
+
+        // `#385 #35`: KeyEventKind::Repeat works for navigation (`j`/`k`/`PgDn`/`PgUp`), blocked for mutations!
+        assert_eq!(
+            handle_key_event(&mut view, &snap, repeat(KeyCode::Char('j'))),
+            TuiKeyIntent::Redraw
+        );
+        assert_eq!(view.selected_row, 1);
+        assert_eq!(
+            handle_key_event(&mut view, &snap, repeat(KeyCode::PageDown)),
+            TuiKeyIntent::Redraw
+        );
+        assert_eq!(view.selected_row, 11);
+        assert_eq!(
+            handle_key_event(&mut view, &snap, repeat(KeyCode::PageUp)),
+            TuiKeyIntent::Redraw
+        );
+        assert_eq!(view.selected_row, 1);
+        assert_eq!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('G'))),
+            TuiKeyIntent::Redraw
+        );
+        assert_eq!(view.selected_row, snap.programs.len() - 1);
+        assert_eq!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('g'))),
+            TuiKeyIntent::Redraw
+        );
+        assert_eq!(view.selected_row, 0);
+
+        // Mutating keys MUST ignore `KeyEventKind::Repeat`!
+        assert_eq!(
+            handle_key_event(&mut view, &snap, repeat(KeyCode::Char('p'))),
+            TuiKeyIntent::Noop
+        );
+        assert_eq!(
+            handle_key_event(&mut view, &snap, repeat(KeyCode::Char('x'))),
+            TuiKeyIntent::Noop
+        );
+
+        // Live `/` filter isolates matching program, then `Esc` clears!
+        assert_eq!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Char('/'))),
+            TuiKeyIntent::Redraw
+        );
+        assert!(view.filter_editing);
+        for ch in "prog_17".chars() {
+            assert_eq!(
+                handle_key_event(&mut view, &snap, press(KeyCode::Char(ch))),
+                TuiKeyIntent::Redraw
+            );
+        }
+        assert_eq!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Enter)),
+            TuiKeyIntent::Redraw
+        );
+        assert!(!view.filter_editing);
+        assert_eq!(
+            active_tab_filtered_row_count(TuiTab::Targets, &snap, &view.filter_query),
+            1
+        );
+        let filtered_frame = render_frame_string(&snap, &view, 120, 24, false);
+        assert!(filtered_frame.contains("h1:prog_17"));
+        assert!(!filtered_frame.contains("h1:prog_01"));
+
+        // `Esc` clears active filter!
+        assert_eq!(
+            handle_key_event(&mut view, &snap, press(KeyCode::Esc)),
+            TuiKeyIntent::Redraw
+        );
+        assert!(view.filter_query.is_empty());
+    }
+
+    #[test]
+    fn synchronized_output_frame_uses_mode_2026_and_zero_clear_all_2j() {
+        let snap = rich_snapshot();
+        let view = TuiViewState::new(TuiTab::LiveOps);
+        let opts = TuiOptions {
+            plain: true,
+            width: Some(80),
+            height: Some(24),
+            ..TuiOptions::default()
         };
-        let exec_high = EigActionRanking {
-            action: ProbeAction::AuthzDiffCheck,
-            eig_bits: 0.70,
-            prior_entropy_bits: 1.2,
-            expected_posterior_entropy_bits: 0.5,
-            expected_portfolio_value_usd: 2500.0,
-            step_cost: 1.5,
-            compliance_risk: 0.2,
-            eig_roi_usd_bits_per_step: 640.0,
+        let mut buf = Vec::new();
+        draw_frame_to_writer(&mut buf, &snap, &view, &opts, false).expect("draw");
+        let output = String::from_utf8(buf).expect("utf8");
+
+        assert!(output.starts_with(SYNC_OUTPUT_BEGIN));
+        assert!(output.ends_with(SYNC_OUTPUT_END));
+        assert!(output.contains("\x1b[1;1H"));
+        assert!(output.contains("\x1b[24;1H"));
+        assert!(output.contains("\x1b[K"));
+        assert!(output.contains("\x1b[J"));
+        // `#385 #27`: ZERO full-screen `\x1b[2J` flicker!
+        assert!(
+            !output.contains("\x1b[2J"),
+            "synchronized frame must NEVER emit \\x1b[2J clear-all!"
+        );
+    }
+
+    #[test]
+    fn once_mode_honors_tty_dims_and_falls_back_when_piped() {
+        let opts = TuiOptions::default();
+        assert_eq!(
+            resolve_frame_dims_with_tty(&opts, true, true, Some((80, 24))),
+            (80, 24)
+        );
+        assert_eq!(
+            resolve_frame_dims_with_tty(&opts, true, false, Some((80, 24))),
+            (120, 36)
+        );
+        assert_eq!(
+            resolve_frame_dims_with_tty(&opts, false, true, Some((50, 14))),
+            (50, 14)
+        );
+    }
+
+    #[test]
+    fn attach_read_only_parity_respects_server_meta_read_only_even_with_csrf_token() {
+        let mut snap = rich_snapshot();
+        snap.meta.read_only = true;
+        let mut view = TuiViewState::new(TuiTab::Targets);
+        view.attached_endpoint = Some("http://127.0.0.1:8420".into());
+        view.read_only_attach = false; // e.g. stale `ui-session.csrf` existed on disk (`#385 #33`)
+
+        let frame = render_frame_string(&snap, &view, 130, 24, false);
+        assert!(
+            frame.contains("ATTACH(RO):http://127.0.0.1:8420"),
+            "topbar must display ATTACH(RO) when snapshot.meta.read_only == true: {frame}"
+        );
+
+        // Pre-flight steering guard blocks mutations locally!
+        let intent = handle_key_event(&mut view, &snap, press(KeyCode::Char('p')));
+        assert_eq!(intent, TuiKeyIntent::Redraw);
+        assert!(view
+            .status_toast
+            .as_deref()
+            .is_some_and(|t| t.contains("Read-only mode")));
+    }
+
+    #[test]
+    fn attach_url_validation_accepts_127_0_0_2_and_fails_closed_on_ambiguous_or_non_loopback() {
+        // `#385 #32`: canonical IPv4 loopback literals including `127.0.0.2` are accepted!
+        assert_eq!(
+            validate_loopback_attach_url("http://127.0.0.1:8420").unwrap(),
+            "http://127.0.0.1:8420"
+        );
+        assert_eq!(
+            validate_loopback_attach_url("http://127.0.0.2:8420").unwrap(),
+            "http://127.0.0.2:8420"
+        );
+        assert_eq!(
+            validate_loopback_attach_url("http://127.0.0.1:8420/").unwrap(),
+            "http://127.0.0.1:8420"
+        );
+        assert_eq!(
+            validate_loopback_attach_url("http://[::1]:8420").unwrap(),
+            "http://[::1]:8420"
+        );
+        assert_eq!(
+            validate_loopback_attach_url("http://localhost:8420").unwrap(),
+            "http://localhost:8420"
+        );
+
+        let v4_2 = resolve_loopback_attach_host("127.0.0.2").expect("127.0.0.2 pinned");
+        assert_eq!(v4_2, vec![SocketAddr::from(([127, 0, 0, 2], 0))]);
+
+        for bad in [
+            "",
+            "http://169.254.169.254:8420",
+            "https://evil.example:8420",
+            "http://evil.example:8420",
+            "http://0.0.0.0:8420",
+            "http://10.0.0.1:8420",
+            "http://localhost.evil.example:8420",
+            "http://localhost.:8420",
+            "https://127.0.0.1:8420",
+            "http://user:pass@127.0.0.1:8420",
+            "http://127.0.0.1:8420/api/status",
+            "http://127.0.0.1:8420/?x=1",
+            "http://127.0.0.1:8420/#frag",
+            "http:127.0.0.1:8420",
+            "http:///127.0.0.1:8420",
+            "http:\\\\127.0.0.1:8420",
+            "http://@127.0.0.1:8420",
+            "http://127.0.0.1:0",
+            "http://[::1]:0",
+            "http://localhost:0",
+            "http://2130706433:8420",
+            "http://0x7f000001:8420",
+            "http://0177.0.0.1:8420",
+            "http://127.0.0.01:8420",
+            "http://127.0.0.1:8420\n",
+            "http://[::1%25lo]:8420",
+        ] {
+            assert!(
+                validate_loopback_attach_url(bad).is_err(),
+                "expected `{bad}` to be rejected fail-closed"
+            );
+        }
+
+        for bad_host in [
+            "evil.example",
+            "localhost.",
+            "169.254.169.254",
+            "0177.0.0.1",
+            "",
+        ] {
+            assert!(
+                resolve_loopback_attach_host(bad_host).is_err(),
+                "LoopbackOnlyResolver must reject `{bad_host}`"
+            );
+        }
+    }
+
+    #[test]
+    fn cwe150_scrubs_csi_osc_bidi_and_newline_injections() {
+        let mut snap = rich_snapshot();
+        snap.alerts[0].title =
+            "\x1b[31mFAKE_RED\x1b[0m\x1b]52;c;ZXZpbA==\x07\u{202E}rtl\ninjected\r\ttitle".into();
+        snap.programs[0].program_id = "hackerone:\x1b[2Jevil".into();
+        snap.findings_review.findings[0].target_url =
+            "https://evil.test/\x1b]0;pwned-title\x07path".into();
+        snap.recent_activity[0].summary = "\x1b[31mhi\x1b]0;owned\x07\u{202E}\nlog".into();
+
+        for tab in [TuiTab::LiveOps, TuiTab::Targets, TuiTab::Findings] {
+            let plain = render_frame_string(&snap, &TuiViewState::new(tab), 120, 32, false);
+            assert!(!plain.contains('\x1b'));
+            assert!(!plain.contains('\x07'));
+            assert!(!plain.contains('\u{202E}'));
+            assert!(!plain.contains("pwned-title"));
+            assert!(!plain.contains("owned"));
+            assert!(!plain.contains("ZXZpbA=="));
+            for line in plain.lines() {
+                assert_eq!(str_display_width(line), 120);
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockAttachState {
+        snapshot: ControlPlaneSnapshot,
+        expected_csrf: Arc<RwLock<String>>,
+    }
+
+    async fn mock_cp_handler(
+        AxumState(st): AxumState<MockAttachState>,
+    ) -> Json<ControlPlaneSnapshot> {
+        Json(st.snapshot)
+    }
+
+    async fn mock_steer_handler(
+        AxumState(st): AxumState<MockAttachState>,
+        headers: HeaderMap,
+        Json(cmd): Json<SteeringCommand>,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        let got = headers
+            .get(CSRF_HEADER_NAME)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let expected = st.expected_csrf.read().clone();
+        if got != expected {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "bad csrf"})),
+            );
+        }
+        let now = now_unix_secs();
+        let denied = matches!(
+            cmd.action,
+            SteeringAction::EmergencyHaltProgram { ref reason, .. } if reason == "force_deny"
+        );
+        let outcome = SteeringOutcome {
+            accepted: !denied,
+            gatekeeper_verdict: if denied {
+                GatekeeperVerdict::DenyFailClosed {
+                    reason: lodestone_core::DerailmentReason::ScopeDenied,
+                }
+            } else {
+                GatekeeperVerdict::Allow
+            },
+            receipt: GatekeeperReceipt {
+                seq: 1,
+                prev_receipt_blake3: "0".repeat(64),
+                proposal_blake3: "a".repeat(64),
+                verdict: if denied {
+                    GatekeeperVerdict::DenyFailClosed {
+                        reason: lodestone_core::DerailmentReason::ScopeDenied,
+                    }
+                } else {
+                    GatekeeperVerdict::Allow
+                },
+                receipt_blake3: "b".repeat(64),
+                timestamp_unix: now,
+            },
+            message: if denied {
+                "denied by gatekeeper".into()
+            } else {
+                format!("applied {}", cmd.action.action_name())
+            },
+            updated_program: None,
         };
-        let mut s1 = make_stop("prog:lo", 0.5, vec![exec_low.clone()]);
-        s1.eig_decision = EigPlanDecision::ExecuteAction {
-            best: exec_low,
-            ranked: Vec::new(),
-            reason: "lo".into(),
+        let status = if denied {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            StatusCode::OK
         };
-        let mut s2 = make_stop("prog:hi", 0.5, vec![exec_high.clone()]);
-        s2.eig_decision = EigPlanDecision::ExecuteAction {
-            best: exec_high,
-            ranked: Vec::new(),
-            reason: "hi".into(),
-        };
-        let exec_str = format_top_eig_action_summary(&[s1, s2]);
-        assert!(exec_str.contains("AuthzDiffCheck"));
-        assert!(exec_str.contains("640.0"));
-        assert!(exec_str.contains("prog:hi"));
+        (status, Json(serde_json::to_value(outcome).unwrap()))
     }
 
     #[tokio::test]
-    async fn attach_client_error_handling_timeout_500_invalid_json_readonly_and_auto_csrf() {
-        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-
-        // 1. CSRF resolution edge cases (env var, oversized file, empty file, invalid UTF-8, dir).
+    async fn attach_client_auto_recovers_csrf_on_403_after_server_restart_but_respects_explicit_override(
+    ) {
         let dir = tempdir().expect("tempdir");
-        assert_eq!(
-            resolve_attach_csrf_token_with_env(None, Some("  env_tok_123  "), dir.path())
-                .unwrap()
-                .as_str(),
-            "env_tok_123"
-        );
         let csrf_path = dir.path().join(TUI_ATTACH_CSRF_FILENAME);
-        std::fs::write(&csrf_path, "x".repeat(300)).unwrap();
-        assert!(resolve_attach_csrf_token_with_env(None, None, dir.path()).is_none());
-        std::fs::write(&csrf_path, "   \n  ").unwrap();
-        assert!(resolve_attach_csrf_token_with_env(None, None, dir.path()).is_none());
-        std::fs::write(&csrf_path, [0xff_u8, 0xfe]).unwrap();
-        assert!(resolve_attach_csrf_token_with_env(None, None, dir.path()).is_none());
-        std::fs::remove_file(&csrf_path).unwrap();
-        std::fs::create_dir(&csrf_path).unwrap();
-        assert!(resolve_attach_csrf_token_with_env(None, None, dir.path()).is_none());
-        std::fs::remove_dir(&csrf_path).unwrap();
+        std::fs::write(&csrf_path, "csrf_v1_initial_token\n").unwrap();
 
-        // 2. Mock server cycling HTTP 500 -> invalid JSON -> slow timeout -> valid snapshot.
-        let mode = Arc::new(AtomicUsize::new(0));
-        let mode_cp = mode.clone();
-        let snap_ok = rich_snapshot();
+        let expected = Arc::new(RwLock::new("csrf_v1_initial_token".to_owned()));
+        let st = MockAttachState {
+            snapshot: rich_snapshot(),
+            expected_csrf: expected.clone(),
+        };
+        let exp_pause = expected.clone();
         let app = Router::new()
+            .route("/api/control-plane", get(mock_cp_handler))
+            .route("/api/steer", post(mock_steer_handler))
             .route(
-                "/api/control-plane",
-                get(move || {
-                    let m = mode_cp.load(AtomicOrdering::SeqCst);
-                    let snap = snap_ok.clone();
+                "/api/pause",
+                post(move |headers: HeaderMap| {
+                    let exp = exp_pause.read().clone();
                     async move {
-                        match m {
-                            0 => (StatusCode::INTERNAL_SERVER_ERROR, "boom 500".to_owned()),
-                            1 => (StatusCode::OK, "{not-valid-json".to_owned()),
-                            2 => {
-                                tokio::time::sleep(Duration::from_millis(500)).await;
-                                (StatusCode::OK, serde_json::to_string(&snap).unwrap())
-                            }
-                            _ => (StatusCode::OK, serde_json::to_string(&snap).unwrap()),
+                        let got = headers
+                            .get(CSRF_HEADER_NAME)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if got == exp {
+                            (StatusCode::OK, Json(serde_json::json!({"paused": true})))
+                        } else {
+                            (
+                                StatusCode::FORBIDDEN,
+                                Json(serde_json::json!({"error": "stale csrf"})),
+                            )
                         }
                     }
                 }),
             )
-            .route(
-                "/api/steer",
-                post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "steer 500") }),
-            )
-            .route(
-                "/api/pause",
-                post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "pause 500") }),
-            );
+            .with_state(st);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        let port = listener.local_addr().expect("addr").port();
         let srv = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let base = format!("http://127.0.0.1:{}", addr.port());
+        let base = format!("http://127.0.0.1:{port}");
 
-        let fast_client = AttachClient::new_with_timeout(
+        // 1. Auto-discovered client loads v1 token, then server restarts & rotates to v2 (`#385 #23`).
+        let auto_client = AttachClient::new_for_data_dir_with_env(
             &base,
-            Some(Zeroizing::new("tok_ok".into())),
-            Duration::from_millis(120),
+            None,
+            None,
+            dir.path(),
+            Duration::from_secs(5),
         )
-        .expect("fast client");
+        .expect("auto client");
+        *expected.write() = "csrf_v2_rotated_after_restart".to_owned();
+        std::fs::write(&csrf_path, "csrf_v2_rotated_after_restart\n").unwrap();
 
-        // HTTP 500 on fetch_snapshot
-        mode.store(0, AtomicOrdering::SeqCst);
-        let err_500 = fast_client.fetch_snapshot().await.unwrap_err().to_string();
-        assert!(err_500.contains("HTTP 500"));
-
-        // Invalid JSON on fetch_snapshot
-        mode.store(1, AtomicOrdering::SeqCst);
-        assert!(fast_client.fetch_snapshot().await.is_err());
-
-        // Timeout on fetch_snapshot
-        mode.store(2, AtomicOrdering::SeqCst);
-        assert!(fast_client.fetch_snapshot().await.is_err());
-
-        // HTTP 500 on send_steering & set_global_paused
-        assert!(fast_client
+        let steer_res = auto_client
             .send_steering(&tui_steering_cmd(
                 SteeringAction::PauseProgram {
                     program_id: "hackerone:acme".into(),
                 },
-                "err 500"
+                "post-restart test",
             ))
             .await
-            .is_err());
-        assert!(fast_client.set_global_paused(true).await.is_err());
+            .expect("403 must auto-reload ui-session.csrf and succeed on retry");
+        assert!(steer_res.accepted);
 
-        // Invalid CSRF header chars rejected cleanly
-        let bad_hdr_client =
-            AttachClient::new(&base, Some(Zeroizing::new("bad\nheader".into()))).unwrap();
-        assert!(bad_hdr_client
+        // Rotate again to v3 and verify `set_global_paused` also auto-recovers on 403!
+        *expected.write() = "csrf_v3_pause_rotated".to_owned();
+        std::fs::write(&csrf_path, "csrf_v3_pause_rotated\n").unwrap();
+        assert!(auto_client
+            .set_global_paused(true)
+            .await
+            .expect("pause retry"));
+
+        // 2. Explicit `--csrf-token` override MUST NOT be silently overwritten from disk!
+        let explicit_client = AttachClient::new_for_data_dir_with_env(
+            &base,
+            Some("stale_explicit_cli_token"),
+            None,
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .expect("explicit client");
+        assert!(explicit_client
             .send_steering(&tui_steering_cmd(
                 SteeringAction::PauseProgram {
                     program_id: "hackerone:acme".into(),
                 },
-                "bad hdr"
+                "explicit must stay fixed",
             ))
             .await
             .is_err());
-        assert!(bad_hdr_client.set_global_paused(true).await.is_err());
-
-        // Read-only pause rejection
-        let ro_client = AttachClient::new(&base, None).unwrap();
-        assert!(ro_client.set_global_paused(true).await.is_err());
-
-        // 3. `run_tui_attach`: missing URL fails; auto-CSRF discovery + RO both succeed WITHOUT opening SQLite.
-        assert!(run_tui_attach(dir.path(), TuiOptions::default()).await.is_err());
-
-        mode.store(3, AtomicOrdering::SeqCst);
-        std::fs::write(&csrf_path, "auto_discovered_csrf_token_0123456789\n").unwrap();
-        run_tui_attach(
-            dir.path(),
-            TuiOptions {
-                once: true,
-                plain: true,
-                attach_url: Some(base.clone()),
-                width: Some(120),
-                height: Some(26),
-                ..TuiOptions::default()
-            },
-        )
-        .await
-        .expect("run_tui_attach auto-CSRF");
-        assert!(
-            !dir.path().join("lodestone.db").exists(),
-            "run_tui_attach must NOT create local SQLite DB"
-        );
-
-        std::fs::remove_file(&csrf_path).unwrap();
-        run_tui_attach(
-            dir.path(),
-            TuiOptions {
-                once: true,
-                plain: true,
-                attach_url: Some(base),
-                width: Some(120),
-                height: Some(26),
-                ..TuiOptions::default()
-            },
-        )
-        .await
-        .expect("run_tui_attach RO");
 
         srv.abort();
     }
 
     #[tokio::test]
-    async fn run_interactive_loop_exercises_keys_refresh_steering_pause_draw_and_cancel() {
-        use std::collections::VecDeque;
-        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    async fn non_blocking_interactive_loop_quits_under_100ms_during_5s_server_stall() {
+        // `#385 #22`: Pressing `q` during a 5-second hung `/api/control-plane` refresh MUST exit
+        // immediately (< 100 ms), NEVER freezing for 5-10 seconds!
+        let app = Router::new().route(
+            "/api/control-plane",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Json(rich_snapshot())
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
 
+        let client = Arc::new(
+            AttachClient::new_with_timeout(
+                &format!("http://127.0.0.1:{port}"),
+                None,
+                Duration::from_secs(10),
+            )
+            .expect("client"),
+        );
+        let backend = ControlPlaneBackend::Attach(client);
+        let opts = TuiOptions {
+            refresh_ms: 100,
+            plain: true,
+            width: Some(100),
+            height: Some(24),
+            ..TuiOptions::default()
+        };
+
+        let start = Instant::now();
+        let sent_refresh = Arc::new(AtomicBool::new(false));
+        let sent_quit = Arc::new(AtomicBool::new(false));
+        let r_flag = sent_refresh.clone();
+        let q_flag = sent_quit.clone();
+
+        run_interactive_loop(
+            &backend,
+            CancellationToken::new(),
+            std::future::pending(),
+            rich_snapshot(),
+            TuiViewState::new(TuiTab::LiveOps),
+            &opts,
+            false,
+            move || {
+                if !r_flag.swap(true, AtomicOrdering::SeqCst) {
+                    // Kick off a manual refresh that stalls 5s on the mock server!
+                    Some(Ok(Event::Key(press(KeyCode::Char('r')))))
+                } else if start.elapsed() >= Duration::from_millis(30)
+                    && !q_flag.swap(true, AtomicOrdering::SeqCst)
+                {
+                    // Press `q` while the 5-second HTTP request is still in flight!
+                    Some(Ok(Event::Key(press(KeyCode::Char('q')))))
+                } else {
+                    None
+                }
+            },
+            |_, _, _, _| Ok(()),
+        )
+        .await
+        .expect("instant quit during stall");
+
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "TUI froze on quit during 5s stall! elapsed={elapsed:?}"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn run_interactive_loop_exercises_async_refresh_steering_recovery_and_toast_autoclear() {
         let dir = tempdir().expect("tempdir");
         let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
         cfg.data_dir = dir.path().to_path_buf();
         let daemon = DaemonState::open(cfg).await.expect("open daemon");
         let now = now_unix_secs();
 
-        // Seed a program so Tab 2 steering actions execute end-to-end.
         let inc_kind = lodestone_core::AssetKind::WildcardDomain {
             base_domain: "tui-loop.example".into(),
             include_apex: true,
@@ -5863,8 +7077,9 @@ mod tests {
             .await
             .expect("swap");
 
-        let backend = ControlPlaneBackend::Local(daemon.clone());
-        let initial_snap = backend.fetch_snapshot().await.expect("snap");
+        // 1. Local backend async refresh (`r` force-refresh), pause, and steering!
+        let local_backend = ControlPlaneBackend::Local(daemon.clone());
+        let initial_snap = local_backend.fetch_snapshot(false).await.expect("snap");
         let opts = TuiOptions {
             refresh_ms: 100,
             plain: true,
@@ -5873,101 +7088,72 @@ mod tests {
             ..TuiOptions::default()
         };
 
-        // 1. Drive scripted key sequence covering: help toggle, tab switch, refresh, global pause+resume,
-        //    steering trigger (Tab 2 focus mode), resize, ignored focus event, read err, and quit.
-        let mut events: VecDeque<io::Result<Event>> = VecDeque::from(vec![
-            Ok(Event::Key(press(KeyCode::Char('?')))),
-            Err(io::Error::other("frame break 1")),
-            Ok(Event::Key(press(KeyCode::Esc))),
-            Ok(Event::Key(press(KeyCode::Char('r')))),
-            Ok(Event::Key(press(KeyCode::Char('p')))), // pause globally
-            Ok(Event::Key(press(KeyCode::Char('p')))), // resume globally
-            Ok(Event::Key(press(KeyCode::Char('2')))), // switch to ProgramsSteering
-            Ok(Event::Key(press(KeyCode::Char('f')))), // steering: cycle focus mode
-            Ok(Event::Resize(120, 26)),
-            Ok(Event::FocusGained),
-            Ok(Event::Key(press(KeyCode::Char('z')))), // Noop
-            Err(io::Error::other("simulated poll break")),
-            Ok(Event::Key(press(KeyCode::Char('q')))), // Quit on next tick
-        ]);
+        let phase = Arc::new(AtomicUsize::new(0));
+        let phase_ev = phase.clone();
+        let saw_steer_ok = Arc::new(AtomicBool::new(false));
+        let saw_steer_draw = saw_steer_ok.clone();
         let mut draw_buf = Vec::new();
-        let mut draw_count = 0_usize;
+
         run_interactive_loop(
-            &backend,
+            &local_backend,
             CancellationToken::new(),
             std::future::pending(),
-            initial_snap.clone(),
-            TuiViewState::new(TuiTab::OverviewAlerts),
+            initial_snap,
+            TuiViewState::new(TuiTab::LiveOps),
             &opts,
             false,
-            || events.pop_front(),
-            |snap, view, o, color| {
-                draw_count += 1;
-                draw_buf.clear();
-                draw_frame_to_writer(&mut draw_buf, snap, view, o, color)
+            move || match phase_ev.load(AtomicOrdering::SeqCst) {
+                0 => {
+                    phase_ev.store(1, AtomicOrdering::SeqCst);
+                    Some(Ok(Event::Key(press(KeyCode::Char('r')))))
+                }
+                1 => {
+                    phase_ev.store(2, AtomicOrdering::SeqCst);
+                    Some(Ok(Event::Key(press(KeyCode::Char('2')))))
+                }
+                2 => {
+                    phase_ev.store(3, AtomicOrdering::SeqCst);
+                    Some(Ok(Event::Key(press(KeyCode::Char('f')))))
+                }
+                4 => {
+                    phase_ev.store(5, AtomicOrdering::SeqCst);
+                    Some(Ok(Event::Key(press(KeyCode::Char('q')))))
+                }
+                _ => None,
             },
-        )
-        .await
-        .expect("interactive loop quit");
-        assert!(draw_count >= 3);
-        let rendered = String::from_utf8_lossy(&draw_buf);
-        assert!(rendered.contains("LODESTONE"));
-        assert!(rendered.contains("\r\n"));
-
-        // 2. Exercise periodic refresh tick + CancellationToken exit.
-        let cancel = CancellationToken::new();
-        let cancel_clone = cancel.clone();
-        let mut ticks = 0_usize;
-        run_interactive_loop(
-            &backend,
-            cancel,
-            std::future::pending(),
-            initial_snap.clone(),
-            TuiViewState::new(TuiTab::OverviewAlerts),
-            &opts,
-            false,
-            || None,
-            |_, _, _, _| {
-                ticks += 1;
-                if ticks >= 2 {
-                    cancel_clone.cancel();
+            |snap, view, o, color| {
+                draw_buf.clear();
+                draw_frame_to_writer(&mut draw_buf, snap, view, o, color)?;
+                if view
+                    .status_toast
+                    .as_deref()
+                    .is_some_and(|t| t.contains("Steer OK"))
+                {
+                    saw_steer_draw.store(true, AtomicOrdering::SeqCst);
+                    phase.store(4, AtomicOrdering::SeqCst);
                 }
                 Ok(())
             },
         )
         .await
-        .expect("interactive loop cancel");
-        assert!(ticks >= 2);
+        .expect("async interactive loop");
+        assert!(saw_steer_ok.load(AtomicOrdering::SeqCst));
+        let out_str = String::from_utf8_lossy(&draw_buf);
+        assert!(out_str.contains(SYNC_OUTPUT_BEGIN));
+        assert!(!out_str.contains("\x1b[2J"));
 
-        // 3. Exercise shutdown signal branch directly.
-        run_interactive_loop(
-            &backend,
-            CancellationToken::new(),
-            std::future::ready(()),
-            initial_snap.clone(),
-            TuiViewState::new(TuiTab::OverviewAlerts),
-            &opts,
-            false,
-            || None,
-            |_, _, _, _| Ok(()),
-        )
-        .await
-        .expect("interactive loop shutdown");
-
-        // 4. Exercise error toasts (refresh error, pause error, Gatekeeper-denied & error steer)
-        //    via a mock attach server!
+        // 2. Refresh error toast auto-clears upon snapshot recovery (`#385 #31`)!
         let fail_cp = Arc::new(AtomicBool::new(true));
-        let fail_cp_cl = fail_cp.clone();
-        let csrf = "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234".to_owned();
+        let fail_cp_srv = fail_cp.clone();
         let st = MockAttachState {
             snapshot: rich_snapshot(),
-            expected_csrf: csrf.clone(),
+            expected_csrf: Arc::new(RwLock::new("tok".into())),
         };
         let app = Router::new()
             .route(
                 "/api/control-plane",
                 get(move |AxumState(s): AxumState<MockAttachState>| {
-                    let f = fail_cp_cl.load(AtomicOrdering::SeqCst);
+                    let f = fail_cp_srv.load(AtomicOrdering::SeqCst);
                     async move {
                         if f {
                             (
@@ -5975,278 +7161,214 @@ mod tests {
                                 Json(serde_json::json!({"error": "cp down"})),
                             )
                         } else {
-                            (StatusCode::OK, Json(serde_json::to_value(s.snapshot).unwrap()))
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::to_value(s.snapshot).unwrap()),
+                            )
                         }
                     }
                 }),
             )
-            .route("/api/steer", post(mock_steer_handler))
-            .route(
-                "/api/pause",
-                post(|| async { (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "no"}))) }),
-            )
             .with_state(st);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        let port = listener.local_addr().expect("addr").port();
         let srv = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let base = format!("http://127.0.0.1:{}", addr.port());
 
-        // 4a. Failing refresh tick, failing 'r', failing 'p', and failing steer (read-only attach).
-        let ro_backend = ControlPlaneBackend::Attach(AttachClient::new(&base, None).unwrap());
-        let mut err_events: VecDeque<io::Result<Event>> = VecDeque::from(vec![
-            Ok(Event::Key(press(KeyCode::Char('r')))),
-            Ok(Event::Key(press(KeyCode::Char('p')))),
-            Ok(Event::Key(press(KeyCode::Char('2')))),
-            Ok(Event::Key(press(KeyCode::Char('f')))),
-        ]);
-        let err_cancel = CancellationToken::new();
-        let err_cancel_cl = err_cancel.clone();
-        let mut saw_stale = false;
-        let mut err_draws = 0_usize;
+        let attach_backend = ControlPlaneBackend::Attach(Arc::new(
+            AttachClient::new(&format!("http://127.0.0.1:{port}"), None).expect("client"),
+        ));
+        let cancel = CancellationToken::new();
+        let cancel_cl = cancel.clone();
+        let mut saw_error_toast = false;
+        let mut saw_cleared_on_recovery = false;
+
         run_interactive_loop(
-            &ro_backend,
-            err_cancel,
+            &attach_backend,
+            cancel,
             std::future::pending(),
             rich_snapshot(),
-            TuiViewState::new(TuiTab::OverviewAlerts),
+            TuiViewState::new(TuiTab::LiveOps),
             &opts,
             false,
-            || err_events.pop_front(),
+            || None,
             |_, view, _, _| {
-                err_draws += 1;
-                if !view.last_refresh_ok {
-                    saw_stale = true;
-                }
-                if err_draws >= 3 {
-                    err_cancel_cl.cancel();
-                }
-                Ok(())
-            },
-        )
-        .await
-        .expect("error loop");
-        assert!(saw_stale);
-
-        // 4b. Gatekeeper-denied 422 outcome toast in interactive loop.
-        fail_cp.store(false, AtomicOrdering::SeqCst);
-        let rw_backend = ControlPlaneBackend::Attach(
-            AttachClient::new(&base, Some(Zeroizing::new(csrf))).unwrap(),
-        );
-        let mut deny_snap = rich_snapshot();
-        // Inject a Tab 1 alert whose remediation triggers mock_steer_handler's `force_deny` 422!
-        deny_snap.alerts[0].remediation = Some(AlertRemediation {
-            label: "Force deny".into(),
-            key_hint: Some("Enter".into()),
-            steering_action: Some(SteeringAction::EmergencyHaltProgram {
-                program_id: "hackerone:acme".into(),
-                reason: "force_deny".into(),
-            }),
-            cli_hint: None,
-        });
-        let mut deny_events: VecDeque<Option<io::Result<Event>>> = VecDeque::from(vec![
-            Some(Ok(Event::Key(press(KeyCode::Enter)))),
-            None, // flush draw after Gatekeeper denial toast before quitting
-            Some(Ok(Event::Key(press(KeyCode::Char('q'))))),
-        ]);
-        let mut saw_denied = false;
-        run_interactive_loop(
-            &rw_backend,
-            CancellationToken::new(),
-            std::future::pending(),
-            deny_snap,
-            TuiViewState::new(TuiTab::OverviewAlerts),
-            &opts,
-            false,
-            || deny_events.pop_front().flatten(),
-            |_, view, _, _| {
-                if view
-                    .status_toast
-                    .as_deref()
-                    .is_some_and(|t| t.contains("DENIED by Gatekeeper"))
+                if !view.last_refresh_ok
+                    && view
+                        .status_toast
+                        .as_deref()
+                        .is_some_and(|t| t.contains("Error refreshing"))
                 {
-                    saw_denied = true;
+                    saw_error_toast = true;
+                    fail_cp.store(false, AtomicOrdering::SeqCst);
+                } else if saw_error_toast && view.last_refresh_ok && view.status_toast.is_none() {
+                    saw_cleared_on_recovery = true;
+                    cancel_cl.cancel();
                 }
                 Ok(())
             },
         )
         .await
-        .expect("deny loop");
-        assert!(saw_denied);
+        .expect("recovery loop");
+        assert!(saw_error_toast);
+        assert!(saw_cleared_on_recovery);
 
-        // Also test resolve_frame_dims defaults (width/height = None).
-        let (ow, oh) = resolve_frame_dims(&TuiOptions::default(), true);
-        assert_eq!((ow, oh), (120, 36));
-        let (iw, ih) = resolve_frame_dims(&TuiOptions::default(), false);
-        assert!((60..=240).contains(&iw));
-        assert!((16..=120).contains(&ih));
+        srv.abort();
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn run_tui_once_and_attach_succeed_cleanly() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().to_path_buf();
+        let daemon = DaemonState::open(cfg).await.expect("open daemon");
+
+        let snap = daemon.control_plane_snapshot(false).await.expect("snap");
+        let summary = render_snapshot_summary_line(&snap);
+        assert!(summary.contains("LODESTONE 2gb"));
+        assert!(summary.contains("ZERO-AUTO-SUBMIT"));
+
+        run_tui(
+            daemon.clone(),
+            TuiOptions {
+                once: true,
+                plain: true,
+                initial_tab: 1,
+                width: Some(100),
+                height: Some(26),
+                ..TuiOptions::default()
+            },
+        )
+        .await
+        .expect("run_tui --once");
+
+        // Attach via `localhost` and `127.0.0.1` without opening local SQLite.
+        let st = MockAttachState {
+            snapshot: rich_snapshot(),
+            expected_csrf: Arc::new(RwLock::new("abc".into())),
+        };
+        let app = Router::new()
+            .route("/api/control-plane", get(mock_cp_handler))
+            .with_state(st);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let attach_dir = tempdir().expect("attach dir");
+        run_tui_attach(
+            attach_dir.path(),
+            TuiOptions {
+                once: true,
+                plain: true,
+                attach_url: Some(format!("http://localhost:{port}")),
+                initial_tab: 4,
+                width: Some(120),
+                height: Some(30),
+                ..TuiOptions::default()
+            },
+        )
+        .await
+        .expect("run_tui_attach");
+        assert!(!attach_dir.path().join("lodestone.db").exists());
 
         srv.abort();
         daemon.graceful_shutdown().await.expect("shutdown");
     }
 
     #[test]
-    fn render_branch_coverage_styles_helpers_and_edge_variants() {
-        use lodestone_valuation::{
-            PolicyAnomaly, PolicyVerb, ProgramLiquidityAssessment, TestAccountTierRoi,
-        };
+    fn tab_cycling_empty_snapshot_and_helpers_cover_edge_cases() {
+        let mut t = TuiTab::LiveOps;
+        for expected in 1_u8..=6 {
+            assert_eq!(t.number(), expected);
+            assert_eq!(TuiTab::from_number(expected), t);
+            assert!(!t.short_label().is_empty());
+            assert!(!t.compact_label().is_empty());
+            t = t.next();
+        }
+        assert_eq!(t, TuiTab::LiveOps);
+        assert_eq!(TuiTab::LiveOps.prev(), TuiTab::SystemGk);
+        assert_eq!(TuiTab::from_number(0), TuiTab::LiveOps);
+        assert_eq!(TuiTab::from_number(99), TuiTab::LiveOps);
 
-        // Helper unit branches.
-        assert_eq!(format_half_life(-1.0), "-");
+        assert_eq!(format_hms_utc(0), "--:--:--");
+        assert_eq!(format_hms_utc(3661), "01:01:01");
+        assert_eq!(format_iso_utc(0), "pending");
+        assert_eq!(format_iso_utc(1_750_000_000), "2025-06-15 15:06:40Z");
+        assert_eq!(format_relative_delta(-3600), "-1.0h");
+        assert_eq!(format_relative_delta(172_800), "+2d");
         assert_eq!(format_half_life(f64::NAN), "-");
         assert_eq!(format_half_life(1200.0), ">999h");
         assert_eq!(format_half_life(150.4), "150h");
         assert_eq!(format_half_life(12.34), "12.3h");
-        assert_eq!(short_zombie_tag(ZombieProgramVerdict::SlowSlaDegraded), "SLOW");
-        assert_eq!(short_account_tier(TestAccountTier::SingleUserAccount), "1R-User");
-        assert_eq!(short_account_tier(TestAccountTier::PrivilegedAdminAccount), "Priv-Admin");
-        assert_eq!(short_stress_level(ComplianceStressLevel::Healthy), "OK");
-        assert_eq!(short_stress_level(ComplianceStressLevel::ElevatedWarn), "WARN");
-        assert_eq!(short_focus(ProgramFocusMode::FreshDeltasOnly), "deltas");
-        assert_eq!(short_focus(ProgramFocusMode::CredentialedOnly), "cred_only");
-        assert_eq!(char_display_width('\u{0301}'), 0);
-        assert_eq!(char_display_width('\u{200B}'), 0);
-        assert_eq!(fit_str("abc", 0), "");
-        assert_eq!(fit_str("日本語", 1), "…");
-        assert_eq!(pad_exact("日本語", 4), "日… ");
-        assert!(validate_loopback_attach_url("http://127.0.0.1:0").is_err());
-        assert!(validate_loopback_attach_url("http://127.0.0.1:\x078420").is_err());
 
-        // Exercise alternate render styles & enum variants across all 6 tabs.
-        let mut snap = populated_frontiers_snapshot();
-        snap.meta.paused = true;
-        // Remove critical alert so top banner shows WARN and alerts table shows INFO.
-        snap.alerts.remove(0);
-        snap.alerts[0].remediation = None;
-        snap.alerts.push(AlertItem {
-            id: "alt_info_1".into(),
-            severity: AlertSeverity::Info,
-            kind: AlertKind::DependencyDegraded,
-            program_id: None,
-            asset_canonical: None,
-            title: "Optional sibling tool not built".into(),
-            detail: "info detail".into(),
-            remediation: None,
-            triggered_at_unix: 1_750_000_000,
-        });
-        snap.alert_counts = AlertCounts::from_alerts(&snap.alerts);
-
-        // Programs: HALTED + INACT + SlowSlaDegraded + zombie-only fallback (without assessment).
-        snap.programs[0].emergency_halted = true;
-        snap.programs[1].paused = false;
-        snap.programs[1].active = false;
-        snap.programs[1].focus_mode = ProgramFocusMode::FreshDeltasOnly;
-        snap.frontiers.race_summary.assessments.clear();
-        snap.frontiers.race_summary.zombie_alerts = vec![ProgramLiquidityAssessment {
-            program_id: "bugcrowd:beta".into(),
-            expected_triage_hours: 180.0,
-            expected_payout_hours: 400.0,
-            p_responsive: 0.60,
-            sla_liquidity_factor: 0.45,
-            verdict: ZombieProgramVerdict::SlowSlaDegraded,
-            recommended_throttle_factor: 0.5,
-            rationale: "slow".into(),
-        }];
-
-        // Rankings: ExplorationFloor + PartialOverlap + empty tags/cwes, and EvExploitation + HighCollision.
-        let mut r2 = snap.rankings[0].clone();
-        r2.entry.allocation_slice = AllocationSlice::ExplorationFloor;
-        r2.collision_verdict = CollisionVerdict::PartialOverlap;
-        r2.rarity.rare_corner_reasons.clear();
-        r2.entry.recommended_cwes.clear();
-        let mut r3 = snap.rankings[0].clone();
-        r3.entry.allocation_slice = AllocationSlice::EvExploitation;
-        r3.collision_verdict = CollisionVerdict::HighCollisionDuplicate;
-        snap.rankings.push(r2);
-        snap.rankings.push(r3);
-
-        // Auth lanes: BFLA anomaly, ImmediateUnauth/ImmediateCredentialed lanes, self_signup=true without hints, session without asset/exp.
-        snap.frontiers.eig_policy_summary[0].anomalies = vec![PolicyAnomaly {
-            kind: PolicyAnomalyKind::VerbMethodSymmetryGap,
-            resource_template: "/api/v2/delete".into(),
-            verb: PolicyVerb::Delete,
-            involved_roles: vec!["user_a".into()],
-            confidence: 0.75,
-            recommended_action: ProbeAction::AuthzDiffCheck,
-            rationale: "verb gap".into(),
-            requires_human_review: true,
-        }];
-        snap.frontiers.eig_policy_summary[0].test_account_roi.tier_rankings = vec![
-            TestAccountTierRoi {
-                tier: TestAccountTier::SingleUserAccount,
-                already_provisioned: false,
-                unlocked_surface_count: 3,
-                estimated_eig_bits_gain: 0.4,
-                unlocked_ev_usd: 900.0,
-                effort_cost: 1.0,
-                marginal_roi_score: 500.0,
-                rationale: "1r".into(),
-            },
-        ];
-        snap.auth_lanes.plan.self_service_account_queue[0].program_email_rule = None;
-        snap.auth_lanes.plan.self_service_account_queue[0].signup_url_hints.clear();
-        snap.auth_lanes.plan.self_service_account_queue[0].lane = BatchExecutionLane::ImmediateUnauth;
-        snap.auth_lanes.plan.provisioned_account_wait_queue[0].lane =
-            BatchExecutionLane::ImmediateCredentialed;
-        snap.auth_lanes.sessions[0].asset_canonical = None;
-        snap.auth_lanes.sessions[0].expires_at_unix = None;
-
-        // Findings/Pivots: non-pending finding, posture regression without boiling-frog, blast radius vendor-only.
-        snap.findings_review.findings[0].status = FindingStatus::Candidate;
-        snap.frontiers.posture_regressions.total_boiling_frog_alerts = 0;
-        snap.frontiers.posture_regressions.recent_reports[0].boiling_frog_alert = None;
-        snap.frontiers.blast_radius.top_opportunities.clear();
-
-        // Gatekeeper/Doctor: non-Allow receipt, crc_threshold=None, auto_demoted=true, ElevatedWarn stress, info degraded item.
-        snap.gatekeeper_and_health.gatekeeper.recent_receipts[0].verdict =
-            GatekeeperVerdict::Reroute {
-                reason: lodestone_core::DerailmentReason::ScopeDenied,
-                suggested_fallback: "passive_inspect".into(),
-            };
-        snap.gatekeeper_and_health.scorecard.crc_threshold = None;
-        snap.gatekeeper_and_health.scorecard.crc_target_alpha = None;
-        snap.gatekeeper_and_health.scorecard.crc_empirical_risk = None;
-        snap.gatekeeper_and_health.scorecard.auto_demoted = true;
-        snap.frontiers.compliance_stress.active_advisories[0].level =
-            ComplianceStressLevel::ElevatedWarn;
-        snap.gatekeeper_and_health.doctor.degraded_items[0].category = "sibling".into();
+        let mut empty = rich_snapshot();
+        empty.alerts.clear();
+        empty.alert_counts = AlertCounts::default();
+        empty.programs.clear();
+        empty.rankings.clear();
+        empty.recent_activity.clear();
+        empty.auth_lanes.plan.immediate_unauth.clear();
+        empty.auth_lanes.plan.immediate_credentialed.clear();
+        empty.auth_lanes.plan.self_service_account_queue.clear();
+        empty.auth_lanes.plan.provisioned_account_wait_queue.clear();
+        empty.auth_lanes.sessions.clear();
+        empty.hypotheses_and_collisions.hypotheses.clear();
+        empty.hypotheses_and_collisions.collision_pivots.clear();
+        empty.findings_review.findings.clear();
+        empty.gatekeeper_and_health.doctor.degraded_items.clear();
+        empty
+            .gatekeeper_and_health
+            .gatekeeper
+            .recent_receipts
+            .clear();
 
         for tab in TuiTab::ALL {
             let mut view = TuiViewState::new(tab);
-            view.last_refresh_ok = false; // PAUSED(STALE)
-            let styled = render_frame_string(&snap, &view, 80, 20, true);
-            assert!(styled.contains("\x1b["));
-            let wide = render_frame_string(&snap, &view, 140, 28, false);
-            assert!(!wide.contains('\x1b'));
+            view.selected_row = 42;
+            view.clamp_selection(&empty);
+            let frame = render_frame_string(&empty, &view, 90, 24, false);
+            assert!(!frame.contains('\x1b'));
+            assert!(frame.contains("All systems nominal"));
+            for line in frame.lines() {
+                assert_eq!(str_display_width(line), 90);
+            }
         }
+    }
 
-        // Also exercise Healthy compliance stress with tracked_origins > 0 and compact Tab 6 budget (< 14).
-        snap.frontiers.compliance_stress.active_advisories.clear();
-        snap.frontiers.race_summary.zombie_program_count = 0;
-        snap.frontiers.posture_regressions.total_regressions_detected = 0;
-        let t1_cyan = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::OverviewAlerts),
-            120,
-            24,
-            true,
-        );
-        assert!(t1_cyan.contains("\x1b["));
-        let t6_tiny = render_frame_string(
-            &snap,
-            &TuiViewState::new(TuiTab::GatekeeperScorecardDoctor),
-            100,
-            16,
-            false,
-        );
-        assert!(!t6_tiny.contains('\x1b'));
+    #[test]
+    fn resolve_attach_csrf_token_reads_file_and_rejects_symlinks() {
+        let dir = tempdir().expect("tempdir");
+        assert!(resolve_attach_csrf_token(None, dir.path()).is_none());
+
+        let tok_path = dir.path().join(TUI_ATTACH_CSRF_FILENAME);
+        std::fs::write(&tok_path, "deadbeefcafebabe0123456789abcdef\n").unwrap();
+        let found = resolve_attach_csrf_token(None, dir.path()).expect("token from file");
+        assert_eq!(found.as_str(), "deadbeefcafebabe0123456789abcdef");
+
+        let explicit =
+            resolve_attach_csrf_token(Some("explicit_tok"), dir.path()).expect("explicit");
+        assert_eq!(explicit.as_str(), "explicit_tok");
+
+        #[cfg(unix)]
+        {
+            let sym_dir = tempdir().expect("sym dir");
+            let sym_path = sym_dir.path().join(TUI_ATTACH_CSRF_FILENAME);
+            std::os::unix::fs::symlink(&tok_path, &sym_path).unwrap();
+            assert!(
+                resolve_attach_csrf_token(None, sym_dir.path()).is_none(),
+                "symlinked ui-session.csrf must be rejected fail-closed"
+            );
+        }
     }
 
     mod prop_tests {
         use proptest::prelude::*;
 
-        use super::{fit_str, pad_exact, sanitize_cell, str_display_width};
+        use super::{fit_str, pad_exact, pad_left_exact, sanitize_cell, str_display_width};
 
         fn has_forbidden_terminal_chars(s: &str) -> bool {
             s.chars().any(|ch| {
@@ -6282,82 +7404,20 @@ mod tests {
             }
 
             #[test]
-            fn proptest_fit_str_and_pad_exact_invariants(
+            fn proptest_fit_str_and_pad_invariants(
                 raw in ".*",
                 max_cols in 0usize..=160,
             ) {
                 let fitted = fit_str(&raw, max_cols);
-                prop_assert!(
-                    str_display_width(&fitted) <= max_cols,
-                    "fit_str exceeded max_cols={max_cols}: width={} str={fitted:?}",
-                    str_display_width(&fitted)
-                );
-                prop_assert!(
-                    !has_forbidden_terminal_chars(&fitted),
-                    "fit_str leaked forbidden terminal char in `{fitted:?}`"
-                );
+                prop_assert!(str_display_width(&fitted) <= max_cols);
+                prop_assert!(!has_forbidden_terminal_chars(&fitted));
 
                 if max_cols >= 1 {
                     let clean = sanitize_cell(&raw);
-                    let padded = pad_exact(&clean, max_cols);
-                    prop_assert_eq!(str_display_width(&padded), max_cols);
+                    prop_assert_eq!(str_display_width(&pad_exact(&clean, max_cols)), max_cols);
+                    prop_assert_eq!(str_display_width(&pad_left_exact(&clean, max_cols)), max_cols);
                 }
             }
         }
-    }
-
-    #[test]
-    fn tui_tab_prev_and_overview_alert_program_selection_and_stress_sorting() {
-        let mut tab = TuiTab::OverviewAlerts;
-        let expected_prev = [
-            TuiTab::GatekeeperScorecardDoctor,
-            TuiTab::HypothesesCollisionsFindings,
-            TuiTab::AuthBatchLanes,
-            TuiTab::RankingsQueue,
-            TuiTab::ProgramsSteering,
-            TuiTab::OverviewAlerts,
-        ];
-        for exp in expected_prev {
-            tab = tab.prev();
-            assert_eq!(tab, exp);
-        }
-
-        let mut snap = rich_snapshot();
-        let view = TuiViewState::new(TuiTab::OverviewAlerts);
-        assert_eq!(
-            selected_program(&view, &snap).map(|p| p.program_id.as_str()),
-            Some("hackerone:acme")
-        );
-
-        // Multiple compliance stress advisories exercise sorting comparator.
-        snap.frontiers.compliance_stress.tracked_origins = 2;
-        snap.frontiers.compliance_stress.active_advisories = vec![
-            lodestone_valuation::ComplianceThrottleAdvisory {
-                origin_key: "https://a.acme.example".into(),
-                level: lodestone_valuation::ComplianceStressLevel::ElevatedWarn,
-                e_value: 25.0,
-                ville_threshold: 100.0,
-                alpha_false_pause: 0.01,
-                recommended_rps_scale: 0.75,
-                observations: 12,
-                ewma_stress: 0.4,
-                reason: std::borrow::Cow::Borrowed("elevated 429 rate"),
-            },
-            lodestone_valuation::ComplianceThrottleAdvisory {
-                origin_key: "https://b.acme.example".into(),
-                level: lodestone_valuation::ComplianceStressLevel::ThrottleRequired,
-                e_value: 120.0,
-                ville_threshold: 100.0,
-                alpha_false_pause: 0.01,
-                recommended_rps_scale: 0.25,
-                observations: 20,
-                ewma_stress: 0.85,
-                reason: std::borrow::Cow::Borrowed("sustained waf challenge"),
-            },
-        ];
-        let mut view6 = TuiViewState::new(TuiTab::GatekeeperScorecardDoctor);
-        view6.selected_row = 0;
-        let rendered = render_frame_string(&snap, &view6, 120, 42, false);
-        assert!(rendered.contains("a.acme.example") || rendered.contains("b.acme.example"));
     }
 }

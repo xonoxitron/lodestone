@@ -2,7 +2,7 @@
 
 **LODESTONE** is engineered from the ground up to run 24/7 inside inexpensive rented Linux pods (`2 GB`, `4 GB`, or `8 GB` RAM) with zero Redis, zero PostgreSQL, zero Kafka, and zero OOMKills.
 
-> **Visual Reference:** See runtime and persistence topologies in [`docs/VISUAL_ARCHITECTURE.md`](VISUAL_ARCHITECTURE.md) — [Diagram 12 (SQLite WAL v2 Schema and 15-Table ACI CRDT Entities)](VISUAL_ARCHITECTURE.md#12-sqlite-wal-v2-schema-and-15-table-aci-crdt-sync-entities), [Diagram 16 (End-to-End Autonomous Cycle Heartbeat)](VISUAL_ARCHITECTURE.md#16-end-to-end-autonomous-cycle-heartbeat), and [Diagram 17 (Small-Pod 2-4-8 GB and Multi-Pod ACI CRDT Fleet Topology)](VISUAL_ARCHITECTURE.md#17-small-pod-2-4-8-gb-and-multi-pod-aci-crdt-fleet-topology).
+> **Visual Reference:** See runtime and persistence topologies in [`docs/VISUAL_ARCHITECTURE.md`](VISUAL_ARCHITECTURE.md) — [Diagram 12 (SQLite WAL v5 Schema and 15-Table ACI CRDT Entities)](VISUAL_ARCHITECTURE.md#12-sqlite-wal-v5-schema-and-15-table-aci-crdt-sync-entities), [Diagram 16 (End-to-End Autonomous Cycle Heartbeat)](VISUAL_ARCHITECTURE.md#16-end-to-end-autonomous-cycle-heartbeat), and [Diagram 17 (Small-Pod 2-4-8 GB and Multi-Pod ACI CRDT Fleet Topology)](VISUAL_ARCHITECTURE.md#17-small-pod-2-4-8-gb-and-multi-pod-aci-crdt-fleet-topology).
 
 ---
 
@@ -29,7 +29,7 @@ Pre-validated profiles live under [`deploy/`](../deploy/). Override at runtime w
 
 | Component | Budgeted Ceiling | Measured Release Footprint |
 | :--- | :---: | :---: |
-| LODESTONE Tier 0 + Tier 1 + 6 SOTA Frontiers (`LeJEPA` + `MPC` + `Bandit` + `Whittle` + `CRC`) | `<= 50 MiB` | **`10.06 MiB` host steady RSS** (`4.71 MiB` `doctor` / `7.71 MiB` `daemon` / `9.47 MiB` `ui+tui` / `11.42 MiB` `bench` / `12.74 MiB` full `demo` kernel `memory.peak` in hardened `120.53 MiB` `2 GB` Docker container) |
+| LODESTONE Tier 0 + Tier 1 + 6 SOTA Frontiers (`LeJEPA` + `MPC` + `Bandit` + `Whittle` + `CRC`) | `<= 50 MiB` | **`10.06 MiB` host steady RSS** (`4.71 MiB` `doctor` / `7.71 MiB` `daemon` / `9.47 MiB` `ui+tui` / `11.42 MiB` `bench` / `12.74 MiB` full `demo` kernel `memory.peak` in hardened `124.97 MiB` `2 GB` Docker container) |
 | SQLite WAL Writer + 2 Read-Only Connections (`cache_size=-4000`, `mmap=0`, `wal_autocheckpoint=4096`) | `<= 32 MiB` | `16.09 MiB` under 4-writer storm (`55.2x` smaller than `887.50 MiB`) · `62/62` EQP clean |
 | Active Child Subprocess (`GOMEMLIMIT=700MiB`, `GOGC=50`, `1 MiB` line cap) | `<= 768 MiB` | Hard-capped by Go soft GC + watchdog |
 | In-Memory Chaos Streaming Buffer (`max_chaos_zip_bytes = 25 MiB`) | `<= 96 MiB` | Zero `.zip` disk retention |
@@ -50,13 +50,13 @@ Polls container/host memory pressure every `watchdog_poll_ms` (`1000 ms` default
 
 ---
 
-## 3. Brokerless SQLite WAL Architecture & Schema v2 (`crates/lodestone-store`)
+## 3. Brokerless SQLite WAL Architecture & Schema v5 (`crates/lodestone-store`)
 
-LODESTONE uses a **dedicated OS-thread single-writer WAL actor** paired with a profile-sized `spawn_blocking` read-only pool (`PRAGMA query_only = ON`) across **`24` canonical tables** (`CURRENT_SCHEMA_VERSION = 2`):
+LODESTONE uses a **dedicated OS-thread single-writer WAL actor** paired with a profile-sized `spawn_blocking` read-only pool (`PRAGMA query_only = ON`) across **`26` tables** (`24` canonical core tables + `lodestone_search_fts_map` + FTS5 BM25 virtual index `lodestone_search_fts`, `CURRENT_SCHEMA_VERSION = 5`):
 
-- **Zero `SQLITE_BUSY` Contention:** Sole `SQLITE_OPEN_READ_WRITE` connection sets `PRAGMA synchronous = NORMAL; busy_timeout = 15000; wal_autocheckpoint = 0`, separating immediate `BEGIN IMMEDIATE` lease/swap RPCs from semaphore-bounded (`OwnedSemaphorePermit`) batched telemetry writes.
-- **Deterministic WAL Truncation:** Periodic `PASSIVE` checkpoints run during idle ticks; whenever WAL size exceeds `32 MiB` or watchdog pressure hits `>= 85%`, an explicit `TRUNCATE` checkpoint shrinks the `-wal` file back to zero bytes.
-- **`EXPLAIN QUERY PLAN`-Verified Schema v2 Indexes:** Migration v2 installs composite covering indexes across hot lease (`idx_work_units_ready_v2`, `idx_work_units_resume`, `idx_work_units_program_status_prio`), findings (`idx_findings_program_status_seen`), deltas (`idx_delta_events_program_kind_time`), hypotheses (`idx_hypotheses_program_state_odds`), and calibration (`idx_calibration_telemetry_task_v2`) queries, eliminating full-table scans and temporary B-tree sorts.
+- **Zero `SQLITE_BUSY` Contention:** Sole `SQLITE_OPEN_READ_WRITE` connection sets `PRAGMA synchronous = NORMAL; busy_timeout = 15000; wal_autocheckpoint = 4096`, separating immediate `BEGIN IMMEDIATE` lease/swap RPCs from semaphore-bounded (`OwnedSemaphorePermit`) batched telemetry writes.
+- **Deterministic WAL Truncation:** `wal_autocheckpoint = 4096` caps WAL growth automatically (`16.09 MiB` under a 4-writer 19.7k-txn storm), complemented by periodic `PASSIVE` checkpoints during idle ticks and explicit `TRUNCATE` checkpoints whenever WAL size exceeds `32 MiB` or watchdog pressure hits `>= 85%`.
+- **`EXPLAIN QUERY PLAN`-Verified Schema v5 Indexes & FTS5 Search:** Migrations install `62/62` `EXPLAIN QUERY PLAN`-clean covering indexes (`0 SCAN`, `0 TEMP B-TREE`) across hot lease (`idx_work_units_ready_v2`, `idx_work_units_resume`, `idx_work_units_program_status_prio`), findings (`idx_findings_program_status_seen`), deltas (`idx_delta_events_program_kind_time`), hypotheses (`idx_hypotheses_program_state_odds`), calibration (`idx_calibration_telemetry_task_v2`), and all 15 CRDT queries, plus full-text BM25 search via `lodestone_search_fts` (`lodestone search` / MCP `state_search`).
 - **Resumable Work-Unit Lease Engine:** Leased jobs use fenced `(worker_id, attempt_count)` transitions, refund `attempt_count` on watchdog preemption (`preempt_work_unit`), retry transient failures up to `max_attempts = 3`, and transition revoked or permanently failed work into immutable terminal states (`CancelledScopeRevoked`, `FailedPermanent`, `Completed`).
 - **Live Per-Bounty Steering & Auth-Lane Conservation:** Per-program steering overrides and strictly non-secret `SessionSlotMetadata` persist atomically in `0o600` `<data_dir>/steering-state.json` (zero session tokens on disk), while `BatchLanePartitioner` strictly honors `PodProfile::budget().max_external_procs` and `ShardConfig::owns_asset` so workers never starve or waste pod RPS on uncredentialed login walls.
 
@@ -73,7 +73,7 @@ flowchart LR
     end
 
     subgraph P0["Pod 0 (--shard-index 0 --shard-total 2)"]
-        DB0["SQLite WAL\n24 Tables"]
+        DB0["SQLite WAL v5\n26 Tables (incl. FTS5)"]
         EXP0["sync export --since C0\n15-Table Atomic MVCC Snapshot\nRFC 8785 JCS + Gzip"]
         SIG0["RFC 6962 Merkle v2\n(BLAKE3 + SHA-256)\n+ Ed25519 Signature"]
     end
@@ -81,7 +81,7 @@ flowchart LR
     subgraph P1["Pod 1 (--shard-index 1 --shard-total 2)"]
         VER1["sync import --pubkey HEX\nverify_strict + Merkle v2\n(<= 64 MiB uncompressed cap)"]
         CRDT1["Atomic BEGIN IMMEDIATE\nACI CRDT Merge\n(LWW + Union + Additive Bandit)"]
-        DB1["SQLite WAL\n24 Tables"]
+        DB1["SQLite WAL v5\n26 Tables (incl. FTS5)"]
     end
 
     JCH --> P0
@@ -117,7 +117,7 @@ lodestone --config deploy/pod-4gb.toml sync status --json
 ### Hardened Multi-Stage Container ([`Dockerfile`](../Dockerfile))
 
 - Builder: `rust:1.96-slim-bookworm`; Runtime: `debian:bookworm-slim` with `tini` PID-1, `ca-certificates`, and non-root user `lodestone` (`UID 10001`).
-- Compose manifests ([`docker-compose.2gb.yml`](../deploy/docker-compose.2gb.yml), [`docker-compose.4gb.yml`](../deploy/docker-compose.4gb.yml), [`docker-compose.8gb.yml`](../deploy/docker-compose.8gb.yml)) enforce `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges: true`, and loopback-pinned UI ports (`127.0.0.1:8420:8420`).
+- Compose manifests ([`docker-compose.2gb.yml`](../deploy/docker-compose.2gb.yml), [`docker-compose.4gb.yml`](../deploy/docker-compose.4gb.yml), [`docker-compose.8gb.yml`](../deploy/docker-compose.8gb.yml)) enforce `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges: true`, and intentionally omit `ports:` because `lodestone ui` fail-closed binds strictly to container loopback (`127.0.0.1:8420`); access the UI via host `lodestone ui` against the shared volume or an SSH/exec loopback tunnel.
 
 ```bash
 # Build image and run 2 GB cgroup-capped smoke test (doctor + demo)
@@ -129,11 +129,12 @@ docker compose -f deploy/docker-compose.4gb.yml up -d
 
 ### Hardened `systemd` Service ([`deploy/lodestone.service`](../deploy/lodestone.service))
 
-Provides cgroup v2 `MemoryHigh`, `MemoryMax`, `CPUQuota`, `ProtectSystem=strict`, `PrivateTmp=true`, `NoNewPrivileges=true`, and clean `SIGINT` shutdown draining the SQLite WAL writer actor:
+Provides cgroup v2 `MemoryHigh`, `MemoryMax`, `CPUQuota`, `ProtectSystem=strict`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, and clean `SIGINT` shutdown draining the SQLite WAL writer actor:
 
 ```bash
+sudo useradd --system --home-dir /var/lib/lodestone --shell /usr/sbin/nologin lodestone || true
 sudo install -m 0755 target/release/lodestone /usr/local/bin/lodestone
-sudo install -m 0644 deploy/pod-4gb.toml /etc/lodestone/pod-4gb.toml
+sudo install -D -m 0644 deploy/pod-4gb.toml /etc/lodestone/pod-4gb.toml
 sudo install -m 0644 deploy/lodestone.service /etc/systemd/system/lodestone.service
 sudo systemctl daemon-reload && sudo systemctl enable --now lodestone
 ```

@@ -116,7 +116,11 @@ impl WelfordNormalizer {
 
     /// Updates running statistics with `raw` and writes clipped z-scores into `out`.
     pub(crate) fn update_and_normalize_into(&mut self, raw: &[f32], out: &mut [f32]) {
-        let len = self.dim.min(raw.len()).min(self.mean.len()).min(self.m2.len());
+        let len = self
+            .dim
+            .min(raw.len())
+            .min(self.mean.len())
+            .min(self.m2.len());
         if self.dim_counts.len() != self.dim {
             self.dim_counts = vec![self.count; self.dim];
         }

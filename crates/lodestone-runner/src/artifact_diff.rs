@@ -741,14 +741,12 @@ fn balanced_group_inner_range(
     let raw_close = jump.get(open).copied().unwrap_or(bound);
     let close = raw_close.min(bound);
     let inner_start = open.saturating_add(1).min(bound);
-    let inner_end = if raw_close <= bound
-        && close > inner_start
-        && tokens.get(close - 1) == Some(close_tok)
-    {
-        close - 1
-    } else {
-        close.max(inner_start)
-    };
+    let inner_end =
+        if raw_close <= bound && close > inner_start && tokens.get(close - 1) == Some(close_tok) {
+            close - 1
+        } else {
+            close.max(inner_start)
+        };
     (inner_start, inner_end, close.max(inner_start))
 }
 
@@ -795,21 +793,13 @@ fn parse_graphql_sdl(sdl: &str) -> ParsedGraphQlSchema {
     while i < tokens.len() {
         if matches!(tokens.get(i), Some(GqlTok::Ident(s)) if s == "schema") {
             if let Some(open) = find_block_brace_open(&tokens, &jump, i + 1) {
-                let (inner_start, inner_end, close) = balanced_group_inner_range(
-                    &tokens,
-                    &jump,
-                    open,
-                    tokens.len(),
-                    &GqlTok::RBrace,
-                );
+                let (inner_start, inner_end, close) =
+                    balanced_group_inner_range(&tokens, &jump, open, tokens.len(), &GqlTok::RBrace);
                 let block = tokens.get(inner_start..inner_end).unwrap_or(&[]);
                 let mut j = 0_usize;
                 while j + 2 < block.len() {
-                    if let (
-                        Some(GqlTok::Ident(k)),
-                        Some(GqlTok::Colon),
-                        Some(GqlTok::Ident(v)),
-                    ) = (block.get(j), block.get(j + 1), block.get(j + 2))
+                    if let (Some(GqlTok::Ident(k)), Some(GqlTok::Colon), Some(GqlTok::Ident(v))) =
+                        (block.get(j), block.get(j + 1), block.get(j + 2))
                     {
                         if k == "query" {
                             query_type.clone_from(v);
@@ -923,7 +913,12 @@ fn parse_graphql_fields_tokens(
                 cursor += 1;
             }
             if cursor < limit && matches!(tokens.get(cursor), Some(GqlTok::LParen)) {
-                cursor = jump.get(cursor).copied().unwrap_or(limit).min(limit).max(cursor + 1);
+                cursor = jump
+                    .get(cursor)
+                    .copied()
+                    .unwrap_or(limit)
+                    .min(limit)
+                    .max(cursor + 1);
             }
         }
         i = cursor.max(i + 1);
@@ -1776,13 +1771,29 @@ mod tests {
                 ): [String!]!
             }
         "#;
-        let diff = engine.diff_graphql_sdl("h1:acme", "https://api.acme.test/graphql", prev_sdl, curr_sdl, 10);
-        assert!(diff.delta_events.iter().any(|d| d.canonical_key.contains("filters") || d.canonical_key.contains("opts")));
+        let diff = engine.diff_graphql_sdl(
+            "h1:acme",
+            "https://api.acme.test/graphql",
+            prev_sdl,
+            curr_sdl,
+            10,
+        );
+        assert!(diff
+            .delta_events
+            .iter()
+            .any(|d| d.canonical_key.contains("filters") || d.canonical_key.contains("opts")));
 
         // Next.js manifest with `serverActions` as JSON Array + multi-byte UTF-8 truncation helper.
         let m_prev = r#"{"sortedPages":["/"],"serverActions":["act1"]}"#;
         let m_curr = r#"{"sortedPages":["/","/admin"],"serverActions":["act1","act2"]}"#;
-        let m_diff = engine.diff_frontend_manifest("h1:acme", "https://app.acme.test", "nextjs", m_prev, m_curr, 11);
+        let m_diff = engine.diff_frontend_manifest(
+            "h1:acme",
+            "https://app.acme.test",
+            "nextjs",
+            m_prev,
+            m_curr,
+            11,
+        );
         assert!(!m_diff.delta_events.is_empty());
 
         let utf8 = "日本語テキスト".repeat(10);

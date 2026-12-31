@@ -17,9 +17,9 @@ Long-running autonomous monitoring daemons require two complementary operational
    - Enforce non-overridable `GatekeeperPolicy` (`allow_llm_override = false`, `enforce_zero_auto_submit = true`) at `serde` deserialization (`try_from`) and emit domain-separated JCS+BLAKE3 hash-chained `GatekeeperReceipt`s (`verify_receipt_chain`).
 2. **Unified `ControlPlaneSnapshot`, `SteeringController`, `SessionRegistry` & `AlertEngine` (`control_plane.rs`):**
    - Power **three** interfaces from ONE shared contract:
-     - **`lodestone tui`** (`crossterm 0.29` raw-mode/events + lightweight pure-safe-Rust box-drawing renderer, 6 interactive tabs, `--once`/`--plain` headless snapshots, CWE-150 ANSI scrubbing on every external string, loopback-only `--attach` client).
-     - **`lodestone ui`** (`< 60 KB` embedded zero-CDN `.textContent`-only 6-tab dark web console, `GET /api/control-plane`, `GET /api/alerts`, CSRF+Origin+Gatekeeper-guarded `POST /api/steer`, atomic `0o600` `ui-session.csrf`).
-     - **`lodestone mcp`** (expanded to `19` tools: `14` read-only `core` incl. `alerts_list`, `footprint_batch`, `collision_check`, `gatekeeper_status`, plus `5` `full`-only incl. `steer_program`).
+     - **`lodestone tui`** (`crossterm 0.29` async non-blocking PTY loop + DEC 2026 flicker-free synchronized rendering, 6 interactive tabs, `--once`/`--plain` headless snapshots, CWE-150 ANSI scrubbing on every external string, loopback-only `--attach` client with auto-CSRF recovery).
+     - **`lodestone ui`** (`< 60 KB` embedded zero-CDN zero-`innerHTML` 6-tab Live Pentest Web Console, `16` routes incl. `GET /api/control-plane`, `GET /api/alerts`, `GET /api/frontiers`, `GET /api/graph/ego` SVG Ego Graph, `GET /favicon.ico` `204`, CSRF+Origin+Gatekeeper-guarded `POST /api/steer`, `BroadcastChannel` SSE, atomic `0o600` `ui-session.csrf`).
+     - **`lodestone mcp`** (expanded to `27` tools in `v0.2.0`: `22` read-only `core` incl. `alerts_list`, `footprint_batch`, `collision_check`, `gatekeeper_status`, 5 SOTA Frontier tools, `state_search`, `chain_ego`, and `mcp_batch`, plus `5` `full`-only incl. `steer_program`, with universal LEANE `format: "compact"` and exact 3-tier `max_tokens`).
    - Persist per-bounty steering overrides and strictly non-secret `SessionSlotMetadata` atomically in `0o600` `<data_dir>/steering-state.json` (zero session tokens or cookies on disk).
 
 ## Consequences

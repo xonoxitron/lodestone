@@ -425,7 +425,7 @@ impl HttpLayaSystemOneDecider {
         let client = build_feed_http_client(
             ["127.0.0.1", "localhost", "::1"],
             timeout,
-            "lodestone-laya/0.1",
+            concat!("lodestone-laya/", env!("CARGO_PKG_VERSION")),
             true,
         )
         .map_err(|e| AiError::BackendUnavailable(e.to_string()))?;
@@ -962,8 +962,8 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let ok_text = Untrusted::new("safe body".to_owned(), "http:ok", 1_700_000_000)
-            .declassify_with(|s| s);
+        let ok_text =
+            Untrusted::new("safe body".to_owned(), "http:ok", 1_700_000_000).declassify_with(|s| s);
         let ctx_ok = DecisionContext {
             state: FeatureVector160::default(),
             next_state: None,

@@ -1580,9 +1580,16 @@ mod tests {
         let t0 = Instant::now();
         let batch = sched.schedule(&caps, &rps, &jobs);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        eprintln!("[knapsack_50k_tight_1prog] {elapsed_ms:.2} ms, admitted={}", batch.admitted.len());
+        eprintln!(
+            "[knapsack_50k_tight_1prog] {elapsed_ms:.2} ms, admitted={}",
+            batch.admitted.len()
+        );
 
-        assert_eq!(batch.admitted.len(), 6, "30 req cap / 5 req per job = 6 jobs");
+        assert_eq!(
+            batch.admitted.len(),
+            6,
+            "30 req cap / 5 req per job = 6 jobs"
+        );
         assert!((batch.net_used - 30.0).abs() < 1e-9);
         assert_eq!(
             batch.marginal_shadow_price_usd_per_ps, 0.0,

@@ -159,14 +159,14 @@
 
     <text x="300" y="193" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="17.2" font-weight="600" fill="#F1F5F9">True-north autonomous pentesting &amp; bug bounty for 2 GB pods.</text>
 
-    <text x="300" y="228" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="400" fill="#B4C4D8">Fail-Closed Scope AST · Zero-Key Chaos · LeJEPA+SIGReg · Dual CLI+Web TUI · 24-Tool MCP</text>
+    <text x="300" y="228" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.6" font-weight="400" fill="#B4C4D8">Fail-Closed Scope AST · Zero-Key Chaos · LeJEPA+SIGReg · Dual CLI+Web TUI · 27-Tool MCP</text>
 
     <!-- ZONE 3: Right Swiss Telemetry Rail (x=894..1280) -->
     <line x1="894" y1="28" x2="894" y2="250" stroke="#1F3047" stroke-width="1"/>
 
     <text x="920" y="60" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" letter-spacing="1.5" fill="#7D93AE">RELEASE</text>
     <rect x="1084" y="43" width="160" height="25" rx="5" fill="#162234" stroke="#334E73" stroke-width="1"/>
-    <text x="1164" y="59.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.8" font-weight="700" fill="#F1F5F9">v0.1.0 · APACHE-2.0</text>
+    <text x="1164" y="59.5" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.8" font-weight="700" fill="#F1F5F9">v0.2.0 · APACHE-2.0</text>
 
     <line x1="920" y1="86" x2="1244" y2="86" stroke="#1F3047" stroke-width="1"/>
     <text x="920" y="114" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" letter-spacing="1.4" fill="#7D93AE">POD PEAK</text>
@@ -178,7 +178,7 @@
 
     <line x1="920" y1="186" x2="1244" y2="186" stroke="#1F3047" stroke-width="1"/>
     <text x="920" y="214" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" font-weight="700" letter-spacing="1.4" fill="#7D93AE">VERIFIED</text>
-    <text x="1244" y="214" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.0" font-weight="700" fill="#10B981">1,067 Pass · 95.1% Cov</text>
+    <text x="1244" y="214" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.0" font-weight="700" fill="#10B981">1,108 Pass · 0 Defects</text>
     <line x1="920" y1="236" x2="1244" y2="236" stroke="#1F3047" stroke-width="1"/>
 
     <!-- DOCKED VERIFIED TELEMETRY PILLS BAR (y=278..360) -->

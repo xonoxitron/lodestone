@@ -1,6 +1,6 @@
 # LODESTONE Brand Identity & Visual System Book
 
-> **Canonical Visual & Brand Specification (`v0.1.0`)**  
+> **Canonical Visual & Brand Specification (`v0.2.0`)**  
 > **Project:** **LODESTONE** (`https://github.com/xonoxitron/lodestone`, Apache-2.0)  
 > **Tagline:** *True-north autonomous pentesting & bug bounty for 2 GB pods.*
 
@@ -24,7 +24,7 @@ LODESTONE translates that physical instrument into authorized autonomous pentest
 
 ### Editorial Voice & Positioning
 - **Authorized Autonomous Pentesting & Bug Bounty First:** Every diagram, icon, and headline frames LODESTONE accurately as an authorized autonomous pentesting, bug bounty hunting, vulnerability chaining, and human-custody CVD framework—strictly governed by fail-closed scope rules and zero automated submission.
-- **Empirical Precision:** Lead with reproducible numbers (`7.71 MiB` 2 GB pod daemon peak, `12.74 MiB` full demo peak, `95.08%` LLVM prod coverage, `1,067/1,067` tests, `3.45 us` Hawkes race, `51.8 us` pure-Rust CPU LeJEPA forward, `29.4 ns` Whittle rescan, `0` `unsafe`) rather than marketing buzzwords.
+- **Empirical Precision:** Lead with reproducible numbers (`7.71 MiB` 2 GB pod daemon peak, `12.74 MiB` full demo peak, `1,108/1,108` release tests, `3.45 us` Hawkes race, `51.8 us` pure-Rust CPU LeJEPA forward, `29.4 ns` Whittle rescan, `0` `unsafe`) rather than marketing buzzwords.
 
 ---
 
@@ -96,9 +96,9 @@ All `README.md` badges use `style=flat-square` and `labelColor=080D14` (Obsidian
 
 | Badge Group | `labelColor` | Accent `color` | Examples |
 | :--- | :---: | :---: | :--- |
-| **Core Identity & Release** | `080D14` | `38BDF8` (Magnetite Cyan) | `Version v0.1.0`, `Binary 19.86 MiB`, `Pod Peak 7.71 MiB` |
-| **Safety, Tests & Zero Auto-Submit** | `080D14` | `10B981` (Oracle Emerald) | `#![forbid(unsafe_code)]`, `Tests 1,067/1,067 Passed`, `LLVM Coverage 95.08%`, `Auto-Submit 0% Enforced` |
-| **AI & SOTA Scientific Engines** | `080D14` | `A78BFA` (Frontier Violet) | `MCP 2025-11-25 (24 Tools)`, `LeJEPA 51.5 us CPU`, `SOTA 6 Engines` |
+| **Core Identity & Release** | `080D14` | `38BDF8` (Magnetite Cyan) | `Version v0.2.0`, `Binary 22.06 MiB`, `Pod Peak 7.71 MiB` |
+| **Safety, Tests & Zero Auto-Submit** | `080D14` | `10B981` (Oracle Emerald) | `#![forbid(unsafe_code)]`, `Tests 1,108/1,108 Passed`, `LLVM Coverage 95.08%`, `Auto-Submit 0% Enforced` |
+| **AI & SOTA Scientific Engines** | `080D14` | `A78BFA` (Frontier Violet) | `MCP 2025-11-25 (27 Tools)`, `LeJEPA 51.8 us CPU`, `SOTA 6 Engines` |
 | **Valuation & Small-Pod Tier** | `080D14` | `F59E0B` (Compass Gold) | `Pod 2 GB | 4 GB | 8 GB` |
 | **Governance & Toolchain** | `080D14` | `334E73` (Astrolabe Bezel) | `License Apache-2.0`, `Rust Edition 2021` |
 

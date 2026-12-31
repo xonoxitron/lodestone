@@ -2350,6 +2350,7 @@ mod tests {
             prohibited_classes: vec!["dos".into()],
             test_account_policy: test_account_policy.map(str::to_owned),
             source_policy_url: None,
+            ..ProgramPolicy::default()
         }
     }
 
@@ -3989,7 +3990,10 @@ mod tests {
             base_url: "https://api.acme.test/orgs/{orgId}/members".into(),
             observed_statuses: vec![401],
             response_headers: vec![
-                ("access-control-allow-headers".into(), "api-key, x-subscription-key, x-csrf-token, x-tenant-id, authorization".into()),
+                (
+                    "access-control-allow-headers".into(),
+                    "api-key, x-subscription-key, x-csrf-token, x-tenant-id, authorization".into(),
+                ),
                 ("x-api-key".into(), "required".into()),
                 ("x-tenant-id".into(), "acme".into()),
                 ("x-csrf-token".into(), "1".into()),
@@ -4007,8 +4011,12 @@ mod tests {
         };
         let fp = classifier.classify(&input);
         assert!(fp.mechanisms.contains(&DetectedAuthMechanism::ApiKeyHeader));
-        assert!(fp.mechanisms.contains(&DetectedAuthMechanism::MultiTenantOrgId));
-        assert!(fp.mechanisms.contains(&DetectedAuthMechanism::CsrfTokenProtected));
+        assert!(fp
+            .mechanisms
+            .contains(&DetectedAuthMechanism::MultiTenantOrgId));
+        assert!(fp
+            .mechanisms
+            .contains(&DetectedAuthMechanism::CsrfTokenProtected));
         assert!(fp.mechanisms.contains(&DetectedAuthMechanism::JwtBearer));
 
         // Exercise apply_to_observables across all mechanism flags.
@@ -4026,10 +4034,10 @@ mod tests {
             PodProfile::Standard4Gb,
             ShardConfig::new(0, 1).expect("shard"),
         );
-        assert!(plan
-            .provisioned_account_wait_queue
+        assert!(plan.provisioned_account_wait_queue.iter().any(|a| a
+            .rationale
             .iter()
-            .any(|a| a.rationale.iter().any(|r| r.contains("requires 2 test account"))));
+            .any(|r| r.contains("requires 2 test account"))));
 
         // Exercise cap_str_bytes on multi-byte UTF-8 boundary.
         let utf8 = "日本語テスト文字列";

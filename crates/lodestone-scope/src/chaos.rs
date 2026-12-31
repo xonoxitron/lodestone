@@ -20,6 +20,7 @@ use std::time::Duration;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use futures_util::stream::{self, StreamExt};
 use lodestone_core::{
     blake3_prefix_u64, build_feed_http_client, parse_rfc3339_to_unix_nanos, ChaosIndexEntry,
     ChaosSyncStats, DeltaEvent, DeltaEventKind, FeedHttpClient, Platform, PodBudget, ProgramRecord,
@@ -171,9 +172,82 @@ pub struct ChaosZipDiffOutput {
     pub total_valid_in_scope: u64,
 }
 
-/// Validates that `url` strictly matches `^https://chaos-data\.projectdiscovery\.io/[A-Za-z0-9._-]+\.zip$`.
+/// Default bounded concurrent `.zip` archive download/diff fan-out during Chaos sync.
+pub const DEFAULT_CHAOS_SYNC_CONCURRENCY: usize = 4;
+
+/// Maximum allowed concurrent `.zip` archive streams during a single Chaos sync pass.
+pub const MAX_CHAOS_SYNC_CONCURRENCY: usize = 8;
+
+const fn default_chaos_sync_concurrency() -> usize {
+    DEFAULT_CHAOS_SYNC_CONCURRENCY
+}
+
+/// Optional execution controls for [`ChaosPublicDatasetConnector::sync_tracked_programs_with_config`]
+/// (backwards-compatible `Default` preserves unbounded all-program sync with bounded concurrency `4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChaosSyncConfig {
+    /// Optional cap on how many changed `.zip` archives are streamed in one sync pass (`None` = unlimited).
+    #[serde(default)]
+    pub max_archives: Option<usize>,
+    /// Optional case-insensitive program filter matching either canonical `program_id`
+    /// (e.g. `"hackerone:twilio"`) or its handle slug (e.g. `"twilio"`).
+    #[serde(default)]
+    pub program_filter: Option<String>,
+    /// Bounded archive streaming concurrency (clamped to `1..=8`, default `4`).
+    #[serde(default = "default_chaos_sync_concurrency")]
+    pub max_concurrency: usize,
+}
+
+impl Default for ChaosSyncConfig {
+    fn default() -> Self {
+        Self {
+            max_archives: None,
+            program_filter: None,
+            max_concurrency: DEFAULT_CHAOS_SYNC_CONCURRENCY,
+        }
+    }
+}
+
+/// Validates that `file` is a single safe `.zip` filename segment (no path separators `/` or `\`,
+/// no query/fragment/percent-encoding `?`/`#`/`%`, no leading `.` or exact `.`/`..`, no ASCII or
+/// Unicode control/whitespace characters, while permitting real live Chaos archive names
+/// containing `&`, `!`, `(`, `)`, non-ASCII UTF-8 letters such as `ö`/`é`, and internal `..`
+/// before `.zip` like `abercrombie_&_fitch_management_co..zip`).
+fn is_valid_chaos_zip_filename(file: &str) -> bool {
+    if file.is_empty() || file.len() > 255 || file.starts_with('.') {
+        return false;
+    }
+    let Some(stem) = file.strip_suffix(".zip") else {
+        return false;
+    };
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return false;
+    }
+    for ch in stem.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            return false;
+        }
+        if ch.is_ascii() {
+            let allowed = ch.is_ascii_alphanumeric()
+                || matches!(
+                    ch,
+                    '.' | '_' | '-' | '&' | '!' | '(' | ')' | '+' | '\'' | ','
+                );
+            if !allowed {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Validates that `url` targets `https://chaos-data.projectdiscovery.io/<single-segment>.zip`.
 ///
-/// Rejects path traversal (`..`), query strings, fragments, non-HTTPS, and arbitrary hosts.
+/// Permits valid live Chaos single-segment filenames containing `&`, `!`, `(`, `)`, non-ASCII
+/// UTF-8 (e.g. `ö`, `é`), and internal `..` before `.zip` (e.g.
+/// `abercrombie_&_fitch_management_co..zip`, `at&t.zip`, `engel_&_völkers.zip`), while strictly
+/// rejecting `/` or `\` path separators, exact `.`/`..`/dotfile segments, query/fragment/percent
+/// characters (`?`, `#`, `%`), control/whitespace bytes, non-HTTPS schemes, and unpinned hosts.
 ///
 /// # Errors
 /// Returns [`ChaosError::InvalidArchiveUrl`] on mismatch.
@@ -182,15 +256,7 @@ pub fn validate_chaos_zip_url(url: &str) -> Result<(), ChaosError> {
     let Some(file) = url.strip_prefix(PREFIX) else {
         return Err(ChaosError::InvalidArchiveUrl(url.to_owned()));
     };
-    let Some(stem) = file.strip_suffix(".zip") else {
-        return Err(ChaosError::InvalidArchiveUrl(url.to_owned()));
-    };
-    let valid_stem = !stem.is_empty()
-        && !file.contains("..")
-        && stem
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if !valid_stem {
+    if !is_valid_chaos_zip_filename(file) {
         return Err(ChaosError::InvalidArchiveUrl(url.to_owned()));
     }
     Ok(())
@@ -590,7 +656,10 @@ fn extract_and_diff_chaos_zip_with_cap(
                 continue;
             };
             let candidate = ScopeCandidate::Host { host: fqdn };
-            if !scope.evaluate(&candidate, ScopeAction::Passive).is_allowed() {
+            if !scope
+                .evaluate(&candidate, ScopeAction::Passive)
+                .is_allowed()
+            {
                 out_of_scope_dropped += 1;
                 continue;
             }
@@ -601,7 +670,9 @@ fn extract_and_diff_chaos_zip_with_cap(
             let h = hash_fqdn_u64(&fqdn);
             seen_this_zip.push(h);
             let under_cap = max_new_subdomains.is_none_or(|cap| new_subdomains.len() < cap);
-            if under_cap && prev_hashes_sorted.binary_search(&h).is_err() && seen_new_hashes.insert(h)
+            if under_cap
+                && prev_hashes_sorted.binary_search(&h).is_err()
+                && seen_new_hashes.insert(h)
             {
                 new_subdomains.push(fqdn);
             }
@@ -660,26 +731,40 @@ pub fn canonical_chaos_program_id(entry: &ChaosIndexEntry) -> String {
         _ => Platform::Custom,
     };
 
-    let slug = extract_slug_from_program_url(&entry.program_url).unwrap_or_else(|| {
-        let mut s = String::with_capacity(entry.name.len());
-        let mut prev_dash = false;
-        for ch in entry.name.trim().chars() {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                s.push(ch.to_ascii_lowercase());
-                prev_dash = false;
-            } else if !prev_dash && !s.is_empty() {
-                s.push('-');
-                prev_dash = true;
-            }
-        }
-        s.trim_end_matches('-').to_owned()
-    });
+    let slug = extract_slug_from_program_url(platform, &entry.program_url)
+        .unwrap_or_else(|| slugify_chaos_component(&entry.name));
     format!("{}:{slug}", platform.slug())
 }
 
-fn extract_slug_from_program_url(program_url: &str) -> Option<String> {
+fn slugify_chaos_component(raw: &str) -> String {
+    let mut s = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            s.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !s.is_empty() {
+            s.push('-');
+            prev_dash = true;
+        }
+    }
+    s.trim_end_matches('-').to_owned()
+}
+
+fn extract_slug_from_program_url(platform: Platform, program_url: &str) -> Option<String> {
     let parsed = Url::parse(program_url.trim()).ok()?;
     let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if platform == Platform::Intigriti {
+        if let ["programs", company, handle, ..] = segs.as_slice() {
+            if !handle.eq_ignore_ascii_case("detail") {
+                let c = slugify_chaos_component(company);
+                let h = slugify_chaos_component(handle);
+                if !c.is_empty() && !h.is_empty() {
+                    return Some(if c == h { h } else { format!("{c}-{h}") });
+                }
+            }
+        }
+    }
     let last = match segs.as_slice() {
         ["programs", slug, ..] | ["engagements", slug, ..] | ["bug-bounty", slug, ..] => *slug,
         [first] => *first,
@@ -782,11 +867,7 @@ impl ChaosPublicDatasetConnector {
             let Some(file) = url.strip_prefix(prefix.as_str()) else {
                 return Err(ChaosError::InvalidArchiveUrl(url.to_owned()));
             };
-            if file.is_empty()
-                || file.contains('/')
-                || file.contains("..")
-                || !file.ends_with(".zip")
-            {
+            if !is_valid_chaos_zip_filename(file) {
                 return Err(ChaosError::InvalidArchiveUrl(url.to_owned()));
             }
             return Ok(());
@@ -854,9 +935,8 @@ impl ChaosPublicDatasetConnector {
     /// `.zip` archives in memory (ZERO raw ZIP retained on disk) and emitting priority
     /// [`DeltaEvent`]s (`ProgramLaunched`, `ChaosSubdomainsChanged`, `SubdomainNewlyResolved`).
     ///
-    /// Per-program HTTP, ZIP-parse, I/O, corrupt-watermark, and zip-bomb errors are strictly
-    /// isolated (incrementing `ChaosSyncStats::archives_rejected_safety`) so one corrupt or
-    /// unreachable archive never aborts synchronization for remaining programs.
+    /// Uses default [`ChaosSyncConfig`] (`max_archives = None`, `program_filter = None`,
+    /// bounded concurrency = `4`).
     ///
     /// # Errors
     /// Returns [`ChaosError`] only on unrecoverable local encoding failures.
@@ -868,13 +948,100 @@ impl ChaosPublicDatasetConnector {
         pod_budget: PodBudget,
         now_unix: i64,
     ) -> Result<(Vec<DeltaEvent>, ChaosSyncStats), ChaosError> {
+        self.sync_tracked_programs_with_config(
+            entries,
+            tracked,
+            watermarks,
+            pod_budget,
+            now_unix,
+            &ChaosSyncConfig::default(),
+        )
+        .await
+    }
+
+    /// Synchronizes tracked authorized programs against `entries` honoring optional
+    /// [`ChaosSyncConfig`] bounds (`max_archives`, `program_filter`, and bounded concurrent
+    /// archive streaming via `buffer_unordered`, `#383 #7`).
+    ///
+    /// Per-program HTTP, ZIP-parse, I/O, corrupt-watermark, and zip-bomb errors are strictly
+    /// isolated (incrementing `ChaosSyncStats::archives_rejected_safety`) so one corrupt or
+    /// unreachable archive never aborts synchronization for remaining programs.
+    ///
+    /// Persists the actual retained scoped hash count (`diff.updated_hashes.len() as u64`) in
+    /// `ChaosProgramWatermark::last_count` (`#383 #10`).
+    ///
+    /// # Errors
+    /// Returns [`ChaosError`] only on unrecoverable local encoding failures.
+    pub async fn sync_tracked_programs_with_config(
+        &self,
+        entries: &[ChaosIndexEntry],
+        tracked: &BTreeMap<String, (&ProgramRecord, &CompiledScopeAst)>,
+        watermarks: &mut BTreeMap<String, ChaosProgramWatermark>,
+        pod_budget: PodBudget,
+        now_unix: i64,
+        config: &ChaosSyncConfig,
+    ) -> Result<(Vec<DeltaEvent>, ChaosSyncStats), ChaosError> {
+        struct PendingArchiveTask<'a> {
+            order_idx: usize,
+            program_id: String,
+            entry: &'a ChaosIndexEntry,
+            snap_tag: String,
+            scope_ast: &'a CompiledScopeAst,
+            existing_etag: Option<String>,
+            existing_lm: Option<String>,
+            existing_zblob: Option<Vec<u8>>,
+        }
+
+        struct StreamedArchiveOutcome {
+            order_idx: usize,
+            program_id: String,
+            chaos_name: String,
+            chaos_url: String,
+            last_updated: String,
+            entry_change: i64,
+            entry_count: u64,
+            snap_tag: String,
+            new_etag: Option<String>,
+            new_lm: Option<String>,
+            new_zblob: Vec<u8>,
+            retained_hash_count: u64,
+            new_subdomains: Vec<String>,
+            dirty_lines_dropped: u64,
+            out_of_scope_dropped: u64,
+            overflow_count: u64,
+        }
+
+        enum ArchiveTaskOutcome {
+            NotModified,
+            RejectedSafety,
+            Streamed(Box<StreamedArchiveOutcome>),
+        }
+
         let limits = ChaosZipLimits::for_pod(pod_budget);
         let mut stats = ChaosSyncStats::default();
         let mut events: Vec<DeltaEvent> = Vec::new();
+        let filter_norm = config
+            .program_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
 
-        for entry in entries {
+        let mut pending: Vec<PendingArchiveTask<'_>> = Vec::new();
+        let mut queued_programs: HashSet<String> = HashSet::new();
+
+        for (order_idx, entry) in entries.iter().enumerate() {
             stats.index_entries_seen += 1;
             let program_id = canonical_chaos_program_id(entry);
+            if let Some(ref f) = filter_norm {
+                let matches_id = program_id.eq_ignore_ascii_case(f);
+                let matches_slug = program_id
+                    .split_once(':')
+                    .is_some_and(|(_, slug)| slug.eq_ignore_ascii_case(f));
+                if !matches_id && !matches_slug {
+                    continue;
+                }
+            }
             let Some((program, scope_ast)) = tracked.get(&program_id) else {
                 continue;
             };
@@ -926,120 +1093,202 @@ impl ChaosPublicDatasetConnector {
                 continue;
             }
 
-            let mut req = match self.client.get(&entry.url) {
-                Ok(r) => r,
-                Err(err) => {
-                    warn!(program_id = %program_id, error = %err, "Chaos ZIP request denied pre-flight; isolating program");
-                    stats.archives_rejected_safety += 1;
+            if let Some(cap) = config.max_archives {
+                if pending.len() >= cap {
                     continue;
                 }
-            };
-            if let Some(wm) = existing_wm {
-                if let Some(e) = wm.etag.as_deref().and_then(sanitize_conditional_header) {
+            }
+            if !queued_programs.insert(program_id.clone()) {
+                continue;
+            }
+
+            pending.push(PendingArchiveTask {
+                order_idx,
+                program_id,
+                entry,
+                snap_tag,
+                scope_ast,
+                existing_etag: existing_wm.and_then(|wm| wm.etag.clone()),
+                existing_lm: existing_wm.and_then(|wm| wm.last_modified.clone()),
+                existing_zblob: existing_wm.map(|wm| wm.seen_hashes_zblob.clone()),
+            });
+        }
+
+        let concurrency = config.max_concurrency.clamp(1, MAX_CHAOS_SYNC_CONCURRENCY);
+
+        let outcomes: Vec<Result<ArchiveTaskOutcome, ChaosError>> = stream::iter(pending)
+            .map(|task| async move {
+                let mut req = match self.client.get(&task.entry.url) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        warn!(program_id = %task.program_id, error = %err, "Chaos ZIP request denied pre-flight; isolating program");
+                        return Ok(ArchiveTaskOutcome::RejectedSafety);
+                    }
+                };
+                if let Some(e) = task
+                    .existing_etag
+                    .as_deref()
+                    .and_then(sanitize_conditional_header)
+                {
                     req = req.header(IF_NONE_MATCH, e);
                 }
-                if let Some(lm) = wm
-                    .last_modified
+                if let Some(lm) = task
+                    .existing_lm
                     .as_deref()
                     .and_then(sanitize_conditional_header)
                 {
                     req = req.header(IF_MODIFIED_SINCE, lm);
                 }
-            }
 
-            let resp = match req.send().await {
-                Ok(r) => r,
-                Err(err) => {
-                    warn!(program_id = %program_id, url = %entry.url, error = %err, "Chaos ZIP HTTP send failed; isolating program");
-                    stats.archives_rejected_safety += 1;
-                    continue;
-                }
-            };
-            if resp.status() == StatusCode::NOT_MODIFIED {
-                stats.programs_skipped_unchanged += 1;
-                continue;
-            }
-            if !resp.status().is_success() {
-                warn!(
-                    program_id = %program_id,
-                    status = resp.status().as_u16(),
-                    "Chaos ZIP HTTP non-success status; isolating program"
-                );
-                stats.archives_rejected_safety += 1;
-                continue;
-            }
-
-            // Capture response cache headers locally; ONLY commit into `watermarks` after
-            // bounded read AND archive parse/diff succeed cleanly!
-            let new_etag = resp
-                .headers()
-                .get(ETAG)
-                .and_then(|v| v.to_str().ok())
-                .and_then(sanitize_conditional_header);
-            let new_lm = resp
-                .headers()
-                .get(LAST_MODIFIED)
-                .and_then(|v| v.to_str().ok())
-                .and_then(sanitize_conditional_header);
-
-            let zip_bytes = match read_response_bounded(resp, limits.max_compressed_bytes).await {
-                Ok(b) => b,
-                Err(err) => {
-                    warn!(program_id = %program_id, error = %err, "Chaos ZIP body read failed/oversized; isolating program without committing ETag");
-                    stats.archives_rejected_safety += 1;
-                    continue;
-                }
-            };
-
-            let prev_hashes = match existing_wm {
-                Some(wm) => match decode_seen_hashes_zblob(&wm.seen_hashes_zblob) {
-                    Ok(h) => h,
+                let resp = match req.send().await {
+                    Ok(r) => r,
                     Err(err) => {
-                        warn!(program_id = %program_id, error = %err, "corrupt stored seen_hashes_zblob; isolating program");
-                        stats.archives_rejected_safety += 1;
-                        continue;
+                        warn!(program_id = %task.program_id, url = %task.entry.url, error = %err, "Chaos ZIP HTTP send failed; isolating program");
+                        return Ok(ArchiveTaskOutcome::RejectedSafety);
                     }
-                },
-                None => Vec::new(),
-            };
-
-            let (diff, overflow_count) = match extract_and_diff_chaos_zip_with_cap(
-                &zip_bytes,
-                *scope_ast,
-                &prev_hashes,
-                &limits,
-                Some(MAX_CHAOS_SUBDOMAIN_EVENTS_PER_PROGRAM),
-            ) {
-                Ok(d) => d,
-                Err(err) => {
-                    warn!(program_id = %program_id, error = %err, "Chaos ZIP parse/safety guard rejected archive; isolating program");
-                    stats.archives_rejected_safety += 1;
-                    continue;
+                };
+                if resp.status() == StatusCode::NOT_MODIFIED {
+                    return Ok(ArchiveTaskOutcome::NotModified);
                 }
-            };
-            // Explicitly drop compressed archive & prior hash buffers immediately (zero disk retention).
-            drop(zip_bytes);
-            drop(prev_hashes);
+                if !resp.status().is_success() {
+                    warn!(
+                        program_id = %task.program_id,
+                        status = resp.status().as_u16(),
+                        "Chaos ZIP HTTP non-success status; isolating program"
+                    );
+                    return Ok(ArchiveTaskOutcome::RejectedSafety);
+                }
 
-            // Compress and drop `updated_hashes` BEFORE building DeltaEvents so hash arrays and
-            // event payloads never overlap at peak pod RAM.
-            let new_zblob = encode_seen_hashes_zblob(&diff.updated_hashes)?;
-            let ChaosZipDiffOutput {
+                // Capture response cache headers locally; ONLY commit into `watermarks` after
+                // bounded read AND archive parse/diff succeed cleanly!
+                let new_etag = resp
+                    .headers()
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(sanitize_conditional_header);
+                let new_lm = resp
+                    .headers()
+                    .get(LAST_MODIFIED)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(sanitize_conditional_header);
+
+                let zip_bytes = match read_response_bounded(resp, limits.max_compressed_bytes).await
+                {
+                    Ok(b) => b,
+                    Err(err) => {
+                        warn!(program_id = %task.program_id, error = %err, "Chaos ZIP body read failed/oversized; isolating program without committing ETag");
+                        return Ok(ArchiveTaskOutcome::RejectedSafety);
+                    }
+                };
+
+                let prev_hashes = match task.existing_zblob.as_deref() {
+                    Some(zblob) => match decode_seen_hashes_zblob(zblob) {
+                        Ok(h) => h,
+                        Err(err) => {
+                            warn!(program_id = %task.program_id, error = %err, "corrupt stored seen_hashes_zblob; isolating program");
+                            return Ok(ArchiveTaskOutcome::RejectedSafety);
+                        }
+                    },
+                    None => Vec::new(),
+                };
+
+                let (diff, overflow_count) = match extract_and_diff_chaos_zip_with_cap(
+                    &zip_bytes,
+                    task.scope_ast,
+                    &prev_hashes,
+                    &limits,
+                    Some(MAX_CHAOS_SUBDOMAIN_EVENTS_PER_PROGRAM),
+                ) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        warn!(program_id = %task.program_id, error = %err, "Chaos ZIP parse/safety guard rejected archive; isolating program");
+                        return Ok(ArchiveTaskOutcome::RejectedSafety);
+                    }
+                };
+                // Explicitly drop compressed archive & prior hash buffers immediately (zero disk retention).
+                drop(zip_bytes);
+                drop(prev_hashes);
+
+                // Compress and drop `updated_hashes` BEFORE building DeltaEvents so hash arrays and
+                // event payloads never overlap at peak pod RAM.
+                let retained_hash_count = diff.updated_hashes.len() as u64;
+                let new_zblob = encode_seen_hashes_zblob(&diff.updated_hashes)?;
+                let ChaosZipDiffOutput {
+                    new_subdomains,
+                    updated_hashes,
+                    dirty_lines_dropped,
+                    out_of_scope_dropped,
+                    total_valid_in_scope: _,
+                } = diff;
+                drop(updated_hashes);
+
+                Ok(ArchiveTaskOutcome::Streamed(Box::new(
+                    StreamedArchiveOutcome {
+                        order_idx: task.order_idx,
+                        program_id: task.program_id,
+                        chaos_name: task.entry.name.clone(),
+                        chaos_url: task.entry.url.clone(),
+                        last_updated: task.entry.last_updated.clone(),
+                        entry_change: task.entry.change,
+                        entry_count: task.entry.count,
+                        snap_tag: task.snap_tag,
+                        new_etag,
+                        new_lm,
+                        new_zblob,
+                        retained_hash_count,
+                        new_subdomains,
+                        dirty_lines_dropped,
+                        out_of_scope_dropped,
+                        overflow_count,
+                    },
+                )))
+            })
+            .buffer_unordered(concurrency)
+            .collect()
+            .await;
+
+        let mut streamed_results: Vec<Box<StreamedArchiveOutcome>> = Vec::new();
+        for res in outcomes {
+            match res? {
+                ArchiveTaskOutcome::NotModified => {
+                    stats.programs_skipped_unchanged += 1;
+                }
+                ArchiveTaskOutcome::RejectedSafety => {
+                    stats.archives_rejected_safety += 1;
+                }
+                ArchiveTaskOutcome::Streamed(item) => {
+                    streamed_results.push(item);
+                }
+            }
+        }
+        streamed_results.sort_by_key(|r| r.order_idx);
+
+        for item in streamed_results {
+            let StreamedArchiveOutcome {
+                order_idx: _,
+                program_id,
+                chaos_name,
+                chaos_url,
+                last_updated,
+                entry_change,
+                entry_count,
+                snap_tag,
+                new_etag,
+                new_lm,
+                new_zblob,
+                retained_hash_count,
                 new_subdomains,
-                updated_hashes,
                 dirty_lines_dropped,
                 out_of_scope_dropped,
-                total_valid_in_scope: _,
-            } = diff;
-            drop(updated_hashes);
-
+                overflow_count,
+            } = *item;
             let emitted_count = new_subdomains.len();
             stats.archives_streamed += 1;
             stats.dirty_lines_dropped += dirty_lines_dropped;
             stats.out_of_scope_dropped += out_of_scope_dropped;
             stats.new_subdomains_emitted += emitted_count as u64;
 
-            if entry.change > 0 {
+            if entry_change > 0 {
                 events.push(DeltaEvent {
                     event_id: deterministic_event_id(
                         &program_id,
@@ -1051,9 +1300,9 @@ impl ChaosPublicDatasetConnector {
                     kind: DeltaEventKind::ChaosSubdomainsChanged,
                     canonical_key: program_id.clone(),
                     detail_json: serde_json::json!({
-                        "delta_count": entry.change,
-                        "total_count": entry.count,
-                        "last_updated": entry.last_updated,
+                        "delta_count": entry_change,
+                        "total_count": entry_count,
+                        "last_updated": last_updated,
                     })
                     .to_string(),
                     detected_at_unix: now_unix,
@@ -1062,7 +1311,7 @@ impl ChaosPublicDatasetConnector {
 
             let subdomain_detail = serde_json::json!({
                 "source": "chaos_public_dataset",
-                "chaos_name": entry.name,
+                "chaos_name": chaos_name,
             })
             .to_string();
             for fqdn in new_subdomains {
@@ -1095,7 +1344,7 @@ impl ChaosPublicDatasetConnector {
                     canonical_key: overflow_key,
                     detail_json: serde_json::json!({
                         "source": "chaos_public_dataset",
-                        "chaos_name": entry.name,
+                        "chaos_name": chaos_name,
                         "overflow": true,
                         "emitted_subdomains": emitted_count,
                         "omitted_subdomains": overflow_count,
@@ -1111,12 +1360,12 @@ impl ChaosPublicDatasetConnector {
                 program_id.clone(),
                 ChaosProgramWatermark {
                     program_id,
-                    chaos_name: entry.name.clone(),
-                    chaos_url: entry.url.clone(),
+                    chaos_name,
+                    chaos_url,
                     etag: new_etag,
                     last_modified: new_lm,
-                    last_updated: entry.last_updated.clone(),
-                    last_count: entry.count,
+                    last_updated,
+                    last_count: retained_hash_count,
                     seen_hashes_zblob: new_zblob,
                 },
             );
@@ -1147,13 +1396,41 @@ mod unit_tests {
     fn canonical_chaos_program_id_covers_all_platforms_and_url_less_slug_fallback() {
         let cases = [
             ("hackerone", "https://hackerone.com/acme", "hackerone:acme"),
-            ("bugcrowd", "https://bugcrowd.com/engagements/bc-prog", "bugcrowd:bc-prog"),
-            ("intigriti", "https://app.intigriti.com/programs/inti-one/detail", "intigriti:inti-one"),
-            ("yeswehack", "https://yeswehack.com/programs/ywh-two", "yeswehack:ywh-two"),
-            ("federacy", "https://www.federacy.com/fed-three", "federacy:fed-three"),
-            ("immunefi", "https://immunefi.com/bug-bounty/imm-four/", "immunefi:imm-four"),
-            ("hackenproof", "https://hackenproof.com/org/hp-five", "hackenproof:hp-five"),
-            ("bugbountych", "https://bugbounty.ch/programs/ch-six", "bugbountych:ch-six"),
+            (
+                "bugcrowd",
+                "https://bugcrowd.com/engagements/bc-prog",
+                "bugcrowd:bc-prog",
+            ),
+            (
+                "intigriti",
+                "https://app.intigriti.com/programs/inti-one/detail",
+                "intigriti:inti-one",
+            ),
+            (
+                "yeswehack",
+                "https://yeswehack.com/programs/ywh-two",
+                "yeswehack:ywh-two",
+            ),
+            (
+                "federacy",
+                "https://www.federacy.com/fed-three",
+                "federacy:fed-three",
+            ),
+            (
+                "immunefi",
+                "https://immunefi.com/bug-bounty/imm-four/",
+                "immunefi:imm-four",
+            ),
+            (
+                "hackenproof",
+                "https://hackenproof.com/org/hp-five",
+                "hackenproof:hp-five",
+            ),
+            (
+                "bugbountych",
+                "https://bugbounty.ch/programs/ch-six",
+                "bugbountych:ch-six",
+            ),
             ("other_platform", "", "custom:my-cool-program_1"),
         ];
         for (plat, url, expected) in cases {
@@ -1231,7 +1508,10 @@ mod unit_tests {
             .is_err());
 
         let def_limits = ChaosZipLimits::default();
-        assert_eq!(def_limits.max_compressed_bytes, MAX_ZIP_COMPRESSED_BYTES_4GB);
+        assert_eq!(
+            def_limits.max_compressed_bytes,
+            MAX_ZIP_COMPRESSED_BYTES_4GB
+        );
         assert!(is_chaos_timestamp_newer("2026-01-02", ""));
         assert!(!is_chaos_timestamp_newer("", "2026-01-02"));
         assert!(is_chaos_timestamp_newer("non-rfc-b", "non-rfc-a"));
@@ -1250,7 +1530,10 @@ mod unit_tests {
 
         // Unsorted + duplicate input sorted and deduplicated on encode.
         let enc = encode_seen_hashes_zblob(&[30, 10, 20, 10]).expect("enc");
-        assert_eq!(decode_seen_hashes_zblob(&enc).expect("dec"), vec![10, 20, 30]);
+        assert_eq!(
+            decode_seen_hashes_zblob(&enc).expect("dec"),
+            vec![10, 20, 30]
+        );
 
         // Unsorted raw little-endian payload decoded and sorted.
         let mut raw_unsorted = GzEncoder::new(Vec::new(), Compression::fast());
@@ -1258,7 +1541,10 @@ mod unit_tests {
         raw_unsorted.write_all(&10_u64.to_le_bytes()).expect("w");
         raw_unsorted.write_all(&10_u64.to_le_bytes()).expect("w");
         let z_unsorted = raw_unsorted.finish().expect("fin");
-        assert_eq!(decode_seen_hashes_zblob(&z_unsorted).expect("dec"), vec![10, 50]);
+        assert_eq!(
+            decode_seen_hashes_zblob(&z_unsorted).expect("dec"),
+            vec![10, 50]
+        );
 
         // >64 MiB gzip bomb (all zeros compresses to ~65 KiB, streams fast).
         let mut bomb_enc = GzEncoder::new(Vec::new(), Compression::fast());

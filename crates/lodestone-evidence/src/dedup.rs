@@ -440,7 +440,10 @@ impl FindingStormBreaker {
         let norm_rule = finding.rule_id.trim().to_ascii_lowercase();
         let observed_at = finding.last_seen_unix.max(finding.first_seen_unix);
 
-        let existing_state = self.records.get(&key).map(|e| (e.record.rescan_state, e.seq));
+        let existing_state = self
+            .records
+            .get(&key)
+            .map(|e| (e.record.rescan_state, e.seq));
 
         if let Some((state, old_seq)) = existing_state {
             match state {
@@ -530,25 +533,25 @@ impl FindingStormBreaker {
                     let new_seq = self.alloc_seq();
                     self.inactive_lru.remove(&(old_seq, key.clone()));
                     self.active_lru.insert((new_seq, key.clone()));
-                    let (reopen_count, prior_resolved_unix) =
-                        if let Some(entry) = self.records.get_mut(&key) {
-                            entry.seq = new_seq;
-                            let rec = &mut entry.record;
-                            let prior = rec.last_resolved_unix.unwrap_or(rec.last_seen_unix);
-                            rec.rescan_state = RescanFindingState::Reopened;
-                            rec.reopen_count = rec.reopen_count.saturating_add(1);
-                            rec.seen_count = rec.seen_count.saturating_add(1);
-                            rec.last_seen_unix = rec.last_seen_unix.max(observed_at);
-                            if status_rank(finding.status) >= status_rank(FindingStatus::Candidate)
-                            {
-                                rec.status = finding.status;
-                            }
-                            finding.first_seen_unix = rec.first_seen_unix;
-                            finding.last_seen_unix = rec.last_seen_unix;
-                            (rec.reopen_count, prior)
-                        } else {
-                            (1, observed_at)
-                        };
+                    let (reopen_count, prior_resolved_unix) = if let Some(entry) =
+                        self.records.get_mut(&key)
+                    {
+                        entry.seq = new_seq;
+                        let rec = &mut entry.record;
+                        let prior = rec.last_resolved_unix.unwrap_or(rec.last_seen_unix);
+                        rec.rescan_state = RescanFindingState::Reopened;
+                        rec.reopen_count = rec.reopen_count.saturating_add(1);
+                        rec.seen_count = rec.seen_count.saturating_add(1);
+                        rec.last_seen_unix = rec.last_seen_unix.max(observed_at);
+                        if status_rank(finding.status) >= status_rank(FindingStatus::Candidate) {
+                            rec.status = finding.status;
+                        }
+                        finding.first_seen_unix = rec.first_seen_unix;
+                        finding.last_seen_unix = rec.last_seen_unix;
+                        (rec.reopen_count, prior)
+                    } else {
+                        (1, observed_at)
+                    };
                     self.stats.reopened = self.stats.reopened.saturating_add(1);
                     return DedupeOutcome::Reopened {
                         finding_key: key,
@@ -1113,9 +1116,15 @@ mod tests {
             "m1",
             1_700_000_200,
         );
-        assert!(matches!(sb.ingest(&mut f4), DedupeOutcome::AcceptedNew { .. }));
+        assert!(matches!(
+            sb.ingest(&mut f4),
+            DedupeOutcome::AcceptedNew { .. }
+        ));
         assert_eq!(sb.record_count(), 4);
-        assert!(sb.record(&keys[2]).is_none(), "resolved record must evict first");
+        assert!(
+            sb.record(&keys[2]).is_none(),
+            "resolved record must evict first"
+        );
         assert!(sb.record(&keys[0]).is_some());
         assert!(sb.record(&keys[1]).is_some());
         assert!(sb.record(&keys[3]).is_some());
@@ -1128,11 +1137,20 @@ mod tests {
             "m1",
             1_700_000_300,
         );
-        assert!(matches!(sb.ingest(&mut f5), DedupeOutcome::AcceptedNew { .. }));
+        assert!(matches!(
+            sb.ingest(&mut f5),
+            DedupeOutcome::AcceptedNew { .. }
+        ));
         assert_eq!(sb.record_count(), 4);
-        assert!(sb.record(&keys[0]).is_none(), "oldest active record must evict");
+        assert!(
+            sb.record(&keys[0]).is_none(),
+            "oldest active record must evict"
+        );
         assert_eq!(sb.active_count_for_host("host-0.acme.test"), 0);
-        assert_eq!(sb.active_count_for_program_rule("hackerone:acme", "rule-0"), 0);
+        assert_eq!(
+            sb.active_count_for_program_rule("hackerone:acme", "rule-0"),
+            0
+        );
         assert_eq!(sb.active_count_for_host("host-5.acme.test"), 1);
     }
 

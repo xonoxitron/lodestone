@@ -440,7 +440,14 @@ impl JepaMpcPlanner {
                 k,
                 &mut head_outs,
             );
-            self.finalize_quotes(candidates, &igs[..k], &head_outs, tier0_priors, w_jepa, &mut quotes);
+            self.finalize_quotes(
+                candidates,
+                &igs[..k],
+                &head_outs,
+                tier0_priors,
+                w_jepa,
+                &mut quotes,
+            );
         } else {
             let mut z_bars = vec![[0.0_f32; LATENT_DIM]; k];
             let mut igs = vec![0.0_f32; k];
@@ -458,7 +465,14 @@ impl JepaMpcPlanner {
             }
             let mut shared_buf = vec![0.0_f32; k * HEAD_HIDDEN_DIM];
             world_model.evaluate_heads_batch(&head_inputs, &mut shared_buf, k, &mut head_outs);
-            self.finalize_quotes(candidates, &igs, &head_outs, tier0_priors, w_jepa, &mut quotes);
+            self.finalize_quotes(
+                candidates,
+                &igs,
+                &head_outs,
+                tier0_priors,
+                w_jepa,
+                &mut quotes,
+            );
         }
 
         quotes.sort_by(|a, b| {
@@ -791,9 +805,10 @@ mod tests {
         let z_ok = [0.5_f32; LATENT_DIM];
         let z_huge = [1e30_f32; LATENT_DIM];
         let a = FeatureEncoder::encode_probe_action(ProbeAction::HttpFingerprint);
-        let mse = planner
-            .ensemble_mut()
-            .train_batch(&[z_ok, z_ok], &[a.clone(), a], &[z_huge, z_huge]);
+        let mse =
+            planner
+                .ensemble_mut()
+                .train_batch(&[z_ok, z_ok], &[a.clone(), a], &[z_huge, z_huge]);
         assert!(mse.is_finite());
         assert_eq!(planner.ensemble().steps(), steps_before);
     }

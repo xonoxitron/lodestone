@@ -681,8 +681,9 @@ mod tests {
         assert_eq!(base, angle_tail);
 
         // HTML5 `--!>` comment close (`L241-246`) & `<style>` raw text skipping & AuthProfile Debug (`L353-359`).
-        let with_html5_comment =
-            tag_skeleton_simhash64("<div><!-- html5 --!><style>.a{color:red}</style><span>ok</span></div>");
+        let with_html5_comment = tag_skeleton_simhash64(
+            "<div><!-- html5 --!><style>.a{color:red}</style><span>ok</span></div>",
+        );
         let with_style =
             tag_skeleton_simhash64("<div><style>.b{color:blue}</style><span>ok</span></div>");
         assert_eq!(with_html5_comment, with_style);
@@ -691,7 +692,10 @@ mod tests {
 
         let mut hdrs = BTreeMap::new();
         let secret_val = ["Bearer", "auth_profile_secret_99"].join(" ");
-        hdrs.insert("Authorization".to_owned(), Zeroizing::new(secret_val.clone()));
+        hdrs.insert(
+            "Authorization".to_owned(),
+            Zeroizing::new(secret_val.clone()),
+        );
         let prof = AuthProfile {
             role_name: "user_a".into(),
             headers: hdrs,

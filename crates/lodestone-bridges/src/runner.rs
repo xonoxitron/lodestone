@@ -668,6 +668,62 @@ pub fn parse_json_stdout<T: DeserializeOwned>(
     })
 }
 
+/// Validates exit status and deserializes JSON from a sibling CLI's `stdout`, accepting both
+/// `exit_code == Some(0)` and `exit_code == Some(1)` whenever `stdout` is non-truncated valid
+/// JSON (for tools that signal structured findings, validation failures, or scope denials via
+/// `rc=1` while emitting the full JSON report on stdout).
+///
+/// Any other exit code (e.g. `Some(2)`, signal termination), truncated stdout, or `rc=1` with
+/// empty/non-JSON stdout still fails closed with scrubbed diagnostic detail.
+///
+/// # Errors
+/// Returns [`BridgeError::CapExceeded`] if `stdout` was truncated, or
+/// [`BridgeError::InvocationFailed`] if exit status is not `0`/`1` or `stdout` is not valid JSON.
+pub fn parse_json_stdout_allowing_exit_one<T: DeserializeOwned>(
+    out: &BridgeOutput,
+    tool_id: &str,
+) -> Result<T, BridgeError> {
+    if out.stdout_truncated {
+        return Err(BridgeError::CapExceeded(format!(
+            "`{tool_id}` stdout exceeded buffer cap; refusing to parse truncated JSON"
+        )));
+    }
+    match out.exit_code {
+        Some(0) => serde_json::from_str::<T>(out.stdout.trim()).map_err(|err| {
+            BridgeError::InvocationFailed(format!("`{tool_id}` emitted invalid JSON: {err}"))
+        }),
+        Some(1) => {
+            let trimmed = out.stdout.trim();
+            if !trimmed.is_empty() {
+                if let Ok(parsed) = serde_json::from_str::<T>(trimmed) {
+                    return Ok(parsed);
+                }
+            }
+            let raw_detail = if out.stderr.trim().is_empty() {
+                trimmed
+            } else {
+                out.stderr.trim()
+            };
+            let scrubbed = SecretRedactor::new().scrub(raw_detail);
+            let preview: String = scrubbed.chars().take(400).collect();
+            Err(BridgeError::InvocationFailed(format!(
+                "`{tool_id}` exited with code {:?}: {}",
+                out.exit_code,
+                preview.trim()
+            )))
+        }
+        _ => {
+            let scrubbed = SecretRedactor::new().scrub(&out.stderr);
+            let stderr_preview: String = scrubbed.chars().take(400).collect();
+            Err(BridgeError::InvocationFailed(format!(
+                "`{tool_id}` exited with code {:?}: {}",
+                out.exit_code,
+                stderr_preview.trim()
+            )))
+        }
+    }
+}
+
 /// Extracts the first non-empty line from `stdout` (or `stderr` fallback) for `--version` checks.
 #[must_use]
 pub fn extract_version_line(out: &BridgeOutput) -> Option<String> {

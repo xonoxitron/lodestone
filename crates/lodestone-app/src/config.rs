@@ -46,10 +46,7 @@ pub(crate) const fn unix_nofollow_nonblock_flags() -> Option<i32> {
     {
         Some(0o400000 | 0o004000) // O_NOFOLLOW | O_NONBLOCK
     }
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "arm")
-    ))]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
     {
         Some(0o100000 | 0o004000) // O_NOFOLLOW | O_NONBLOCK
     }
@@ -577,7 +574,11 @@ impl Default for AiSettings {
 }
 
 fn default_active_scan_severities() -> Vec<String> {
-    vec!["medium".to_owned(), "high".to_owned(), "critical".to_owned()]
+    vec![
+        "medium".to_owned(),
+        "high".to_owned(),
+        "critical".to_owned(),
+    ]
 }
 
 const fn default_active_max_rps() -> f64 {
@@ -856,8 +857,8 @@ impl LodestoneConfig {
         if !(1..=5).contains(&self.runtime.active_crawl_depth) {
             bail!("runtime.active_crawl_depth must be in 1..=5");
         }
-        if !(1..=1000).contains(&self.runtime.active_top_ports) {
-            bail!("runtime.active_top_ports must be in 1..=1000");
+        if !matches!(self.runtime.active_top_ports, 100 | 1000) {
+            bail!("runtime.active_top_ports must be 100 or 1000 (matching real naabu -top-ports)");
         }
         for sev in &self.runtime.active_scan_severities {
             if sev.bytes().any(|b| b < 0x20 || b == 0x7f)
@@ -1032,7 +1033,9 @@ fn validate_http_url(raw: &str, field: &str, require_https: bool) -> Result<reqw
         || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
         || trimmed.contains('\\')
     {
-        bail!("{field} must be a valid HTTP(S) URL without control chars, whitespace, or backslashes");
+        bail!(
+            "{field} must be a valid HTTP(S) URL without control chars, whitespace, or backslashes"
+        );
     }
     let has_https = trimmed
         .as_bytes()
@@ -1286,7 +1289,9 @@ mod tests {
     #[test]
     fn config_validates_all_hardening_fields_and_denies_unknown_keys() {
         // Unknown top-level / nested fields fail-closed (#268 #10).
-        assert!(toml::from_str::<LodestoneConfig>("profile = \"4gb\"\n[egress]\nfoo = 1\n").is_err());
+        assert!(
+            toml::from_str::<LodestoneConfig>("profile = \"4gb\"\n[egress]\nfoo = 1\n").is_err()
+        );
         assert!(toml::from_str::<LodestoneConfig>(
             "profile = \"4gb\"\n[runtime]\nunknown_knob = true\n"
         )
@@ -1345,8 +1350,14 @@ mod tests {
         let mut c = LodestoneConfig::default();
         c.runtime.active_top_ports = 0;
         assert!(c.validate().is_err());
+        c.runtime.active_top_ports = 50;
+        assert!(c.validate().is_err());
         c.runtime.active_top_ports = 1001;
         assert!(c.validate().is_err());
+        c.runtime.active_top_ports = 100;
+        assert!(c.validate().is_ok());
+        c.runtime.active_top_ports = 1000;
+        assert!(c.validate().is_ok());
         let mut c = LodestoneConfig::default();
         c.runtime.active_scan_severities = vec!["extreme".into()];
         assert!(c.validate().is_err());
@@ -1364,7 +1375,10 @@ mod tests {
         assert!(!parsed.runtime.enable_active_scanners);
         assert_eq!(parsed.runtime.active_crawl_depth, 2);
         assert_eq!(parsed.runtime.active_top_ports, 100);
-        assert_eq!(parsed.runtime.active_scan_severities, vec!["medium", "high", "critical"]);
+        assert_eq!(
+            parsed.runtime.active_scan_severities,
+            vec!["medium", "high", "critical"]
+        );
     }
 
     #[test]
@@ -1390,7 +1404,8 @@ mod tests {
         // Oversized config file (> 1 MiB) rejected fail-closed.
         let huge = dir.path().join("huge.toml");
         let f = std::fs::File::create(&huge).expect("create");
-        f.set_len((MAX_CONFIG_FILE_BYTES as u64) + 64).expect("set_len");
+        f.set_len((MAX_CONFIG_FILE_BYTES as u64) + 64)
+            .expect("set_len");
         drop(f);
         assert!(LodestoneConfig::load_from_file(&huge).is_err());
 
@@ -1448,19 +1463,33 @@ mod tests {
             assert!(c.validate().is_err(), "expected tag `{bad_tag:?}` rejected");
         }
         let mut ok_tag = LodestoneConfig::default();
-        ok_tag.runtime.active_scan_tags = vec!["cve".into(), "misconfig".into(), "exposure_v2.1".into()];
+        ok_tag.runtime.active_scan_tags =
+            vec!["cve".into(), "misconfig".into(), "exposure_v2.1".into()];
         assert!(ok_tag.validate().is_ok());
 
         for bad_sev in [" medium", "medium ", "medium\n", "high\r", "low\x00"] {
             let mut c = LodestoneConfig::default();
             c.runtime.active_scan_severities = vec![bad_sev.into()];
-            assert!(c.validate().is_err(), "expected severity `{bad_sev:?}` rejected");
+            assert!(
+                c.validate().is_err(),
+                "expected severity `{bad_sev:?}` rejected"
+            );
         }
 
-        for bad_tmpl in [" -evil", "-evil", " /tmp/a.yaml", "/tmp/a.yaml ", "/tmp/a.yaml\n", "/tmp/a\0b"] {
+        for bad_tmpl in [
+            " -evil",
+            "-evil",
+            " /tmp/a.yaml",
+            "/tmp/a.yaml ",
+            "/tmp/a.yaml\n",
+            "/tmp/a\0b",
+        ] {
             let mut c = LodestoneConfig::default();
             c.runtime.active_scan_templates = vec![PathBuf::from(bad_tmpl)];
-            assert!(c.validate().is_err(), "expected template `{bad_tmpl:?}` rejected");
+            assert!(
+                c.validate().is_err(),
+                "expected template `{bad_tmpl:?}` rejected"
+            );
         }
         let mut ok_tmpl = LodestoneConfig::default();
         ok_tmpl.runtime.active_scan_templates = vec![PathBuf::from("/opt/templates/safe.yaml")];
@@ -1485,13 +1514,19 @@ mod tests {
         ] {
             let mut c = LodestoneConfig::default();
             c.ai.laya_endpoint = bad_url.into();
-            assert!(c.validate().is_err(), "expected laya_endpoint `{bad_url:?}` rejected");
+            assert!(
+                c.validate().is_err(),
+                "expected laya_endpoint `{bad_url:?}` rejected"
+            );
         }
 
         // 3. ai.openai_compat_url validation (loopback-only offline, general HTTP/HTTPS when remote).
         let mut c = LodestoneConfig::default();
         c.ai.openai_compat_url = Some("https://api.openai.com/v1".into());
-        assert!(c.validate().is_err(), "remote openai_compat_url must fail when allow_remote_tier3=false");
+        assert!(
+            c.validate().is_err(),
+            "remote openai_compat_url must fail when allow_remote_tier3=false"
+        );
         c.ai.openai_compat_url = Some("http://127.0.0.1:8080/v1".into());
         assert!(c.validate().is_ok());
         c.ai.openai_compat_url = Some("http://127.0.0.1:0".into());
@@ -1533,7 +1568,10 @@ mod tests {
         c.valuation.ev.stage_prior_hit_rates[0] = 1.5;
         assert!(c.validate().is_err());
         let mut c = LodestoneConfig::default();
-        c.valuation.ev.stack_prior_overrides.insert("graphql".into(), f64::NAN);
+        c.valuation
+            .ev
+            .stack_prior_overrides
+            .insert("graphql".into(), f64::NAN);
         assert!(c.validate().is_err());
 
         // 5. ai.frontier bounds + base_url_override validation.
@@ -1599,11 +1637,17 @@ mod tests {
 
         // 6. Nested deny_unknown_fields on [shard], [valuation.ev], and [ai.frontier].
         assert!(
-            toml::from_str::<LodestoneConfig>("profile = \"4gb\"\n[shard]\nindex = 0\ntotal = 1\nextra = 9\n").is_err(),
+            toml::from_str::<LodestoneConfig>(
+                "profile = \"4gb\"\n[shard]\nindex = 0\ntotal = 1\nextra = 9\n"
+            )
+            .is_err(),
             "[shard] must reject unknown fields"
         );
         assert!(
-            toml::from_str::<LodestoneConfig>("profile = \"4gb\"\n[valuation.ev]\nvdp_multiplier = 0.0\nbogus = 1\n").is_err(),
+            toml::from_str::<LodestoneConfig>(
+                "profile = \"4gb\"\n[valuation.ev]\nvdp_multiplier = 0.0\nbogus = 1\n"
+            )
+            .is_err(),
             "[valuation.ev] must reject unknown fields"
         );
         assert!(
@@ -1631,7 +1675,7 @@ mod tests {
             sync_secs in 1_u64..=86_400,
             active_rps in 1_u32..=100,
             crawl_depth in 1_u8..=5,
-            top_ports in 1_u16..=1000,
+            top_ports_idx in 0_u8..2,
             enable_active in proptest::bool::ANY,
         ) {
             let profile = match profile_idx {
@@ -1639,6 +1683,7 @@ mod tests {
                 1 => PodProfile::Standard4Gb,
                 _ => PodProfile::Performance8Gb,
             };
+            let top_ports: u16 = if top_ports_idx == 0 { 100 } else { 1000 };
             let mut cfg = LodestoneConfig::for_profile(profile);
             cfg.shard = ShardConfig::new(shard_rem % shard_total, shard_total).unwrap();
             cfg.runtime.watchdog_poll_ms = poll_ms;

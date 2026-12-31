@@ -1,6 +1,6 @@
 ---
 name: lodestone-triage-and-steering
-description: Operate LODESTONE's live Control-Plane Triage, Stuck-Bounty Steering (SteeringController all 10 Gatekeeper-audited actions), AlertEngine (9 actionable alert kinds), Non-Secret SessionRegistry, Smart Target Auth Footprinting & 4-Lane Parallel Batch Partitioner, plus SOTA Frontier 1 Competition Race/Zombie SLA, Frontier 2 Posture Lattice/Boiling-Frog Drift, Frontier 4 Shannon EIG & Role-Policy Matrix Audit, and Frontier 6 Fleet e-BH FDR / Page e-CUSUM Compliance Stress via Dual CLI/Web TUI and 24-tool MCP 2025-11-25.
+description: Operate LODESTONE's live Control-Plane Triage, Stuck-Bounty Steering (SteeringController all 10 Gatekeeper-audited actions), AlertEngine (9 actionable alert kinds), Non-Secret SessionRegistry, Smart Target Auth Footprinting & 4-Lane Parallel Batch Partitioner, FTS5 state_search, plus SOTA Frontier 1 Competition Race/Zombie SLA, Frontier 2 Posture Lattice/Boiling-Frog Drift, Frontier 4 Shannon EIG & Role-Policy Matrix Audit, and Frontier 6 Fleet e-BH FDR / Page e-CUSUM Compliance Stress via Dual CLI/Web TUI and 27-tool MCP 2025-11-25.
 ---
 
 # LODESTONE: Live Triage, Steering & Auth Batch Optimization Skill
@@ -13,11 +13,11 @@ Use this skill when monitoring an active multi-program LODESTONE pod, responding
 
 ## 1. Actionable Alert Triage (`AlertEngine` — `9` Alert Kinds)
 
-Inspect live alerts via MCP `alerts_list`, HTTP `GET /api/alerts?severity=critical|warn|info&program_id=...`, or `lodestone tui` Tab `[1] Overview & Alerts`:
+Inspect live alerts via MCP `alerts_list`, HTTP `GET /api/alerts?severity=critical|warn|info&program_id=...`, or `lodestone tui` Tab `[1] Live Ops`:
 
 | Alert Kind | Typical Trigger | Immediate Safe Remediation Action |
 | :--- | :--- | :--- |
-| `FindingPendingHumanReview` | Corroborated finding halted with `OracleProofReceipt` | Inspect in Tab `[5]`, verify Merkle bundle (`verify_evidence`), package offline CVD draft (`prepare_cvd_draft`) |
+| `FindingPendingHumanReview` | Corroborated finding halted with `OracleProofReceipt` | Inspect in Tab `[3] Findings & Proof`, verify Merkle bundle (`verify_evidence`), package offline CVD draft (`prepare_cvd_draft`) |
 | `StuckProgram` | Dead-lettered `FailedPermanent` jobs or stalled lease window | `UnstickProgram { requeue_dead_letters: true, reset_backoff: true }` (TUI hotkey `u`) |
 | `WafBackoffStorm` | Elevated `429`/`503` backoff rate on a program | Lower RPS via `SetRpsCap` (clamped `<= policy.max_rps`) or switch `SetFocusMode(RareCornersFirst)` |
 | `GatekeeperTripwire` | Loop (`A->A->A` / `rerouted_loops`), oscillation (`A->B->A->B`), taint, scope/auto-submit block, or spend cap (`halted_budget`) fired | Inspect `gatekeeper_status` + BLAKE3 receipt chain; resolve root cause before `UnstickProgram` |
@@ -31,7 +31,7 @@ Inspect live alerts via MCP `alerts_list`, HTTP `GET /api/alerts?severity=critic
 
 ## 2. Live Per-Bounty Steering (`SteeringController` — All `10` Actions)
 
-Invoke via MCP `steer_program` (`--profile full`), Web UI `POST /api/steer` (requires `X-Lodestone-Csrf` + loopback `Host`/`Origin`), or `lodestone tui` Tab `[2] Programs & Steering`:
+Invoke via MCP `steer_program` (`--profile full`), Web UI `POST /api/steer` (requires `X-Lodestone-Csrf` + loopback `Host`/`Origin`), or `lodestone tui` Tab `[2] Targets & Steer`:
 
 1. **`PauseProgram { program_id }`** — Pause one program without affecting sibling programs (TUI `p`).
 2. **`ResumeProgram { program_id }`** — Cleanly resume a paused or halted program (TUI `p`).
@@ -48,7 +48,7 @@ Invoke via MCP `steer_program` (`--profile full`), Web UI `POST /api/steer` (req
 
 ## 3. Smart Auth Footprinting & 4-Lane Parallel Batching (`TargetFootprintClassifier` + `BatchLanePartitioner`)
 
-Call MCP `footprint_batch` or view Tab `[4] Auth Lanes & Test Accounts` to classify captured HTTP/TLS/OpenAPI/GraphQL/HTML/policy observations without sending extra auth-wall probes:
+Call MCP `footprint_batch` or view Tab `[4] Scope & Auth` to classify captured HTTP/TLS/OpenAPI/GraphQL/HTML/policy observations without sending extra auth-wall probes:
 
 - **8 `AuthSurfaceKind` Classifications:** `UnauthenticatedPublic`, `OptionalAuthHybrid`, `SelfServiceRegistration`, `OAuthSsoFederated`, `ApiKeyOrBearerToken`, `ProvisionedTestAccountRequired`, `MtlsOrHardwareGated`, `KycOrPaidGated`.
 - **12 `DetectedAuthMechanism` Signals:** `SessionCookie`, `JwtBearer`, `OAuth2Oidc`, `Saml2`, `BasicAuth`, `ApiKeyHeader`, `GraphQlAuthDirective`, `ClientCertMtls`, `CsrfTokenProtected`, `MultiTenantOrgId`, `ZeroTrustAccessGate`, `CaptchaOrBotChallenge`.
@@ -85,10 +85,11 @@ lodestone --config deploy/pod-4gb.toml tui --attach http://127.0.0.1:8420 --refr
 # Capture a deterministic single-frame plain snapshot for logs or CI
 lodestone --config deploy/pod-4gb.toml tui --once --plain
 
-# Launch the loopback Web Control Console (writes 0o600 <data_dir>/ui-session.csrf, 14 routes incl. /api/frontiers)
+# Launch the loopback Web Control Console (writes 0o600 <data_dir>/ui-session.csrf, 16 routes incl. /api/frontiers & /api/graph/ego)
 lodestone --config deploy/pod-4gb.toml ui --bind 127.0.0.1:8420
 
-# Inspect SOTA Frontier triage feeds directly from CLI
+# Inspect SOTA Frontier triage feeds & FTS5 search directly from CLI
+lodestone --config deploy/pod-4gb.toml search "shopify" --json
 lodestone --config deploy/pod-4gb.toml race --json
 lodestone --config deploy/pod-4gb.toml drift --json
 lodestone --config deploy/pod-4gb.toml policy-matrix --json

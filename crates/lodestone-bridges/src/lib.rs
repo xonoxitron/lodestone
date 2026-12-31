@@ -1,7 +1,7 @@
-//! `lodestone-bridges` — Feature-detected, mockable adapters for all 12 security suite
+//! `lodestone-bridges` — Feature-detected, mockable adapters for all 11 public security suite
 //! sibling tools (`caplock`, `boresight` + 2M Chaos seeder, `asmie`, `bounty-report-studio`,
 //! `L.A.Z.A.R.U.S.`, `L.A.Z.A.R.U.S.-GYM`, `ironforge`, `shearwall`, `metamorph`, `caisson`,
-//! `bulkhead`, and strictly decoupled optional `proofrig`).
+//! `bulkhead`) plus 1 strictly decoupled optional private check (`proofrig`).
 //!
 //! Security & operational invariants:
 //! - `#![forbid(unsafe_code)]` across the entire crate.
@@ -46,9 +46,9 @@ pub use lazarus::{
 pub use lodestone_core;
 pub use runner::{
     extract_version_line, find_in_path, find_in_path_list, is_executable_file, parse_json_stdout,
-    pinned_python3_path, resolve_node_path, BridgeCommandRunner, BridgeInvocation, BridgeOutput,
-    MockBridgeRunner, TokioBridgeRunner, DEFAULT_BRIDGE_TIMEOUT_SECS, DEFAULT_MAX_STDERR_BYTES,
-    DEFAULT_MAX_STDOUT_BYTES,
+    parse_json_stdout_allowing_exit_one, pinned_python3_path, resolve_node_path,
+    BridgeCommandRunner, BridgeInvocation, BridgeOutput, MockBridgeRunner, TokioBridgeRunner,
+    DEFAULT_BRIDGE_TIMEOUT_SECS, DEFAULT_MAX_STDERR_BYTES, DEFAULT_MAX_STDOUT_BYTES,
 };
 pub use suite::{
     BountyStudioBridge, BountyStudioProgramAdapter, BulkheadBridge, CaissonBridge, IronforgeBridge,

@@ -27,7 +27,7 @@ RUN cargo build --release --locked -p lodestone-app --bin lodestone
 FROM debian:bookworm-slim AS runtime
 
 LABEL org.opencontainers.image.title="LODESTONE" \
-      org.opencontainers.image.version="0.1.0" \
+      org.opencontainers.image.version="0.2.0" \
       org.opencontainers.image.description="Autonomous Pure-Safe-Rust Attack-Surface Monitoring, Quantitative Prioritization, LeJEPA/MPC & Verified CVD Workbench" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.source="https://github.com/xonoxitron/lodestone"

@@ -48,6 +48,73 @@ pub const STEERING_STATE_SCHEMA: &str = "lodestone.steering-state/v1";
 /// Maximum recent [`GatekeeperReceipt`] entries exposed inside [`ControlPlaneSnapshot`].
 pub const MAX_SNAPSHOT_GATEKEEPER_RECEIPTS: usize = 20;
 
+/// Maximum bounded [`ActivityLogEntry`] items retained in the daemon's in-memory ring buffer.
+pub const MAX_ACTIVITY_RING_ENTRIES: usize = 200;
+
+/// Maximum recent [`ActivityLogEntry`] items serialized inside [`ControlPlaneSnapshot`].
+pub const MAX_SNAPSHOT_ACTIVITY_ENTRIES: usize = 100;
+
+/// Maximum muted asset names included per [`ProgramControlRow`] for removable UI/TUI chips.
+pub const MAX_SNAPSHOT_MUTED_ASSETS: usize = 64;
+
+/// Concise, secret-redacted under-the-hood execution log entry powering the live Web UI & TUI stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityLogEntry {
+    /// Monotonically increasing per-process sequence number (`>= 1`).
+    pub seq: u64,
+    /// UNIX timestamp (seconds) when the activity occurred.
+    pub ts_unix: i64,
+    /// Severity level (`"info"`, `"ok"`, `"warn"`, `"err"`, `"block"`).
+    pub level: String,
+    /// Subsystem category (`"stage"`, `"scope"`, `"chaos"`, `"bridge"`, `"gatekeeper"`, `"oracle"`, `"steer"`, `"system"`).
+    pub category: String,
+    /// Optional canonical owning program identifier.
+    #[serde(default)]
+    pub program_id: Option<String>,
+    /// Optional secret-redacted target hostname or URL.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Concise single-line human summary (secret-redacted, zero raw Rust `{:?}` dumps).
+    pub summary: String,
+}
+
+/// Human-readable display label for a [`FindingStatus`] (replaces raw Rust `{:?}` formatting).
+#[must_use]
+pub const fn finding_status_label(status: FindingStatus) -> &'static str {
+    match status {
+        FindingStatus::Candidate => "Candidate",
+        FindingStatus::Corroborated => "Corroborated",
+        FindingStatus::DisputedNeedsHumanReview => "Disputed (Human Review)",
+        FindingStatus::PendingHumanReview => "Pending Human Review",
+        FindingStatus::TransientOrFalsePositive => "False Positive",
+        FindingStatus::SuppressedNoise => "Suppressed Noise",
+    }
+}
+
+/// Human-readable display label for a [`MemoryPressureLevel`] (replaces raw Rust `{:?}` formatting).
+#[must_use]
+pub const fn memory_pressure_label(level: MemoryPressureLevel) -> &'static str {
+    match level {
+        MemoryPressureLevel::Normal => "Normal",
+        MemoryPressureLevel::Throttle => "Throttled",
+        MemoryPressureLevel::PreemptLowestEv => "Preempting Low-EV Work",
+        MemoryPressureLevel::PauseAndCheckpoint => "Paused (RAM Pressure)",
+    }
+}
+
+/// Human-readable display label for a [`lodestone_runner::BatchExecutionLane`].
+#[must_use]
+pub const fn execution_lane_label(lane: lodestone_runner::BatchExecutionLane) -> &'static str {
+    match lane {
+        lodestone_runner::BatchExecutionLane::ImmediateUnauth => "Immediate Unauth",
+        lodestone_runner::BatchExecutionLane::ImmediateCredentialed => "Immediate Credentialed",
+        lodestone_runner::BatchExecutionLane::SelfServiceAccountQueue => "Test Account Needed",
+        lodestone_runner::BatchExecutionLane::ProvisionedAccountWaitQueue => {
+            "Provisioned Account Wait"
+        }
+    }
+}
+
 /// Pre-expiry warning horizon (`24 hours`) for provisioned test-account session slots.
 pub const SESSION_EXPIRY_WARN_SECS: i64 = 24 * 3600;
 
@@ -1034,12 +1101,14 @@ impl AlertEngine {
                 asset_canonical: Some(clean_url.clone()),
                 title: format!("Finding awaiting human review: {clean_title}"),
                 detail: format!(
-                    "key={} status={:?} target={} (zero auto-submit enforced)",
-                    f.finding_key, f.status, clean_url
+                    "key={} status={} target={} (zero auto-submit enforced)",
+                    f.finding_key,
+                    finding_status_label(f.status),
+                    clean_url
                 ),
                 remediation: Some(AlertRemediation {
-                    label: "Review & prepare CVD draft (Tab 5)".into(),
-                    key_hint: Some("5".into()),
+                    label: "Review & prepare CVD draft (Tab 3)".into(),
+                    key_hint: Some("3".into()),
                     steering_action: None,
                     cli_hint: Some(format!(
                         "lodestone export --format cvd --finding-key {} --out ./cvd-out",
@@ -1095,8 +1164,9 @@ impl AlertEngine {
                     program_id: None,
                     asset_canonical: None,
                     title: format!(
-                        "Pod RAM critical: {:.1}% ({:?})",
-                        input.watchdog.usage_pct, input.watchdog.pressure
+                        "Pod RAM critical: {:.1}% ({})",
+                        input.watchdog.usage_pct,
+                        memory_pressure_label(input.watchdog.pressure)
                     ),
                     detail: format!(
                         "spawns_paused={} wal_truncated={} active_children={}",
@@ -1215,8 +1285,8 @@ impl AlertEngine {
                     wf.consecutive_throttles, display_cur, reduced_rps
                 ),
                 remediation: Some(AlertRemediation {
-                    label: format!("Dial RPS to {:.2}", reduced_rps),
-                    key_hint: Some("s".into()),
+                    label: format!("Dial RPS to {:.2} (d / Enter)", reduced_rps),
+                    key_hint: Some("d".into()),
                     steering_action: Some(SteeringAction::SetRpsCap {
                         program_id: wf.program_id.clone(),
                         max_rps: reduced_rps,
@@ -1260,8 +1330,10 @@ impl AlertEngine {
                     item.accounts_needed, clean_asset, item.estimated_auth_ev_uplift_usd
                 ),
                 detail: format!(
-                    "lane={:?} self_signup={}{}",
-                    item.lane, item.self_signup_detected, rule_note
+                    "lane={} self_signup={}{}",
+                    execution_lane_label(item.lane),
+                    item.self_signup_detected,
+                    rule_note
                 ),
                 remediation: Some(AlertRemediation {
                     label: "Mark test accounts provisioned (a)".into(),
@@ -1521,6 +1593,14 @@ pub fn summarize_doctor_report(report: &DoctorReport, cached_at_unix: i64) -> Do
         });
     }
 
+    let probing = cached_at_unix == 0
+        && (report
+            .ecosystem
+            .tools
+            .values()
+            .any(is_transient_probing_adapter)
+            || is_transient_probing_adapter(&report.cvd_pipeline_status));
+
     DoctorCompactSummary {
         recon_ready,
         recon_total: report.recon_binaries.len(),
@@ -1529,6 +1609,8 @@ pub fn summarize_doctor_report(report: &DoctorReport, cached_at_unix: i64) -> Do
         cvd_ready,
         degraded_items,
         cached_at_unix,
+        probing,
+        optional_adapters: report.optional_adapters.clone(),
     }
 }
 
@@ -1600,6 +1682,10 @@ pub struct ControlPlaneMeta {
     pub generated_at_unix: i64,
     /// Hard non-overridable attestation (always `true`).
     pub zero_auto_submission_enforced: bool,
+    /// Random per-process hex identifier minted at `DaemonState` startup so Web UI & TUI
+    /// detect server restarts and stale CSRF sessions cleanly (`#385 #3`).
+    #[serde(default)]
+    pub boot_id: String,
 }
 
 /// Counts of SQLite work queue states for Tab 1 overview.
@@ -1639,12 +1725,19 @@ pub struct OverviewSummary {
     pub work_queue: WorkQueueCounts,
     /// Chaos public dataset summary.
     pub chaos: ChaosOverviewSummary,
-    /// Findings awaiting human review (`Corroborated | PendingHumanReview | DisputedNeedsHumanReview`).
-    pub findings_pending_review: usize,
+    /// Exact SQLite count of findings awaiting human review
+    /// (`Corroborated | PendingHumanReview | DisputedNeedsHumanReview`, never truncated).
+    pub findings_pending_review: u64,
     /// Cumulative pod-hours saved by STADS optimal stopping.
     pub pod_hours_saved: f64,
     /// Cumulative reverse-prompt-injection / Markov tarpit blocks.
     pub tarpit_blocks: u64,
+    /// Total persisted programs in SQLite (matches full catalog even when `programs` rows are capped).
+    #[serde(default)]
+    pub total_programs_in_db: usize,
+    /// Exact total persisted findings in SQLite across all statuses (never truncated).
+    #[serde(default)]
+    pub total_findings_in_db: u64,
 }
 
 /// Per-program steering & operational status row rendered in Tab 2 (`Programs & Steering`).
@@ -1686,6 +1779,9 @@ pub struct ProgramControlRow {
     pub available_role_count: u8,
     /// Number of muted assets for this program.
     pub muted_asset_count: usize,
+    /// Bounded (`<= 64`) list of muted canonical asset identifiers for removable UI/TUI chips (`#385 #15`).
+    #[serde(default)]
+    pub muted_assets: Vec<String>,
     /// Highest ranked EV (`$/pod-sec`) among this program's currently ranked targets.
     pub top_ev_per_pod_sec: f64,
 }
@@ -1782,6 +1878,23 @@ pub struct DoctorDependencyHint {
     pub remediation_hint: String,
 }
 
+/// Optional non-core external adapter status (e.g. `blood-browser` read-only SPA engine)
+/// surfaced in `lodestone doctor` and control-plane health without inflating core `17/17`
+/// recon or `11/11` sibling counts (`#408`, `#409`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionalAdapterStatus {
+    /// Adapter binary name (e.g. `"blood-browser"`).
+    pub name: String,
+    /// Human-readable role label (e.g. `"Optional SPA Engine"`).
+    pub role: String,
+    /// `true` when the optional binary is installed on standard search directories.
+    pub installed: bool,
+    /// Underlying [`AdapterStatus`] reported by `BinaryRegistry::optional_adapter_status`.
+    pub status: AdapterStatus,
+    /// Concise operator note (e.g. `"optional — offline HAR 1.2 ready"`).
+    pub note: String,
+}
+
 /// Compact cached dependency summary embedded inside [`ControlPlaneSnapshot`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorCompactSummary {
@@ -1799,6 +1912,12 @@ pub struct DoctorCompactSummary {
     pub degraded_items: Vec<DoctorDependencyHint>,
     /// UNIX timestamp (seconds) when this cached doctor snapshot was captured.
     pub cached_at_unix: i64,
+    /// `true` while background binary/sibling/CVD readiness probing is still warming up (`#385 #19`).
+    #[serde(default)]
+    pub probing: bool,
+    /// Optional non-core external adapters (e.g. `blood-browser`) reported separately from core `17/17`.
+    #[serde(default)]
+    pub optional_adapters: Vec<OptionalAdapterStatus>,
 }
 
 /// Live `BehavioralGatekeeper` status, policy, and hash-chain verification report (Tab 6 & MCP).
@@ -1978,6 +2097,9 @@ pub struct ControlPlaneSnapshot {
     /// Additive SOTA Wave 1-2 frontier analytical summaries across all 6 engines.
     #[serde(default)]
     pub frontiers: FrontiersSnapshot,
+    /// Bounded (`<= 100`, newest-first) live under-the-hood execution log entries.
+    #[serde(default)]
+    pub recent_activity: Vec<ActivityLogEntry>,
 }
 
 /// Input selector for `DaemonState::check_collision_and_pivots`.
@@ -2275,6 +2397,8 @@ mod tests {
                 remediation_hint: non_destructive_remediation_hint("bounty-report-studio"),
             }],
             cached_at_unix: now,
+            probing: false,
+            optional_adapters: Vec::new(),
         };
 
         let alerts = AlertEngine::evaluate(&AlertEvaluationInput {
@@ -2301,6 +2425,17 @@ mod tests {
         let counts = AlertCounts::from_alerts(&alerts);
         assert!(counts.critical >= 4);
         assert!(counts.warn >= 5);
+        let finding_alert = alerts
+            .iter()
+            .find(|a| a.kind == AlertKind::FindingPendingHumanReview)
+            .expect("finding alert");
+        let rem = finding_alert.remediation.as_ref().expect("remediation");
+        assert!(
+            rem.label.contains("(Tab 3)"),
+            "FindingPendingHumanReview label must point to Tab 3, got: {}",
+            rem.label
+        );
+        assert_eq!(rem.key_hint.as_deref(), Some("3"));
         assert!(
             alerts
                 .iter()
@@ -2457,7 +2592,7 @@ mod tests {
             },
         );
         let doc_report = DoctorReport {
-            version: "0.1.0".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
             pod_budget: PodProfile::Small2Gb.budget(),
             shard_index: 0,
             shard_total: 1,
@@ -2475,6 +2610,7 @@ mod tests {
                 reason: "probing Node.js >=20 & bounty-report-studio readiness in background..."
                     .to_owned(),
             },
+            optional_adapters: Vec::new(),
             zero_auto_submission_enforced: true,
         };
         let summary = summarize_doctor_report(&doc_report, 0);
@@ -2517,7 +2653,9 @@ mod tests {
         assert!(alerts.iter().any(|a| {
             a.kind == AlertKind::PodMemoryPressure && a.severity == AlertSeverity::Warn
         }));
-        assert!(!alerts.iter().any(|a| a.kind == AlertKind::DependencyDegraded));
+        assert!(!alerts
+            .iter()
+            .any(|a| a.kind == AlertKind::DependencyDegraded));
 
         // #267 #8: caplock hint mentions caplock wrap (NOT --ebpf-mode userspace); bulkhead mentions --ebpf-mode userspace.
         let caplock_hint = non_destructive_remediation_hint("caplock");
@@ -2635,8 +2773,14 @@ mod tests {
             ..doc_report
         };
         let deg_sum = summarize_doctor_report(&doc_deg, now);
-        assert!(deg_sum.degraded_items.iter().any(|d| d.category == "core_recon"));
-        assert!(deg_sum.degraded_items.iter().any(|d| d.category == "optional_recon"));
+        assert!(deg_sum
+            .degraded_items
+            .iter()
+            .any(|d| d.category == "core_recon"));
+        assert!(deg_sum
+            .degraded_items
+            .iter()
+            .any(|d| d.category == "optional_recon"));
         assert!(deg_sum.degraded_items.iter().any(|d| d.category == "cvd"));
 
         // Corrupt persisted steering JSON fails closed.

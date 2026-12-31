@@ -433,8 +433,7 @@ impl CvdHandoffPipeline {
             )));
         }
         if self.config.require_strict_lint && !lint_result.strict_passed {
-            let scrubbed_findings =
-                scrub_for_disclosure(&format!("{:?}", lint_result.findings));
+            let scrubbed_findings = scrub_for_disclosure(&format!("{:?}", lint_result.findings));
             return Err(EvidenceError::PackagingFailed(format!(
                 "bounty-studio strict lint failed (warn_count={}, findings={scrubbed_findings})",
                 lint_result.warn_count
@@ -1159,14 +1158,11 @@ mod tests {
         .expect("seal");
 
         // Helper building a local stub bounty-studio.mjs with controllable lint/manifest/render output.
-        let write_stub = |dir: &Path,
-                          name: &str,
-                          lint_stdout: &str,
-                          verify_stdout: &str,
-                          render_body: &str| {
-            let script_path = dir.join(name);
-            let script = format!(
-                "import fs from 'node:fs';\n\
+        let write_stub =
+            |dir: &Path, name: &str, lint_stdout: &str, verify_stdout: &str, render_body: &str| {
+                let script_path = dir.join(name);
+                let script = format!(
+                    "import fs from 'node:fs';\n\
                  const args = process.argv.slice(2);\n\
                  const cmd = args[0];\n\
                  const outIdx = args.indexOf('-o');\n\
@@ -1184,10 +1180,10 @@ mod tests {
                  }} else if (cmd === 'render') {{\n\
                    if (outPath) fs.writeFileSync(outPath, {render_body:?});\n\
                  }}\n"
-            );
-            std::fs::write(&script_path, script).expect("write stub script");
-            script_path
-        };
+                );
+                std::fs::write(&script_path, script).expect("write stub script");
+                script_path
+            };
 
         let valid_lint = serde_json::json!({
             "schema": { "valid": true, "errors": [] },
@@ -1212,7 +1208,13 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
 
         // 1. Malformed JSON stdout from `lint` -> PackagingFailed.
-        let stub_bad_lint = write_stub(tmp.path(), "bad-lint.mjs", "{not-json", &valid_verify, "# ok");
+        let stub_bad_lint = write_stub(
+            tmp.path(),
+            "bad-lint.mjs",
+            "{not-json",
+            &valid_verify,
+            "# ok",
+        );
         let pipe_bad_lint = CvdHandoffPipeline::with_config(CvdPipelineConfig {
             bounty_studio_cli: stub_bad_lint,
             step_timeout: Duration::from_secs(5),
@@ -1245,8 +1247,13 @@ mod tests {
             "findings": [{ "lvl": "err", "code": "E001", "msg": "missing impact" }]
         })
         .to_string();
-        let stub_fail_lint =
-            write_stub(tmp.path(), "fail-lint.mjs", &failed_lint, &valid_verify, "# ok");
+        let stub_fail_lint = write_stub(
+            tmp.path(),
+            "fail-lint.mjs",
+            &failed_lint,
+            &valid_verify,
+            "# ok",
+        );
         let pipe_fail_lint = CvdHandoffPipeline::with_config(CvdPipelineConfig {
             bounty_studio_cli: stub_fail_lint,
             step_timeout: Duration::from_secs(5),
@@ -1279,8 +1286,13 @@ mod tests {
             "findings": [{ "lvl": "warn", "code": "W001", "msg": "short title" }]
         })
         .to_string();
-        let stub_warn_lint =
-            write_stub(tmp.path(), "warn-lint.mjs", &warn_lint, &valid_verify, "# ok");
+        let stub_warn_lint = write_stub(
+            tmp.path(),
+            "warn-lint.mjs",
+            &warn_lint,
+            &valid_verify,
+            "# ok",
+        );
         let pipe_warn_lint = CvdHandoffPipeline::with_config(CvdPipelineConfig {
             bounty_studio_cli: stub_warn_lint,
             step_timeout: Duration::from_secs(5),

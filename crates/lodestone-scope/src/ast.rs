@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use ipnet::IpNet;
 use lodestone_core::{
@@ -586,6 +586,265 @@ fn validate_repo_segment(seg: &str) -> Result<(), ScopeDenyReason> {
     Ok(())
 }
 
+/// Known public Git forge hosts recognized for 2-segment organization and 3-segment
+/// repository canonicalization (`github.com`, `gitlab.com`, `bitbucket.org`).
+const PUBLIC_GIT_FORGE_HOSTS: &[&str] = &["github.com", "gitlab.com", "bitbucket.org"];
+
+/// Public blockchain explorer root domains that represent smart-contract references rather
+/// than scannable target web origins (`#383 #4`).
+const BLOCK_EXPLORER_ROOTS: &[&str] = &[
+    "etherscan.io",
+    "bscscan.com",
+    "polygonscan.com",
+    "arbiscan.io",
+    "basescan.org",
+    "snowtrace.io",
+    "solscan.io",
+    "ftmscan.com",
+    "celoscan.io",
+    "gnosisscan.io",
+];
+
+fn normalize_public_git_forge_host(raw_host: &str) -> Option<&'static str> {
+    let canon = canonicalize_domain_cow(raw_host).ok()?;
+    let stripped = canon.strip_prefix("www.").unwrap_or(canon.as_ref());
+    PUBLIC_GIT_FORGE_HOSTS
+        .iter()
+        .copied()
+        .find(|&forge| forge == stripped)
+}
+
+/// Parses and canonicalizes a 2-segment public Git forge organization reference
+/// (`github.com/<org>`, `gitlab.com/<org>`, `bitbucket.org/<org>`, with optional `https://`,
+/// `http://`, `www.`, `repo:`, trailing `/`, or trailing `/*`).
+///
+/// # Errors
+/// Returns [`ScopeDenyReason::MalformedCandidate`] if `raw` is not a valid 2-segment public
+/// Git forge organization identifier.
+pub fn canonicalize_source_repo_org(raw: &str) -> Result<(String, String), ScopeDenyReason> {
+    reject_control_and_whitespace(raw)?;
+    let trimmed = raw;
+    if trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+    {
+        return Err(ScopeDenyReason::MalformedCandidate {
+            detail: format!("forbidden character in source repo org `{trimmed}`"),
+        });
+    }
+
+    let (host_str, path_str) = if let Some(rest) = trimmed
+        .strip_prefix("repo:")
+        .or_else(|| trimmed.strip_prefix("REPO:"))
+    {
+        let (h, p) = rest
+            .split_once('/')
+            .ok_or_else(|| ScopeDenyReason::MalformedCandidate {
+                detail: format!("source repo org expects host/org: `{trimmed}`"),
+            })?;
+        (h.to_owned(), p.to_owned())
+    } else if trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("HTTPS://")
+        || trimmed.starts_with("HTTP://")
+    {
+        let parsed = Url::parse(trimmed).map_err(|e| ScopeDenyReason::MalformedCandidate {
+            detail: format!("invalid repo org URL `{trimmed}`: {e}"),
+        })?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| ScopeDenyReason::MalformedCandidate {
+                detail: "repo org URL missing host".into(),
+            })?;
+        (host.to_owned(), parsed.path().to_owned())
+    } else {
+        let (h, p) =
+            trimmed
+                .split_once('/')
+                .ok_or_else(|| ScopeDenyReason::MalformedCandidate {
+                    detail: format!("source repo org expects host/org: `{trimmed}`"),
+                })?;
+        (h.to_owned(), p.to_owned())
+    };
+
+    let forge = normalize_public_git_forge_host(&host_str).ok_or_else(|| {
+        ScopeDenyReason::MalformedCandidate {
+            detail: format!("host `{host_str}` is not a recognized public Git forge"),
+        }
+    })?;
+
+    let trimmed_path = path_str.trim_matches('/');
+    let trimmed_path = trimmed_path.strip_suffix("/*").unwrap_or(trimmed_path);
+    if trimmed_path.contains('*') {
+        return Err(ScopeDenyReason::MalformedCandidate {
+            detail: format!("wildcard not permitted in org segment `{trimmed}`"),
+        });
+    }
+    let segs: Vec<&str> = trimmed_path.split('/').collect();
+    if segs.len() != 1 || segs[0].is_empty() || segs[0] == "." || segs[0] == ".." {
+        return Err(ScopeDenyReason::MalformedCandidate {
+            detail: format!("source repo org expects single org segment: `{trimmed}`"),
+        });
+    }
+    validate_repo_segment(segs[0])?;
+    Ok((forge.to_owned(), segs[0].to_owned()))
+}
+
+fn is_block_explorer_host(canonical_host: &str) -> bool {
+    BLOCK_EXPLORER_ROOTS.iter().any(|&root| {
+        canonical_host == root
+            || (canonical_host.len() > root.len()
+                && canonical_host.ends_with(root)
+                && canonical_host.as_bytes()[canonical_host.len() - root.len() - 1] == b'.')
+    })
+}
+
+fn parse_url_for_host_classification(trimmed: &str) -> Option<Url> {
+    if trimmed.contains("://") {
+        let parsed = Url::parse(trimmed).ok()?;
+        if matches!(parsed.scheme(), "http" | "https") {
+            return Some(parsed);
+        }
+        return None;
+    }
+    if trimmed.contains('/') && !trimmed.starts_with('/') {
+        let synthetic = format!("https://{trimmed}");
+        return Url::parse(&synthetic).ok();
+    }
+    None
+}
+
+fn parse_third_party_app_store(trimmed: &str, hint_lower: &str) -> Option<(AssetKind, String)> {
+    let parsed = parse_url_for_host_classification(trimmed)?;
+    let raw_host = parsed.host_str()?;
+    let host = canonicalize_domain_cow(raw_host).ok()?;
+
+    if matches!(host.as_ref(), "play.google.com" | "market.android.com") {
+        let path_low = parsed.path().to_ascii_lowercase();
+        let is_details_path = path_low.contains("/store/apps/details") || path_low == "/details";
+        if is_details_path {
+            for (k, v) in parsed.query_pairs() {
+                if k == "id" {
+                    let pkg = v.trim();
+                    if is_valid_mobile_id(pkg) {
+                        return Some((
+                            AssetKind::MobileAppId {
+                                store: "android".into(),
+                                app_id: pkg.to_owned(),
+                            },
+                            format!("android:{pkg}"),
+                        ));
+                    }
+                }
+            }
+        }
+        let label = if hint_lower.is_empty() {
+            "google_play_app"
+        } else {
+            hint_lower
+        };
+        return Some(unsupported(trimmed, label));
+    }
+
+    if matches!(host.as_ref(), "apps.apple.com" | "itunes.apple.com") {
+        let segs: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+        let is_developer = segs.iter().any(|s| s.eq_ignore_ascii_case("developer"));
+        if !is_developer {
+            for seg in segs.iter().rev() {
+                let digits = seg.strip_prefix("id").or_else(|| seg.strip_prefix("ID"));
+                if let Some(d) = digits {
+                    if !d.is_empty() && d.len() <= 32 && d.bytes().all(|b| b.is_ascii_digit()) {
+                        let app_id = format!("id{d}");
+                        return Some((
+                            AssetKind::MobileAppId {
+                                store: "ios".into(),
+                                app_id: app_id.clone(),
+                            },
+                            format!("ios:{app_id}"),
+                        ));
+                    }
+                }
+            }
+        }
+        let label = if hint_lower.is_empty() {
+            "apple_store_app"
+        } else {
+            hint_lower
+        };
+        return Some(unsupported(trimmed, label));
+    }
+
+    // Browser extension stores (`chromewebstore.google.com`, `chrome.google.com/webstore/...`,
+    // `addons.mozilla.org`, `microsoftedge.microsoft.com/addons/...`) are third-party stores,
+    // NEVER active web targets (`#423` P2 #2).
+    let is_browser_ext_store = matches!(
+        host.as_ref(),
+        "chromewebstore.google.com" | "addons.mozilla.org"
+    ) || (host.as_ref() == "chrome.google.com"
+        && parsed.path().to_ascii_lowercase().starts_with("/webstore"))
+        || (host.as_ref() == "microsoftedge.microsoft.com"
+            && parsed.path().to_ascii_lowercase().starts_with("/addons"));
+    if is_browser_ext_store {
+        let label = if hint_lower.is_empty() {
+            "browser_extension_store"
+        } else {
+            hint_lower
+        };
+        return Some(unsupported(trimmed, label));
+    }
+
+    None
+}
+
+fn parse_block_explorer_url(trimmed: &str, hint_lower: &str) -> Option<(AssetKind, String)> {
+    let parsed = parse_url_for_host_classification(trimmed)?;
+    let raw_host = parsed.host_str()?;
+    let host = canonicalize_domain_cow(raw_host).ok()?;
+    if is_block_explorer_host(host.as_ref()) {
+        let label = if hint_lower.is_empty() {
+            "smart_contract_explorer"
+        } else {
+            hint_lower
+        };
+        return Some(unsupported(trimmed, label));
+    }
+    None
+}
+
+fn parse_public_git_forge_url(trimmed: &str) -> Option<(AssetKind, String)> {
+    let parsed = parse_url_for_host_classification(trimmed)?;
+    let raw_host = parsed.host_str()?;
+    let forge = normalize_public_git_forge_host(raw_host)?;
+    let path_trimmed = parsed.path().trim_matches('/');
+    if path_trimmed.is_empty() {
+        return None;
+    }
+    if let Ok((_, org, repo)) = canonicalize_source_repo(trimmed) {
+        let canon = format!("repo:{forge}/{org}/{repo}");
+        return Some((
+            AssetKind::SourceRepo {
+                host: forge.to_owned(),
+                org,
+                repo,
+            },
+            canon,
+        ));
+    }
+    if let Ok((host, org)) = canonicalize_source_repo_org(trimmed) {
+        let canon = format!("repo:{host}/{org}/*");
+        return Some((
+            AssetKind::SourceRepo {
+                host,
+                org,
+                repo: "*".to_owned(),
+            },
+            canon,
+        ));
+    }
+    None
+}
+
 /// Computes the deterministic 16-hex `rule_id` for a canonicalized rule.
 #[must_use]
 pub fn compute_rule_id(kind: &AssetKind, canonical: &str, is_exclusion: bool) -> String {
@@ -735,7 +994,12 @@ fn parse_asset_kind(
         return unsupported(trimmed, hint_lower);
     }
 
-    // 2. Source repositories (`repo:` prefix, source-code hint, or explicit Git forge URL).
+    // 1b. Third-party mobile App Store URLs (Google Play & Apple App Store) BEFORE UrlPrefix!
+    if let Some(app_asset) = parse_third_party_app_store(trimmed, hint_lower) {
+        return app_asset;
+    }
+
+    // 2. Source repositories (`repo:` prefix, source-code hint, or explicit public Git forge URL).
     let is_repo_hint = matches!(
         hint_lower,
         "source_code" | "source_repo" | "open-source" | "github" | "git" | "smart_contract_repo"
@@ -745,9 +1009,28 @@ fn parse_asset_kind(
             let canon = format!("repo:{host}/{org}/{repo}");
             return (AssetKind::SourceRepo { host, org, repo }, canon);
         }
+        if let Ok((host, org)) = canonicalize_source_repo_org(trimmed) {
+            let canon = format!("repo:{host}/{org}/*");
+            return (
+                AssetKind::SourceRepo {
+                    host,
+                    org,
+                    repo: "*".to_owned(),
+                },
+                canon,
+            );
+        }
         if is_repo_hint {
             return unsupported(trimmed, hint_lower);
         }
+    }
+    if let Some(repo_asset) = parse_public_git_forge_url(trimmed) {
+        return repo_asset;
+    }
+
+    // 2b. Public blockchain explorers (smart-contract references, NEVER active web UrlPrefix!).
+    if let Some(explorer_asset) = parse_block_explorer_url(trimmed, hint_lower) {
+        return explorer_asset;
     }
 
     // 3. ASNs (`AS13335` or `asn` hint).
@@ -1569,6 +1852,15 @@ enum ParsedFallbackExclusion {
         path_prefix: String,
     },
     HostGlob(String),
+    SourceRepo {
+        host: String,
+        org: String,
+        repo: String,
+    },
+    SourceRepoOrg {
+        host: String,
+        org: String,
+    },
     UnparseableNetwork,
     NonNetworkProse,
 }
@@ -1576,6 +1868,22 @@ enum ParsedFallbackExclusion {
 fn parse_fallback_exclusion(raw: &str) -> ParsedFallbackExclusion {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
+        return ParsedFallbackExclusion::NonNetworkProse;
+    }
+
+    // 0. Source code repository / Git forge org exclusions (e.g. `github.com/sendgrid`,
+    //    `https://github.com/supabase-community/`, `https://gitlab.com/org/repo`) and
+    //    third-party mobile store / block explorer URLs are non-network exclusions and
+    //    MUST NOT poison network evaluation as `UnparseableNetwork` (`#383 #1`, `#383 #4`).
+    if let Ok((host, org, repo)) = canonicalize_source_repo(trimmed) {
+        return ParsedFallbackExclusion::SourceRepo { host, org, repo };
+    }
+    if let Ok((host, org)) = canonicalize_source_repo_org(trimmed) {
+        return ParsedFallbackExclusion::SourceRepoOrg { host, org };
+    }
+    if parse_third_party_app_store(trimmed, "").is_some()
+        || parse_block_explorer_url(trimmed, "").is_some()
+    {
         return ParsedFallbackExclusion::NonNetworkProse;
     }
 
@@ -1636,12 +1944,14 @@ fn parse_fallback_exclusion(raw: &str) -> ParsedFallbackExclusion {
         return ParsedFallbackExclusion::UnparseableNetwork;
     }
 
-    // 4. Plain multi-word human prose (e.g. "Social engineering", "Physical security testing")
-    //    without URL/host/wildcard syntax does not represent a network asset pattern.
+    // 4. Plain multi-word human prose (e.g. "Social engineering", "Physical security testing",
+    //    "E-mail server configuration (DKIM/SPF/DMARC)") without URL (`://`) or wildcard (`*`)
+    //    syntax does not represent a network asset pattern (`#423` P2 #1).
+    let has_whitespace = trimmed.contains(' ');
     let looks_like_network = trimmed.contains("://")
         || trimmed.contains('*')
-        || trimmed.contains('/')
-        || (!trimmed.contains(' ') && (trimmed.contains('.') || trimmed.contains(':')));
+        || (!has_whitespace
+            && (trimmed.contains('/') || trimmed.contains('.') || trimmed.contains(':')));
     if looks_like_network {
         ParsedFallbackExclusion::UnparseableNetwork
     } else {
@@ -1649,8 +1959,490 @@ fn parse_fallback_exclusion(raw: &str) -> ParsedFallbackExclusion {
     }
 }
 
+/// Returns `true` ONLY for concrete, parseable network exclusion rules (`ApexDomain`,
+/// `WildcardDomain`, `UrlPrefix`, `IpAddr`, valid `Cidr`, and parseable fallback
+/// `WildcardDomain` / `WildcardUrl` / `HostGlob` exclusions).
+///
+/// Always returns `false` for non-exclusions (`!rule.is_exclusion`), `SourceRepo`,
+/// `MobileAppId`, `Asn`, unparseable CIDRs, and `UnsupportedManual` rules that degrade to
+/// `UnparseableNetwork` / `NonNetworkProse` / `SourceRepo*` — preventing cross-program
+/// exclusion merging from poisoning unrelated programs (`#383 #1`).
+#[must_use]
+pub fn is_concrete_network_exclusion(rule: &ScopeRule) -> bool {
+    if !rule.is_exclusion {
+        return false;
+    }
+    match &rule.kind {
+        AssetKind::ApexDomain { .. }
+        | AssetKind::WildcardDomain { .. }
+        | AssetKind::UrlPrefix { .. }
+        | AssetKind::IpAddr { .. } => true,
+        AssetKind::Cidr { network } => network.parse::<IpNet>().is_ok(),
+        AssetKind::UnsupportedManual { .. } => matches!(
+            parse_fallback_exclusion(&rule.raw_identifier),
+            ParsedFallbackExclusion::WildcardDomain(_)
+                | ParsedFallbackExclusion::WildcardUrl { .. }
+                | ParsedFallbackExclusion::HostGlob(_)
+        ),
+        AssetKind::Asn { .. } | AssetKind::MobileAppId { .. } | AssetKind::SourceRepo { .. } => {
+            false
+        }
+    }
+}
+
 type MobileKey = (Box<str>, Box<str>);
 type RepoKey = (Box<str>, Box<str>, Box<str>);
+type RepoOrgKey = (Box<str>, Box<str>);
+
+/// Compiled concrete network exclusion lookup structure reused both inside each
+/// [`CompiledScopeAst`] and as a zero-copy `Arc`-shared [`SharedExclusions`] overlay.
+#[derive(Debug, Clone, Default)]
+struct ExclusionIndex {
+    exact_hosts: HashMap<Box<str>, Box<str>>,
+    wildcards: WildcardTrie<Box<str>>,
+    fallback_wildcards: WildcardTrie<Box<str>>,
+    fallback_wildcard_bases: BTreeSet<Box<str>>,
+    url_by_host: HashMap<Box<str>, Vec<UrlPrefixMeta>>,
+    /// Reversed-label index over `exact_hosts` and `url_by_host` keys for `O(L)`
+    /// `wildcard_has_overlapping_exclusion` checks.
+    exact_and_url_hosts_trie: WildcardTrie<()>,
+    /// Reversed-label trie for `https://*.base/path` wildcard-URL exclusions (`O(L)` lookup).
+    wildcard_urls_trie: WildcardTrie<WildcardUrlExclusion>,
+    /// Reversed-label trie for suffix-anchored host globs (`staging-*.example.com`, `O(L)` lookup).
+    host_globs_trie: WildcardTrie<HostGlobExclusion>,
+    /// Fallback list for trailing-wildcard host globs lacking any fixed rightmost label.
+    host_globs_unanchored: Vec<HostGlobExclusion>,
+    v4: BitRadixTrie<Box<str>>,
+    v6: BitRadixTrie<Box<str>>,
+    rule_count: usize,
+}
+
+impl ExclusionIndex {
+    /// Inserts a concrete network exclusion rule into this index. Returns `true` if indexed.
+    fn insert_concrete_network_rule(&mut self, rule: &ScopeRule, prog_idx: usize) -> bool {
+        let rid: Box<str> = rule.rule_id.as_str().into();
+        match &rule.kind {
+            AssetKind::ApexDomain { domain } => {
+                let d_low = domain.to_ascii_lowercase();
+                self.exact_and_url_hosts_trie.insert(&d_low, ());
+                let d: Box<str> = d_low.into();
+                self.exact_hosts.entry(d).or_insert(rid);
+                self.rule_count += 1;
+                true
+            }
+            AssetKind::WildcardDomain {
+                base_domain,
+                include_apex,
+            } => {
+                let base = base_domain.to_ascii_lowercase();
+                if *include_apex {
+                    self.exact_and_url_hosts_trie.insert(&base, ());
+                    self.exact_hosts
+                        .entry(base.as_str().into())
+                        .or_insert_with(|| rid.clone());
+                }
+                self.wildcards.insert(&base, rid);
+                self.rule_count += 1;
+                true
+            }
+            AssetKind::UrlPrefix {
+                scheme,
+                host,
+                port,
+                path_prefix,
+            } => {
+                let h_low = host.to_ascii_lowercase();
+                self.exact_and_url_hosts_trie.insert(&h_low, ());
+                let h: Box<str> = h_low.into();
+                let norm_p: Box<str> = normalize_url_path(path_prefix).into();
+                self.url_by_host.entry(h).or_default().push(UrlPrefixMeta {
+                    meta: RuleMeta {
+                        program_idx: prog_idx,
+                        rule_id: rid,
+                        eligible_for_bounty: false,
+                        eligible_for_submission: false,
+                    },
+                    scheme: scheme.as_ref().map(|s| s.to_ascii_lowercase().into()),
+                    port: *port,
+                    path_prefix: norm_p,
+                });
+                self.rule_count += 1;
+                true
+            }
+            AssetKind::IpAddr { ip } => {
+                match *ip {
+                    IpAddr::V4(v4) => self.v4.insert_bits(ipv4_to_u128(v4), 32, 32, rid),
+                    IpAddr::V6(v6) => self.v6.insert_bits(ipv6_to_u128(v6), 128, 128, rid),
+                }
+                self.rule_count += 1;
+                true
+            }
+            AssetKind::Cidr { network } => {
+                if let Ok(net) = network.parse::<IpNet>() {
+                    match net.trunc() {
+                        IpNet::V4(v4) => self.v4.insert_bits(
+                            ipv4_to_u128(v4.network()),
+                            32,
+                            v4.prefix_len(),
+                            rid,
+                        ),
+                        IpNet::V6(v6) => self.v6.insert_bits(
+                            ipv6_to_u128(v6.network()),
+                            128,
+                            v6.prefix_len(),
+                            rid,
+                        ),
+                    }
+                    self.rule_count += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            AssetKind::UnsupportedManual { .. } => {
+                match parse_fallback_exclusion(&rule.raw_identifier) {
+                    ParsedFallbackExclusion::WildcardDomain(base) => {
+                        self.exact_and_url_hosts_trie.insert(&base, ());
+                        self.exact_hosts
+                            .entry(base.as_str().into())
+                            .or_insert_with(|| rid.clone());
+                        self.fallback_wildcards.insert(&base, rid.clone());
+                        self.fallback_wildcard_bases.insert(base.as_str().into());
+                        self.wildcards.insert(&base, rid);
+                        self.rule_count += 1;
+                        true
+                    }
+                    ParsedFallbackExclusion::WildcardUrl {
+                        base_domain,
+                        port,
+                        path_prefix,
+                    } => {
+                        self.wildcard_urls_trie.insert(
+                            &base_domain,
+                            WildcardUrlExclusion {
+                                rule_id: rid,
+                                port,
+                                path_prefix: path_prefix.into(),
+                            },
+                        );
+                        self.rule_count += 1;
+                        true
+                    }
+                    ParsedFallbackExclusion::HostGlob(pattern_lower) => {
+                        let glob = HostGlobExclusion {
+                            rule_id: rid,
+                            pattern_lower: pattern_lower.as_str().into(),
+                        };
+                        if let Some(fixed_suffix) = host_glob_fixed_label_suffix(&pattern_lower) {
+                            self.host_globs_trie.insert(fixed_suffix, glob);
+                        } else {
+                            self.host_globs_unanchored.push(glob);
+                        }
+                        self.rule_count += 1;
+                        true
+                    }
+                    ParsedFallbackExclusion::SourceRepo { .. }
+                    | ParsedFallbackExclusion::SourceRepoOrg { .. }
+                    | ParsedFallbackExclusion::UnparseableNetwork
+                    | ParsedFallbackExclusion::NonNetworkProse => false,
+                }
+            }
+            AssetKind::Asn { .. }
+            | AssetKind::MobileAppId { .. }
+            | AssetKind::SourceRepo { .. } => false,
+        }
+    }
+
+    fn find_excluding_cidr_or_ip(&self, ip: IpAddr) -> Option<String> {
+        let mut found: Option<String> = None;
+        match ip {
+            IpAddr::V4(v4) => {
+                self.v4.visit_matching_bits(ipv4_to_u128(v4), 32, |rid| {
+                    found = Some(rid.to_string());
+                    false
+                });
+            }
+            IpAddr::V6(v6) => {
+                self.v6.visit_matching_bits(ipv6_to_u128(v6), 128, |rid| {
+                    found = Some(rid.to_string());
+                    false
+                });
+            }
+        }
+        found
+    }
+
+    fn find_overlapping_cidr_exclusion(&self, net: IpNet) -> Option<String> {
+        match net.trunc() {
+            IpNet::V4(v4) => self
+                .v4
+                .find_overlapping_bits(ipv4_to_u128(v4.network()), 32, v4.prefix_len())
+                .map(ToString::to_string),
+            IpNet::V6(v6) => self
+                .v6
+                .find_overlapping_bits(ipv6_to_u128(v6.network()), 128, v6.prefix_len())
+                .map(ToString::to_string),
+        }
+    }
+
+    fn host_has_path_specific_exclusion(
+        &self,
+        canonical: &str,
+        port: Option<u16>,
+    ) -> Option<String> {
+        if let Some(urls) = self.url_by_host.get(canonical) {
+            for u in urls {
+                if u.path_prefix.as_ref() != "/" && exclusion_port_matches(u.port, port) {
+                    return Some(u.meta.rule_id.to_string());
+                }
+            }
+        }
+        let mut found: Option<String> = None;
+        self.wildcard_urls_trie
+            .visit_suffixes_inclusive(canonical, |wu| {
+                if wu.path_prefix.as_ref() != "/" && exclusion_port_matches(wu.port, port) {
+                    found = Some(wu.rule_id.to_string());
+                    return false;
+                }
+                true
+            });
+        found
+    }
+
+    fn wildcard_has_overlapping_exclusion(&self, base: &str, dot_base: &str) -> bool {
+        if self.exact_and_url_hosts_trie.has_exact_or_descendant(base) {
+            return true;
+        }
+        if self.wildcards.has_any_overlap_with(base) {
+            return true;
+        }
+        if self.wildcard_urls_trie.has_any_overlap_with(base) {
+            return true;
+        }
+        if self.host_globs_trie.has_glob_overlap_with(base, |g| {
+            host_glob_can_overlap_domain(&g.pattern_lower, base, dot_base)
+        }) {
+            return true;
+        }
+        self.host_globs_unanchored
+            .iter()
+            .any(|g| host_glob_can_overlap_domain(&g.pattern_lower, base, dot_base))
+    }
+
+    fn wildcard_has_unrepresentable_lazarus_exclusion(&self, base: &str, dot_base: &str) -> bool {
+        if self.fallback_wildcards.has_any_overlap_with(base) {
+            return true;
+        }
+        if self.wildcard_urls_trie.has_any_overlap_with(base) {
+            return true;
+        }
+        if self.host_globs_trie.has_glob_overlap_with(base, |g| {
+            host_glob_can_overlap_domain(&g.pattern_lower, base, dot_base)
+        }) {
+            return true;
+        }
+        self.host_globs_unanchored
+            .iter()
+            .any(|g| host_glob_can_overlap_domain(&g.pattern_lower, base, dot_base))
+    }
+
+    fn find_connect_ip_url_exclusion(&self, ip_str: &str, port: u16) -> Option<String> {
+        if let Some(urls) = self.url_by_host.get(ip_str) {
+            for u in urls {
+                if exclusion_port_matches(u.port, Some(port)) {
+                    return Some(u.meta.rule_id.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn prefix_has_overlapping_path_exclusion(
+        &self,
+        canonical: &str,
+        port: Option<u16>,
+        norm_inc: &str,
+    ) -> Option<String> {
+        if let Some(urls) = self.url_by_host.get(canonical) {
+            for u in urls {
+                if exclusion_port_matches(u.port, port)
+                    && (url_path_matches_prefix_norm(&u.path_prefix, norm_inc, true)
+                        || url_path_matches_prefix_norm(norm_inc, &u.path_prefix, true))
+                {
+                    return Some(u.meta.rule_id.to_string());
+                }
+            }
+        }
+        let mut found: Option<String> = None;
+        self.wildcard_urls_trie
+            .visit_suffixes_inclusive(canonical, |wu| {
+                if exclusion_port_matches(wu.port, port)
+                    && (url_path_matches_prefix_norm(&wu.path_prefix, norm_inc, true)
+                        || url_path_matches_prefix_norm(norm_inc, &wu.path_prefix, true))
+                {
+                    found = Some(wu.rule_id.to_string());
+                    return false;
+                }
+                true
+            });
+        found
+    }
+
+    fn find_host_glob_exclusion(&self, canonical_host: &str) -> Option<String> {
+        let mut glob_rid: Option<String> = None;
+        self.host_globs_trie
+            .visit_suffixes_inclusive(canonical_host, |glob| {
+                if glob_matches_ascii(&glob.pattern_lower, canonical_host) {
+                    glob_rid = Some(glob.rule_id.to_string());
+                    return false;
+                }
+                true
+            });
+        if glob_rid.is_some() {
+            return glob_rid;
+        }
+        for glob in &self.host_globs_unanchored {
+            if glob_matches_ascii(&glob.pattern_lower, canonical_host) {
+                return Some(glob.rule_id.to_string());
+            }
+        }
+        None
+    }
+
+    fn find_host_exclusion(&self, canonical_host: &str) -> Option<String> {
+        if let Some(rid) = self.exact_hosts.get(canonical_host) {
+            return Some(rid.to_string());
+        }
+        let mut wild_rid: Option<String> = None;
+        self.wildcards.visit_strict_suffixes(canonical_host, |rid| {
+            wild_rid = Some(rid.to_string());
+            false
+        });
+        if wild_rid.is_some() {
+            return wild_rid;
+        }
+        if let Some(urls) = self.url_by_host.get(canonical_host) {
+            for u in urls {
+                if u.path_prefix.as_ref() == "/" {
+                    return Some(u.meta.rule_id.to_string());
+                }
+            }
+        }
+        let mut wurl_rid: Option<String> = None;
+        self.wildcard_urls_trie
+            .visit_suffixes_inclusive(canonical_host, |wu| {
+                if wu.path_prefix.as_ref() == "/" {
+                    wurl_rid = Some(wu.rule_id.to_string());
+                    return false;
+                }
+                true
+            });
+        if wurl_rid.is_some() {
+            return wurl_rid;
+        }
+        self.find_host_glob_exclusion(canonical_host)
+    }
+
+    fn find_url_host_or_path_exclusion(
+        &self,
+        canonical_host: &str,
+        host_ip: Option<IpAddr>,
+        effective_port: Option<u16>,
+        norm_path: &str,
+    ) -> Option<String> {
+        if let Some(ip) = host_ip {
+            if let Some(rule_id) = self.find_excluding_cidr_or_ip(ip) {
+                return Some(rule_id);
+            }
+        } else {
+            if let Some(rid) = self.exact_hosts.get(canonical_host) {
+                return Some(rid.to_string());
+            }
+            let mut wild_rid: Option<String> = None;
+            self.wildcards.visit_strict_suffixes(canonical_host, |rid| {
+                wild_rid = Some(rid.to_string());
+                false
+            });
+            if wild_rid.is_some() {
+                return wild_rid;
+            }
+            if let Some(rule_id) = self.find_host_glob_exclusion(canonical_host) {
+                return Some(rule_id);
+            }
+        }
+
+        if let Some(urls) = self.url_by_host.get(canonical_host) {
+            for u in urls {
+                if exclusion_url_matches(u, effective_port, norm_path) {
+                    return Some(u.meta.rule_id.to_string());
+                }
+            }
+        }
+        let mut wurl_deny: Option<String> = None;
+        self.wildcard_urls_trie
+            .visit_suffixes_inclusive(canonical_host, |wu| {
+                if exclusion_port_matches(wu.port, effective_port)
+                    && url_path_matches_prefix_norm(norm_path, &wu.path_prefix, true)
+                {
+                    wurl_deny = Some(wu.rule_id.to_string());
+                    return false;
+                }
+                true
+            });
+        wurl_deny
+    }
+}
+
+/// Pre-compiled, immutable global concrete-network exclusion overlay shared via `Arc`
+/// across per-program [`CompiledScopeAst`] instances in `O(1)` memory per program (`#383 #1`).
+///
+/// Only rules passing [`is_concrete_network_exclusion`] are indexed so unparseable or
+/// non-network rules (`SourceRepo`, `MobileAppId`, `UnsupportedManual` prose) in one program
+/// can NEVER poison unrelated programs.
+#[derive(Debug, Clone, Default)]
+pub struct SharedExclusions(ExclusionIndex);
+
+impl SharedExclusions {
+    /// Compiles a shared exclusion overlay from a slice of [`ScopeRule`]s, indexing ONLY
+    /// concrete network exclusions ([`is_concrete_network_exclusion`]).
+    #[must_use]
+    pub fn from_rules(rules: &[ScopeRule]) -> Arc<Self> {
+        let mut idx = ExclusionIndex::default();
+        for rule in rules {
+            if is_concrete_network_exclusion(rule) {
+                idx.insert_concrete_network_rule(rule, 0);
+            }
+        }
+        Arc::new(Self(idx))
+    }
+
+    /// Compiles a shared exclusion overlay across all `excludes` of `programs`, indexing ONLY
+    /// concrete network exclusions ([`is_concrete_network_exclusion`]).
+    #[must_use]
+    pub fn from_programs(programs: &[ProgramRecord]) -> Arc<Self> {
+        let mut idx = ExclusionIndex::default();
+        for record in programs {
+            for rule in &record.excludes {
+                if is_concrete_network_exclusion(rule) {
+                    idx.insert_concrete_network_rule(rule, 0);
+                }
+            }
+        }
+        Arc::new(Self(idx))
+    }
+
+    /// Returns the number of concrete network exclusion rules indexed in this shared overlay.
+    #[must_use]
+    pub const fn rule_count(&self) -> usize {
+        self.0.rule_count
+    }
+
+    /// Returns `true` if no concrete network exclusions are indexed.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0.rule_count == 0
+    }
+}
 
 #[inline]
 const fn scope_action_slot(action: ScopeAction) -> usize {
@@ -1662,7 +2454,10 @@ const fn scope_action_slot(action: ScopeAction) -> usize {
     }
 }
 
-fn compute_post_dns_ip_decision(programs: &[CompiledProgramMeta], action: ScopeAction) -> ScopeDecision {
+fn compute_post_dns_ip_decision(
+    programs: &[CompiledProgramMeta],
+    action: ScopeAction,
+) -> ScopeDecision {
     let mut policy_denial: Option<String> = None;
     for prog in programs {
         let has_non_ip_scope = prog.has_domain_or_url_includes || prog.has_asn_includes;
@@ -1705,26 +2500,14 @@ fn compute_post_dns_ip_decision(programs: &[CompiledProgramMeta], action: ScopeA
 #[derive(Debug, Clone)]
 pub struct CompiledScopeAst {
     programs: Vec<CompiledProgramMeta>,
-    // Global exclusion indexes (ALWAYS evaluated before includes).
-    exclude_exact_hosts: HashMap<Box<str>, Box<str>>,
-    exclude_wildcards: WildcardTrie<Box<str>>,
-    exclude_fallback_wildcards: WildcardTrie<Box<str>>,
-    exclude_fallback_wildcard_bases: BTreeSet<Box<str>>,
-    exclude_url_by_host: HashMap<Box<str>, Vec<UrlPrefixMeta>>,
-    /// Reversed-label index over `exclude_exact_hosts` and `exclude_url_by_host` keys for `O(L)`
-    /// `wildcard_has_overlapping_exclusion` checks.
-    exclude_exact_and_url_hosts_trie: WildcardTrie<()>,
-    /// Reversed-label trie for `https://*.base/path` wildcard-URL exclusions (`O(L)` lookup).
-    exclude_wildcard_urls_trie: WildcardTrie<WildcardUrlExclusion>,
-    /// Reversed-label trie for suffix-anchored host globs (`staging-*.example.com`, `O(L)` lookup).
-    exclude_host_globs_trie: WildcardTrie<HostGlobExclusion>,
-    /// Fallback list for trailing-wildcard host globs lacking any fixed rightmost label.
-    exclude_host_globs_unanchored: Vec<HostGlobExclusion>,
-    exclude_v4: BitRadixTrie<Box<str>>,
-    exclude_v6: BitRadixTrie<Box<str>>,
+    // Own program exclusion indexes (ALWAYS evaluated before includes).
+    exclusions: ExclusionIndex,
+    // Optional zero-copy shared global concrete-network exclusion overlay (`#383 #1`).
+    shared_exclusions: Option<Arc<SharedExclusions>>,
     exclude_asns: HashSet<u32>,
     exclude_mobile: HashSet<MobileKey>,
     exclude_repos: HashMap<RepoKey, Box<str>>,
+    exclude_repo_orgs: HashMap<RepoOrgKey, Box<str>>,
     // Global include indexes.
     include_exact_hosts: HashMap<Box<str>, Vec<RuleMeta>>,
     include_wildcards: WildcardTrie<RuleMeta>,
@@ -1747,6 +2530,28 @@ impl CompiledScopeAst {
         Self::from_programs(std::slice::from_ref(program))
     }
 
+    /// Compiles a fail-closed scope AST for a single [`ProgramRecord`] overlaid with a
+    /// pre-compiled, `Arc`-shared [`SharedExclusions`] index in `O(program_rules)` time and
+    /// memory (avoiding cloning thousands of global exclusions per program, `#383 #1`).
+    #[must_use]
+    pub fn from_program_with_shared_exclusions(
+        program: &ProgramRecord,
+        shared_exclusions: Arc<SharedExclusions>,
+    ) -> Self {
+        Self::from_program(program).with_shared_exclusions(shared_exclusions)
+    }
+
+    /// Attaches a pre-compiled [`SharedExclusions`] global overlay to this AST.
+    #[must_use]
+    pub fn with_shared_exclusions(mut self, shared_exclusions: Arc<SharedExclusions>) -> Self {
+        self.shared_exclusions = if shared_exclusions.is_empty() {
+            None
+        } else {
+            Some(shared_exclusions)
+        };
+        self
+    }
+
     /// Compiles a fail-closed scope AST across multiple [`ProgramRecord`]s with `O(1)` /
     /// `O(labels)` / `O(32|128)` compiled lookup indexes.
     ///
@@ -1759,20 +2564,12 @@ impl CompiledScopeAst {
         };
         let mut ast = Self {
             programs: Vec::with_capacity(programs.len()),
-            exclude_exact_hosts: HashMap::new(),
-            exclude_wildcards: WildcardTrie::default(),
-            exclude_fallback_wildcards: WildcardTrie::default(),
-            exclude_fallback_wildcard_bases: BTreeSet::new(),
-            exclude_url_by_host: HashMap::new(),
-            exclude_exact_and_url_hosts_trie: WildcardTrie::default(),
-            exclude_wildcard_urls_trie: WildcardTrie::default(),
-            exclude_host_globs_trie: WildcardTrie::default(),
-            exclude_host_globs_unanchored: Vec::new(),
-            exclude_v4: BitRadixTrie::default(),
-            exclude_v6: BitRadixTrie::default(),
+            exclusions: ExclusionIndex::default(),
+            shared_exclusions: None,
             exclude_asns: HashSet::new(),
             exclude_mobile: HashSet::new(),
             exclude_repos: HashMap::new(),
+            exclude_repo_orgs: HashMap::new(),
             include_exact_hosts: HashMap::new(),
             include_wildcards: WildcardTrie::default(),
             include_url_by_host: HashMap::new(),
@@ -1800,73 +2597,14 @@ impl CompiledScopeAst {
             for rule in &record.excludes {
                 let rid: Box<str> = rule.rule_id.as_str().into();
                 match &rule.kind {
-                    AssetKind::ApexDomain { domain } => {
-                        let d_low = domain.to_ascii_lowercase();
-                        ast.exclude_exact_and_url_hosts_trie.insert(&d_low, ());
-                        let d: Box<str> = d_low.into();
-                        ast.exclude_exact_hosts.entry(d).or_insert(rid);
+                    AssetKind::ApexDomain { .. }
+                    | AssetKind::WildcardDomain { .. }
+                    | AssetKind::UrlPrefix { .. }
+                    | AssetKind::IpAddr { .. } => {
+                        ast.exclusions.insert_concrete_network_rule(rule, prog_idx);
                     }
-                    AssetKind::WildcardDomain {
-                        base_domain,
-                        include_apex,
-                    } => {
-                        let base = base_domain.to_ascii_lowercase();
-                        if *include_apex {
-                            ast.exclude_exact_and_url_hosts_trie.insert(&base, ());
-                            ast.exclude_exact_hosts
-                                .entry(base.as_str().into())
-                                .or_insert_with(|| rid.clone());
-                        }
-                        ast.exclude_wildcards.insert(&base, rid);
-                    }
-                    AssetKind::UrlPrefix {
-                        scheme,
-                        host,
-                        port,
-                        path_prefix,
-                    } => {
-                        let h_low = host.to_ascii_lowercase();
-                        ast.exclude_exact_and_url_hosts_trie.insert(&h_low, ());
-                        let h: Box<str> = h_low.into();
-                        let norm_p: Box<str> = normalize_url_path(path_prefix).into();
-                        ast.exclude_url_by_host
-                            .entry(h)
-                            .or_default()
-                            .push(UrlPrefixMeta {
-                                meta: RuleMeta {
-                                    program_idx: prog_idx,
-                                    rule_id: rid,
-                                    eligible_for_bounty: false,
-                                    eligible_for_submission: false,
-                                },
-                                scheme: scheme.as_ref().map(|s| s.to_ascii_lowercase().into()),
-                                port: *port,
-                                path_prefix: norm_p,
-                            });
-                    }
-                    AssetKind::IpAddr { ip } => match *ip {
-                        IpAddr::V4(v4) => ast.exclude_v4.insert_bits(ipv4_to_u128(v4), 32, 32, rid),
-                        IpAddr::V6(v6) => {
-                            ast.exclude_v6.insert_bits(ipv6_to_u128(v6), 128, 128, rid)
-                        }
-                    },
-                    AssetKind::Cidr { network } => {
-                        if let Ok(net) = network.parse::<IpNet>() {
-                            match net.trunc() {
-                                IpNet::V4(v4) => ast.exclude_v4.insert_bits(
-                                    ipv4_to_u128(v4.network()),
-                                    32,
-                                    v4.prefix_len(),
-                                    rid,
-                                ),
-                                IpNet::V6(v6) => ast.exclude_v6.insert_bits(
-                                    ipv6_to_u128(v6.network()),
-                                    128,
-                                    v6.prefix_len(),
-                                    rid,
-                                ),
-                            }
-                        } else {
+                    AssetKind::Cidr { .. } => {
+                        if !ast.exclusions.insert_concrete_network_rule(rule, prog_idx) {
                             unparseable_network_exclusion_rule_id.get_or_insert(rid);
                         }
                     }
@@ -1878,52 +2616,39 @@ impl CompiledScopeAst {
                             .insert((store.to_ascii_lowercase().into(), app_id.as_str().into()));
                     }
                     AssetKind::SourceRepo { host, org, repo } => {
+                        let host_low: Box<str> = host.to_ascii_lowercase().into();
+                        if repo == "*" {
+                            ast.exclude_repo_orgs
+                                .entry((host_low.clone(), org.to_ascii_lowercase().into()))
+                                .or_insert_with(|| rid.clone());
+                        }
                         ast.exclude_repos
-                            .entry((
-                                host.to_ascii_lowercase().into(),
-                                org.as_str().into(),
-                                repo.as_str().into(),
-                            ))
+                            .entry((host_low, org.as_str().into(), repo.as_str().into()))
                             .or_insert(rid);
                     }
                     AssetKind::UnsupportedManual { .. } => {
                         match parse_fallback_exclusion(&rule.raw_identifier) {
-                            ParsedFallbackExclusion::WildcardDomain(base) => {
-                                ast.exclude_exact_and_url_hosts_trie.insert(&base, ());
-                                ast.exclude_exact_hosts
-                                    .entry(base.as_str().into())
-                                    .or_insert_with(|| rid.clone());
-                                ast.exclude_fallback_wildcards.insert(&base, rid.clone());
-                                ast.exclude_fallback_wildcard_bases
-                                    .insert(base.as_str().into());
-                                ast.exclude_wildcards.insert(&base, rid);
+                            ParsedFallbackExclusion::WildcardDomain(_)
+                            | ParsedFallbackExclusion::WildcardUrl { .. }
+                            | ParsedFallbackExclusion::HostGlob(_) => {
+                                ast.exclusions.insert_concrete_network_rule(rule, prog_idx);
                             }
-                            ParsedFallbackExclusion::WildcardUrl {
-                                base_domain,
-                                port,
-                                path_prefix,
-                            } => {
-                                ast.exclude_wildcard_urls_trie.insert(
-                                    &base_domain,
-                                    WildcardUrlExclusion {
-                                        rule_id: rid,
-                                        port,
-                                        path_prefix: path_prefix.into(),
-                                    },
-                                );
+                            ParsedFallbackExclusion::SourceRepo { host, org, repo } => {
+                                ast.exclude_repos
+                                    .entry((
+                                        host.to_ascii_lowercase().into(),
+                                        org.into(),
+                                        repo.into(),
+                                    ))
+                                    .or_insert(rid);
                             }
-                            ParsedFallbackExclusion::HostGlob(pattern_lower) => {
-                                let glob = HostGlobExclusion {
-                                    rule_id: rid,
-                                    pattern_lower: pattern_lower.as_str().into(),
-                                };
-                                if let Some(fixed_suffix) =
-                                    host_glob_fixed_label_suffix(&pattern_lower)
-                                {
-                                    ast.exclude_host_globs_trie.insert(fixed_suffix, glob);
-                                } else {
-                                    ast.exclude_host_globs_unanchored.push(glob);
-                                }
+                            ParsedFallbackExclusion::SourceRepoOrg { host, org } => {
+                                ast.exclude_repo_orgs
+                                    .entry((
+                                        host.to_ascii_lowercase().into(),
+                                        org.to_ascii_lowercase().into(),
+                                    ))
+                                    .or_insert(rid);
                             }
                             ParsedFallbackExclusion::UnparseableNetwork => {
                                 unparseable_network_exclusion_rule_id.get_or_insert(rid);
@@ -2113,40 +2838,24 @@ impl CompiledScopeAst {
     /// Checks whether `ip` matches any program exclusion `IpAddr` or `Cidr` rule.
     #[must_use]
     pub fn find_excluding_cidr_or_ip(&self, ip: IpAddr) -> Option<String> {
-        let mut found: Option<String> = None;
-        match ip {
-            IpAddr::V4(v4) => {
-                self.exclude_v4
-                    .visit_matching_bits(ipv4_to_u128(v4), 32, |rid| {
-                        found = Some(rid.to_string());
-                        false
-                    });
-            }
-            IpAddr::V6(v6) => {
-                self.exclude_v6
-                    .visit_matching_bits(ipv6_to_u128(v6), 128, |rid| {
-                        found = Some(rid.to_string());
-                        false
-                    });
-            }
-        }
-        found
+        self.exclusions.find_excluding_cidr_or_ip(ip).or_else(|| {
+            self.shared_exclusions
+                .as_ref()
+                .and_then(|s| s.0.find_excluding_cidr_or_ip(ip))
+        })
     }
 
     /// Checks whether `net` overlaps ANY program exclusion `IpAddr` (interior excluded host IP)
     /// or `Cidr` (interior excluded subnet OR enclosing excluded supernet).
     #[must_use]
     pub fn find_overlapping_cidr_exclusion(&self, net: IpNet) -> Option<String> {
-        match net.trunc() {
-            IpNet::V4(v4) => self
-                .exclude_v4
-                .find_overlapping_bits(ipv4_to_u128(v4.network()), 32, v4.prefix_len())
-                .map(ToString::to_string),
-            IpNet::V6(v6) => self
-                .exclude_v6
-                .find_overlapping_bits(ipv6_to_u128(v6.network()), 128, v6.prefix_len())
-                .map(ToString::to_string),
-        }
+        self.exclusions
+            .find_overlapping_cidr_exclusion(net)
+            .or_else(|| {
+                self.shared_exclusions
+                    .as_ref()
+                    .and_then(|s| s.0.find_overlapping_cidr_exclusion(net))
+            })
     }
 
     /// Returns `Some(rule_id)` if `raw_host` has any path-specific URL exclusion (`path_prefix != "/"`)
@@ -2162,23 +2871,13 @@ impl CompiledScopeAst {
         port: Option<u16>,
     ) -> Option<String> {
         let canonical = self.canonicalize_host_or_ip_cow(raw_host)?;
-        if let Some(urls) = self.exclude_url_by_host.get(canonical.as_ref()) {
-            for u in urls {
-                if u.path_prefix.as_ref() != "/" && exclusion_port_matches(u.port, port) {
-                    return Some(u.meta.rule_id.to_string());
-                }
-            }
-        }
-        let mut found: Option<String> = None;
-        self.exclude_wildcard_urls_trie
-            .visit_suffixes_inclusive(canonical.as_ref(), |wu| {
-                if wu.path_prefix.as_ref() != "/" && exclusion_port_matches(wu.port, port) {
-                    found = Some(wu.rule_id.to_string());
-                    return false;
-                }
-                true
-            });
-        found
+        self.exclusions
+            .host_has_path_specific_exclusion(canonical.as_ref(), port)
+            .or_else(|| {
+                self.shared_exclusions.as_ref().and_then(|s| {
+                    s.0.host_has_path_specific_exclusion(canonical.as_ref(), port)
+                })
+            })
     }
 
     /// Returns `true` if ANY compiled program contains an unparseable network/CIDR/IP exclusion
@@ -2202,33 +2901,12 @@ impl CompiledScopeAst {
         let Ok(base) = canonicalize_domain_cow(base_domain) else {
             return true;
         };
-        if self
-            .exclude_exact_and_url_hosts_trie
-            .has_exact_or_descendant(base.as_ref())
-        {
-            return true;
-        }
-        if self.exclude_wildcards.has_any_overlap_with(base.as_ref()) {
-            return true;
-        }
-        if self
-            .exclude_wildcard_urls_trie
-            .has_any_overlap_with(base.as_ref())
-        {
-            return true;
-        }
         let dot_base = format!(".{base}");
-        if self
-            .exclude_host_globs_trie
-            .has_glob_overlap_with(base.as_ref(), |g| {
-                host_glob_can_overlap_domain(&g.pattern_lower, base.as_ref(), &dot_base)
+        self.exclusions
+            .wildcard_has_overlapping_exclusion(base.as_ref(), &dot_base)
+            || self.shared_exclusions.as_ref().is_some_and(|s| {
+                s.0.wildcard_has_overlapping_exclusion(base.as_ref(), &dot_base)
             })
-        {
-            return true;
-        }
-        self.exclude_host_globs_unanchored
-            .iter()
-            .any(|g| host_glob_can_overlap_domain(&g.pattern_lower, base.as_ref(), &dot_base))
     }
 
     /// Iterates deterministically over canonical base domains extracted from fallback
@@ -2236,7 +2914,16 @@ impl CompiledScopeAst {
     /// downstream policy exporters (`L.A.Z.A.R.U.S.` `allow.txt`) to emit explicit `!*.{base}`
     /// and `!{base}` negations.
     pub fn fallback_wildcard_exclusions(&self) -> impl Iterator<Item = &str> {
-        self.exclude_fallback_wildcard_bases.iter().map(Box::as_ref)
+        let own = self
+            .exclusions
+            .fallback_wildcard_bases
+            .iter()
+            .map(Box::as_ref);
+        let shared = self
+            .shared_exclusions
+            .iter()
+            .flat_map(|s| s.0.fallback_wildcard_bases.iter().map(Box::as_ref));
+        own.chain(shared)
     }
 
     /// Returns `true` if `base_domain` or ANY subdomain `*.base_domain` overlaps a fallback or
@@ -2251,30 +2938,12 @@ impl CompiledScopeAst {
         let Ok(base) = canonicalize_domain_cow(base_domain) else {
             return true;
         };
-        if self
-            .exclude_fallback_wildcards
-            .has_any_overlap_with(base.as_ref())
-        {
-            return true;
-        }
-        if self
-            .exclude_wildcard_urls_trie
-            .has_any_overlap_with(base.as_ref())
-        {
-            return true;
-        }
         let dot_base = format!(".{base}");
-        if self
-            .exclude_host_globs_trie
-            .has_glob_overlap_with(base.as_ref(), |g| {
-                host_glob_can_overlap_domain(&g.pattern_lower, base.as_ref(), &dot_base)
+        self.exclusions
+            .wildcard_has_unrepresentable_lazarus_exclusion(base.as_ref(), &dot_base)
+            || self.shared_exclusions.as_ref().is_some_and(|s| {
+                s.0.wildcard_has_unrepresentable_lazarus_exclusion(base.as_ref(), &dot_base)
             })
-        {
-            return true;
-        }
-        self.exclude_host_globs_unanchored
-            .iter()
-            .any(|g| host_glob_can_overlap_domain(&g.pattern_lower, base.as_ref(), &dot_base))
     }
 
     /// Returns `true` if `raw_host` has path-restricted `UrlPrefix` include rules (`path_prefix != "/"`)
@@ -2352,16 +3021,18 @@ impl CompiledScopeAst {
                     reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
                 };
             }
-            if let Some(urls) = self.exclude_url_by_host.get(ip_str.as_str()) {
-                for u in urls {
-                    if exclusion_port_matches(u.port, Some(port)) {
-                        return ScopeDecision::Deny {
-                            reason: ScopeDenyReason::ExplicitlyExcluded {
-                                rule_id: u.meta.rule_id.to_string(),
-                            },
-                        };
-                    }
-                }
+            if let Some(rule_id) = self
+                .exclusions
+                .find_connect_ip_url_exclusion(&ip_str, port)
+                .or_else(|| {
+                    self.shared_exclusions
+                        .as_ref()
+                        .and_then(|s| s.0.find_connect_ip_url_exclusion(&ip_str, port))
+                })
+            {
+                return ScopeDecision::Deny {
+                    reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
+                };
             }
             // Check direct IP/CIDR include or root UrlPrefix include on matching port.
             let direct = self.evaluate_direct_ip(ip, action);
@@ -2484,29 +3155,17 @@ impl CompiledScopeAst {
     ) -> Option<String> {
         let canonical = self.canonicalize_host_or_ip_cow(raw_host)?;
         let norm_inc = normalize_url_path_cow(include_path_prefix);
-        if let Some(urls) = self.exclude_url_by_host.get(canonical.as_ref()) {
-            for u in urls {
-                if exclusion_port_matches(u.port, port)
-                    && (url_path_matches_prefix_norm(&u.path_prefix, norm_inc.as_ref(), true)
-                        || url_path_matches_prefix_norm(norm_inc.as_ref(), &u.path_prefix, true))
-                {
-                    return Some(u.meta.rule_id.to_string());
-                }
-            }
-        }
-        let mut found: Option<String> = None;
-        self.exclude_wildcard_urls_trie
-            .visit_suffixes_inclusive(canonical.as_ref(), |wu| {
-                if exclusion_port_matches(wu.port, port)
-                    && (url_path_matches_prefix_norm(&wu.path_prefix, norm_inc.as_ref(), true)
-                        || url_path_matches_prefix_norm(norm_inc.as_ref(), &wu.path_prefix, true))
-                {
-                    found = Some(wu.rule_id.to_string());
-                    return false;
-                }
-                true
-            });
-        found
+        self.exclusions
+            .prefix_has_overlapping_path_exclusion(canonical.as_ref(), port, norm_inc.as_ref())
+            .or_else(|| {
+                self.shared_exclusions.as_ref().and_then(|s| {
+                    s.0.prefix_has_overlapping_path_exclusion(
+                        canonical.as_ref(),
+                        port,
+                        norm_inc.as_ref(),
+                    )
+                })
+            })
     }
 
     fn canonicalize_host_or_ip_cow<'a>(&self, raw_host: &'a str) -> Option<Cow<'a, str>> {
@@ -2609,59 +3268,13 @@ impl CompiledScopeAst {
     /// Evaluates host-level exclusions across exact hosts, wildcard trie, root-wide `UrlPrefix`
     /// exclusions, wildcard-URL trie, and suffix-indexed host-glob exclusions (`O(labels)`).
     fn find_host_exclusion(&self, canonical_host: &str) -> Option<String> {
-        if let Some(rid) = self.exclude_exact_hosts.get(canonical_host) {
-            return Some(rid.to_string());
-        }
-        let mut wild_rid: Option<String> = None;
-        self.exclude_wildcards
-            .visit_strict_suffixes(canonical_host, |rid| {
-                wild_rid = Some(rid.to_string());
-                false
-            });
-        if wild_rid.is_some() {
-            return wild_rid;
-        }
-        if let Some(urls) = self.exclude_url_by_host.get(canonical_host) {
-            for u in urls {
-                if u.path_prefix.as_ref() == "/" {
-                    return Some(u.meta.rule_id.to_string());
-                }
-            }
-        }
-        let mut wurl_rid: Option<String> = None;
-        self.exclude_wildcard_urls_trie
-            .visit_suffixes_inclusive(canonical_host, |wu| {
-                if wu.path_prefix.as_ref() == "/" {
-                    wurl_rid = Some(wu.rule_id.to_string());
-                    return false;
-                }
-                true
-            });
-        if wurl_rid.is_some() {
-            return wurl_rid;
-        }
-        self.find_host_glob_exclusion(canonical_host)
-    }
-
-    fn find_host_glob_exclusion(&self, canonical_host: &str) -> Option<String> {
-        let mut glob_rid: Option<String> = None;
-        self.exclude_host_globs_trie
-            .visit_suffixes_inclusive(canonical_host, |glob| {
-                if glob_matches_ascii(&glob.pattern_lower, canonical_host) {
-                    glob_rid = Some(glob.rule_id.to_string());
-                    return false;
-                }
-                true
-            });
-        if glob_rid.is_some() {
-            return glob_rid;
-        }
-        for glob in &self.exclude_host_globs_unanchored {
-            if glob_matches_ascii(&glob.pattern_lower, canonical_host) {
-                return Some(glob.rule_id.to_string());
-            }
-        }
-        None
+        self.exclusions
+            .find_host_exclusion(canonical_host)
+            .or_else(|| {
+                self.shared_exclusions
+                    .as_ref()
+                    .and_then(|s| s.0.find_host_exclusion(canonical_host))
+            })
     }
 
     fn evaluate_host(&self, raw_host: &str, action: ScopeAction) -> ScopeDecision {
@@ -2794,7 +3407,9 @@ impl CompiledScopeAst {
         if authority.is_empty() {
             return ScopeDecision::Deny {
                 reason: ScopeDenyReason::MalformedCandidate {
-                    detail: format!("URL `{trimmed}` has empty authority (missing host or triple-slash)"),
+                    detail: format!(
+                        "URL `{trimmed}` has empty authority (missing host or triple-slash)"
+                    ),
                 },
             };
         }
@@ -2924,61 +3539,25 @@ impl CompiledScopeAst {
 
         // Step 3: Exclusions ALWAYS win (case-insensitive & scheme-agnostic across all ports
         // when port-unspecified so protocol downgrade or `/ADMIN` casing never bypasses exclusions).
-        if let Some(ip) = host_ip {
-            if let Some(rule_id) = self.find_excluding_cidr_or_ip(ip) {
-                return ScopeDecision::Deny {
-                    reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
-                };
-            }
-        } else {
-            if let Some(rid) = self.exclude_exact_hosts.get(canonical_host.as_ref()) {
-                return ScopeDecision::Deny {
-                    reason: ScopeDenyReason::ExplicitlyExcluded {
-                        rule_id: rid.to_string(),
-                    },
-                };
-            }
-            let mut wild_rid: Option<String> = None;
-            self.exclude_wildcards
-                .visit_strict_suffixes(canonical_host.as_ref(), |rid| {
-                    wild_rid = Some(rid.to_string());
-                    false
-                });
-            if let Some(rule_id) = wild_rid {
-                return ScopeDecision::Deny {
-                    reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
-                };
-            }
-            if let Some(rule_id) = self.find_host_glob_exclusion(canonical_host.as_ref()) {
-                return ScopeDecision::Deny {
-                    reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
-                };
-            }
-        }
-
-        if let Some(urls) = self.exclude_url_by_host.get(canonical_host.as_ref()) {
-            for u in urls {
-                if exclusion_url_matches(u, effective_port, norm_path.as_ref()) {
-                    return ScopeDecision::Deny {
-                        reason: ScopeDenyReason::ExplicitlyExcluded {
-                            rule_id: u.meta.rule_id.to_string(),
-                        },
-                    };
-                }
-            }
-        }
-        let mut wurl_deny: Option<String> = None;
-        self.exclude_wildcard_urls_trie
-            .visit_suffixes_inclusive(canonical_host.as_ref(), |wu| {
-                if exclusion_port_matches(wu.port, effective_port)
-                    && url_path_matches_prefix_norm(norm_path.as_ref(), &wu.path_prefix, true)
-                {
-                    wurl_deny = Some(wu.rule_id.to_string());
-                    return false;
-                }
-                true
-            });
-        if let Some(rule_id) = wurl_deny {
+        if let Some(rule_id) = self
+            .exclusions
+            .find_url_host_or_path_exclusion(
+                canonical_host.as_ref(),
+                host_ip,
+                effective_port,
+                norm_path.as_ref(),
+            )
+            .or_else(|| {
+                self.shared_exclusions.as_ref().and_then(|s| {
+                    s.0.find_url_host_or_path_exclusion(
+                        canonical_host.as_ref(),
+                        host_ip,
+                        effective_port,
+                        norm_path.as_ref(),
+                    )
+                })
+            })
+        {
             return ScopeDecision::Deny {
                 reason: ScopeDenyReason::ExplicitlyExcluded { rule_id },
             };
@@ -3122,6 +3701,18 @@ impl CompiledScopeAst {
                 reason: ScopeDenyReason::HardBlockedInfra {
                     category: "blocked_hostname".into(),
                     value: host,
+                },
+            };
+        }
+
+        let org_key: RepoOrgKey = (
+            host.to_ascii_lowercase().into(),
+            org.to_ascii_lowercase().into(),
+        );
+        if let Some(rid) = self.exclude_repo_orgs.get(&org_key) {
+            return ScopeDecision::Deny {
+                reason: ScopeDenyReason::ExplicitlyExcluded {
+                    rule_id: rid.to_string(),
                 },
             };
         }
@@ -3478,8 +4069,14 @@ mod unit_tests {
             host_glob_fixed_label_suffix("staging-*.example.com"),
             Some("example.com")
         );
-        assert_eq!(host_glob_fixed_label_suffix("*-dev.a.b.co.uk"), Some("a.b.co.uk"));
-        assert_eq!(host_glob_fixed_label_suffix("staging-*example.com"), Some("com"));
+        assert_eq!(
+            host_glob_fixed_label_suffix("*-dev.a.b.co.uk"),
+            Some("a.b.co.uk")
+        );
+        assert_eq!(
+            host_glob_fixed_label_suffix("staging-*example.com"),
+            Some("com")
+        );
         assert_eq!(host_glob_fixed_label_suffix("staging-*"), None);
         assert_eq!(host_glob_fixed_label_suffix("*.internal.*"), None);
 
@@ -3499,6 +4096,112 @@ mod unit_tests {
         assert!(matches!(
             normalize_url_path_cow("/v2/a/../items"),
             Cow::Owned(ref s) if s == "/v2/items"
+        ));
+    }
+
+    #[test]
+    fn browser_extension_stores_and_slash_prose_exclusions_handled_cleanly() {
+        use lodestone_core::{PayoutTable, Platform};
+
+        // 1. Browser extension store URLs MUST NEVER parse as UrlPrefix or be allowed as web targets.
+        let ext_urls = [
+            "https://chromewebstore.google.com/detail/acme-ext/abcdefghijklmnopabcdefghijklmnop",
+            "https://chrome.google.com/webstore/detail/acme-ext/abcdefghijklmnopabcdefghijklmnop",
+            "https://addons.mozilla.org/en-US/firefox/addon/acme-ext/",
+            "https://microsoftedge.microsoft.com/addons/detail/acme-ext/abcdefghijklmnop",
+            "chromewebstore.google.com/detail/acme/id123",
+        ];
+        let mut includes = Vec::new();
+        for url in ext_urls {
+            let rule =
+                canonicalize_scope_identifier(url, None, false, false, true, true, None, None);
+            assert!(
+                matches!(rule.kind, AssetKind::UnsupportedManual { .. }),
+                "browser extension store `{url}` must be UnsupportedManual, got {:?}",
+                rule.kind
+            );
+            includes.push(rule);
+        }
+        includes.push(canonicalize_scope_identifier(
+            "api.outscale.example",
+            None,
+            false,
+            false,
+            true,
+            true,
+            None,
+            None,
+        ));
+
+        // 2. Multi-word human prose containing `/` (e.g. `yeswehack:outscale`'s
+        //    `E-mail server configuration (DKIM/SPF/DMARC)`) MUST NOT set UnparseableNetwork!
+        let prose_excl = canonicalize_scope_identifier(
+            "E-mail server configuration (DKIM/SPF/DMARC)",
+            None,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        assert!(!is_concrete_network_exclusion(&prose_excl));
+
+        let prog = ProgramRecord {
+            program_id: "yeswehack:outscale".into(),
+            platform: Platform::YesWeHack,
+            name: "Outscale".into(),
+            url: "https://yeswehack.com/programs/outscale".into(),
+            active: true,
+            offers_bounty: true,
+            managed: false,
+            policy: ProgramPolicy::default(),
+            payout_table: PayoutTable::default(),
+            includes,
+            excludes: vec![prose_excl],
+            scope_blake3: String::new(),
+            policy_blake3: String::new(),
+            fetched_at_unix: 1_767_000_000,
+        };
+        let ast = CompiledScopeAst::from_program(&prog);
+        assert!(
+            !ast.has_unparseable_network_exclusion(),
+            "prose exclusion with `/` must not trigger UnparseableNetwork"
+        );
+        assert!(ast
+            .evaluate(
+                &ScopeCandidate::Host {
+                    host: "api.outscale.example".into()
+                },
+                ScopeAction::ActiveSafe
+            )
+            .is_allowed());
+        for url in [
+            "https://chromewebstore.google.com/detail/acme-ext/abcdefghijklmnopabcdefghijklmnop",
+            "https://addons.mozilla.org/en-US/firefox/addon/acme-ext/",
+        ] {
+            assert!(
+                !ast.evaluate(
+                    &ScopeCandidate::Url { url: url.into() },
+                    ScopeAction::ActiveSafe
+                )
+                .is_allowed(),
+                "extension store URL `{url}` must never be allowed as active web target"
+            );
+        }
+
+        // 3. Space-containing URL/wildcard patterns MUST still fail closed as UnparseableNetwork!
+        assert!(matches!(
+            parse_fallback_exclusion("https://bad host.example/admin"),
+            ParsedFallbackExclusion::UnparseableNetwork
+        ));
+        assert!(matches!(
+            parse_fallback_exclusion("staging-*.example.com (excluded)"),
+            ParsedFallbackExclusion::UnparseableNetwork
+        ));
+        assert!(matches!(
+            parse_fallback_exclusion("not-a-valid-cidr/999"),
+            ParsedFallbackExclusion::UnparseableNetwork
         ));
     }
 }

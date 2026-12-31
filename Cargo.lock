@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "lodestone-ai"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "lodestone-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "lodestone-bridges"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "lodestone-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "lodestone-evidence"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "lodestone-runner"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -1380,7 +1380,7 @@ dependencies = [
 
 [[package]]
 name = "lodestone-scope"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "lodestone-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1437,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "lodestone-valuation"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "lodestone-core",

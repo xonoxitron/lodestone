@@ -200,8 +200,9 @@ impl DeltaBundleExporter {
         for (idx, rec) in records.into_iter().enumerate() {
             let line_bytes = to_jcs_bytes(&rec).map_err(StoreError::Core)?;
             if idx > 0 {
-                gz.write_all(b"\n")
-                    .map_err(|e| StoreError::Serialization(format!("sync gzip write failed: {e}")))?;
+                gz.write_all(b"\n").map_err(|e| {
+                    StoreError::Serialization(format!("sync gzip write failed: {e}"))
+                })?;
             }
             gz.write_all(&line_bytes)
                 .map_err(|e| StoreError::Serialization(format!("sync gzip write failed: {e}")))?;
@@ -958,7 +959,8 @@ mod verify_bundle_tests {
         // Trailing empty line also fails closed.
         let trailing_nl = format!("{line}\n");
         let trailing_gz = gzip_bytes(trailing_nl.as_bytes());
-        let trailing_bundle = sign_custom_bundle(&sk, &trailing_gz, &[line.as_str(), ""], 0, 1, 2, true);
+        let trailing_bundle =
+            sign_custom_bundle(&sk, &trailing_gz, &[line.as_str(), ""], 0, 1, 2, true);
         let err = imp
             .verify_bundle(&trailing_bundle)
             .expect_err("trailing empty NDJSON line must fail closed");

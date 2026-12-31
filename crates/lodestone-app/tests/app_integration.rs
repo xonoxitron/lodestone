@@ -23,6 +23,7 @@ fn make_cli(data_dir: &std::path::Path, shard: ShardConfig, command: Commands) -
         config: None,
         json: true,
         no_color: true,
+        trace_jsonl: false,
         profile: Some("2gb".into()),
         data_dir: Some(data_dir.to_path_buf()),
         shard_index: Some(shard.index),
@@ -253,6 +254,8 @@ async fn cli_init_demo_verify_evidence_chaos_fixture_and_daemon_smoke() {
             action: ChaosCommands::Sync {
                 dry_run: true,
                 fixture: Some(fixture_path),
+                program: None,
+                limit: None,
             },
         },
     ))

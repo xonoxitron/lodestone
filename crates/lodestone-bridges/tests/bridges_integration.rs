@@ -1123,6 +1123,11 @@ async fn boresight_bridge_triage_search_and_cli_injection_rejection() {
 
     let calls = mock.recorded();
     assert_eq!(calls.len(), 2);
+    assert!(
+        calls[0].args.iter().any(|a| a == "--no-llm"),
+        "BoresightBridge::triage must pass --no-llm by default: {:?}",
+        calls[0].args
+    );
     assert!(calls[0].args.windows(2).any(|w| w == ["--program", "acme"]));
     assert!(calls[0]
         .args
@@ -2342,6 +2347,312 @@ async fn lazarus_scope_verify_rejects_nul_bytes_in_allow_file_and_hmac_key_befor
         mock.recorded().is_empty(),
         "scope_verify must reject NUL inputs before invoking subprocess runner"
     );
+}
+
+#[tokio::test]
+async fn boresight_triage_defaults_to_no_llm_and_supports_opt_in_llm() {
+    let mock = Arc::new(MockBridgeRunner::new());
+    mock.push_ok(r#"{"mode":"deterministic","predicted_cwe":"CWE-639","duplicate_risk":60}"#);
+    mock.push_ok(r#"{"mode":"llm","predicted_cwe":"CWE-639","duplicate_risk":58}"#);
+
+    let bridge = BoresightBridge::with_runner(
+        "/opt/boresight/backend",
+        "/opt/boresight/data",
+        "/opt/boresight/data/boresight.db",
+        "/usr/bin/python3",
+        mock.clone(),
+    );
+
+    let det = bridge
+        .triage(
+            "IDOR on invoice endpoint",
+            "Changing id leaks PDF",
+            Some("acme"),
+            Some("high"),
+        )
+        .await
+        .expect("default deterministic triage");
+    assert_eq!(det["mode"], "deterministic");
+
+    let llm = bridge
+        .triage_with_llm(
+            "IDOR on invoice endpoint",
+            "Changing id leaks PDF",
+            Some("acme"),
+            Some("high"),
+            true,
+        )
+        .await
+        .expect("opt-in llm triage");
+    assert_eq!(llm["mode"], "llm");
+
+    let calls = mock.recorded();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[0].args.iter().any(|a| a == "--no-llm"),
+        "default triage must pass --no-llm: {:?}",
+        calls[0].args
+    );
+    assert!(
+        !calls[1].args.iter().any(|a| a == "--no-llm"),
+        "triage_with_llm(..., true) must omit --no-llm: {:?}",
+        calls[1].args
+    );
+}
+
+#[tokio::test]
+async fn sibling_bridges_accept_exit_code_one_structured_json_and_fail_closed_otherwise() {
+    // 1. IronforgeBridge::scan_repo & doctor_repo accept rc=1 valid JSON findings, reject rc=2, truncated stdout, and non-JSON rc=1.
+    let if_mock = Arc::new(MockBridgeRunner::new());
+    if_mock.push_output(BridgeOutput {
+        exit_code: Some(1),
+        stdout: r#"{"passed":false,"unguarded_flows":1,"total":18}"#.into(),
+        stderr: String::new(),
+        ..BridgeOutput::default()
+    });
+    if_mock.push_output(BridgeOutput {
+        exit_code: Some(1),
+        stdout: r#"{"passed":false,"tr39_findings":2}"#.into(),
+        stderr: String::new(),
+        ..BridgeOutput::default()
+    });
+    if_mock.push_output(BridgeOutput {
+        exit_code: Some(2),
+        stdout: r#"{"passed":false}"#.into(),
+        stderr: "fatal cli error".into(),
+        ..BridgeOutput::default()
+    });
+    if_mock.push_output(BridgeOutput {
+        exit_code: Some(1),
+        stdout: r#"{"passed":false}"#.into(),
+        stderr: String::new(),
+        stdout_truncated: true,
+        ..BridgeOutput::default()
+    });
+    let secret = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+    if_mock.push_output(BridgeOutput {
+        exit_code: Some(1),
+        stdout: String::new(),
+        stderr: format!("error accessing repo with {secret}"),
+        ..BridgeOutput::default()
+    });
+
+    let ironforge = IronforgeBridge::with_runner("/opt/ironforge", if_mock);
+    let scan = ironforge
+        .scan_repo(Path::new("/tmp/vuln-repo"), None)
+        .await
+        .expect("scan_repo rc=1 JSON must succeed");
+    assert_eq!(scan["passed"], false);
+    assert_eq!(scan["unguarded_flows"], 1);
+
+    let doc = ironforge
+        .doctor_repo(Path::new("/tmp/vuln-repo"))
+        .await
+        .expect("doctor_repo rc=1 JSON must succeed");
+    assert_eq!(doc["passed"], false);
+    assert_eq!(doc["tr39_findings"], 2);
+
+    assert!(matches!(
+        ironforge.scan_repo(Path::new("/tmp/vuln-repo"), None).await,
+        Err(BridgeError::InvocationFailed(_))
+    ));
+    assert!(matches!(
+        ironforge.scan_repo(Path::new("/tmp/vuln-repo"), None).await,
+        Err(BridgeError::CapExceeded(_))
+    ));
+    let err = ironforge
+        .scan_repo(Path::new("/tmp/vuln-repo"), None)
+        .await
+        .expect_err("non-JSON rc=1 must fail");
+    assert!(matches!(err, BridgeError::InvocationFailed(_)));
+    assert!(!err.to_string().contains(&secret));
+
+    // 2. LazarusBridge::scope_check accepts rc=1 JSON with `data.allowed: false`, rejects rc=1 error JSON lacking `allowed`.
+    let laz_mock = Arc::new(MockBridgeRunner::new());
+    laz_mock.push_output(BridgeOutput {
+        exit_code: Some(1),
+        stdout: r#"{"ok":true,"data":{"allowed":false,"reason":"excluded host"}}"#.into(),
+        stderr: String::new(),
+        ..BridgeOutput::default()
+    });
+    laz_mock.push_output(BridgeOutput {
+        exit_code: Some(1),
+        stdout: r#"{"ok":false,"error":"scope file missing"}"#.into(),
+        stderr: String::new(),
+        ..BridgeOutput::default()
+    });
+    let lazarus = LazarusBridge::with_runner("/opt/L.A.Z.A.R.U.S.", "/usr/bin/python3", laz_mock);
+    let denied = lazarus
+        .scope_check(Path::new("/tmp/allow.txt"), "payments.demo.local")
+        .await
+        .expect("scope_check rc=1 denial JSON must succeed");
+    assert_eq!(denied["ok"], true);
+    assert_eq!(denied["data"]["allowed"], false);
+    assert!(matches!(
+        lazarus
+            .scope_check(Path::new("/tmp/allow.txt"), "missing.demo.local")
+            .await,
+        Err(BridgeError::InvocationFailed(_))
+    ));
+
+    // 3. MetamorphBridge::validate_strict accepts rc=1 gate-failure JSON.
+    let meta_mock = Arc::new(MockBridgeRunner::new());
+    meta_mock.push_output(BridgeOutput {
+        exit_code: Some(1),
+        stdout: r#"{"schema":"metamorph/validate-report@1","pass":false,"gates":[{"id":"G01","passed":false}]}"#.into(),
+        stderr: String::new(),
+        ..BridgeOutput::default()
+    });
+    let metamorph =
+        MetamorphBridge::with_runner("/opt/metamorph/metamorph.py", "/usr/bin/python3", meta_mock);
+    let val = metamorph
+        .validate_strict(Path::new("/tmp/dossier"))
+        .await
+        .expect("validate_strict rc=1 JSON must succeed");
+    assert_eq!(val["pass"], false);
+    assert_eq!(val["gates"][0]["id"], "G01");
+
+    // 4. BountyStudioBridge::lint_strict accepts rc=1 lint findings JSON.
+    let bs_mock = Arc::new(MockBridgeRunner::new());
+    bs_mock.push_output(BridgeOutput {
+        exit_code: Some(1),
+        stdout: r#"{"valid":false,"findings":[{"code":"MISSING_REPRO"}]}"#.into(),
+        stderr: String::new(),
+        ..BridgeOutput::default()
+    });
+    let studio = BountyStudioBridge::with_runner(
+        "/opt/bounty-report-studio/cli/bounty-studio.mjs",
+        "/usr/local/bin/node",
+        bs_mock,
+    );
+    let lint = studio
+        .lint_strict(Path::new("/tmp/finding.json"), Platform::HackerOne)
+        .await
+        .expect("lint_strict rc=1 JSON must succeed");
+    assert_eq!(lint["valid"], false);
+    assert_eq!(lint["findings"][0]["code"], "MISSING_REPRO");
+
+    // 5. CaplockBridge::receipt_verify accepts rc=1 structured failure JSON.
+    let cap_mock = Arc::new(MockBridgeRunner::new());
+    cap_mock.push_output(BridgeOutput {
+        exit_code: Some(1),
+        stdout: r#"{"valid":false,"failure":"ed25519 signature mismatch"}"#.into(),
+        stderr: String::new(),
+        ..BridgeOutput::default()
+    });
+    let caplock = CaplockBridge::with_runner("/opt/caplock", cap_mock);
+    let rv = caplock
+        .receipt_verify(Path::new("/tmp/receipts.ndjson"), &"ab".repeat(32), None)
+        .await
+        .expect("receipt_verify rc=1 JSON must succeed");
+    assert_eq!(rv["valid"], false);
+    assert_eq!(rv["failure"], "ed25519 signature mismatch");
+}
+
+#[tokio::test]
+async fn caplock_wrap_policy_upstreams_validation_and_caisson_seal_pubkey() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cap_bridge = CaplockBridge::with_runner("/opt/caplock", Arc::new(MockBridgeRunner::new()));
+
+    // Lodestone-exported caplock.toml without mcp_upstream/llm_upstream/api_upstream:
+    // fails closed unless --upstream or --llm-upstream is supplied!
+    let policy_no_up = tmp.path().join("caplock_no_upstreams.toml");
+    fs::write(
+        &policy_no_up,
+        "[upstreams]\nallow_forward_proxy = true\nforward_allowlist = [\"https://api.acme.example\"]\n",
+    )
+    .expect("write policy");
+    let cfg_no_up = CaplockWrapConfig {
+        policy_path: Some(policy_no_up.clone()),
+        upstream: None,
+        llm_upstream: None,
+        ..CaplockWrapConfig::default()
+    };
+    assert!(matches!(
+        cap_bridge.build_wrap_spec(&cfg_no_up),
+        Err(BridgeError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        CaplockBridge::validate_wrap_upstreams(&cfg_no_up),
+        Err(BridgeError::InvalidInput(_))
+    ));
+
+    // Adding --llm-upstream makes the same policy valid.
+    let cfg_cli_up = CaplockWrapConfig {
+        policy_path: Some(policy_no_up),
+        llm_upstream: Some("https://api.openai.com".into()),
+        ..CaplockWrapConfig::default()
+    };
+    let inv_cli = cap_bridge
+        .build_wrap_spec(&cfg_cli_up)
+        .expect("with llm_upstream");
+    assert!(inv_cli
+        .args
+        .windows(2)
+        .any(|w| w == ["--llm-upstream", "https://api.openai.com"]));
+    assert!(CaplockBridge::validate_wrap_upstreams(&cfg_cli_up).is_ok());
+
+    // Policy with [upstreams].llm_upstream succeeds without CLI upstream flags.
+    let policy_with_up = tmp.path().join("caplock_with_upstreams.toml");
+    fs::write(
+        &policy_with_up,
+        "[upstreams]\nllm_upstream = \"https://api.openai.com\"\n",
+    )
+    .expect("write policy with up");
+    let cfg_pol_up = CaplockWrapConfig {
+        policy_path: Some(policy_with_up),
+        upstream: None,
+        llm_upstream: None,
+        ..CaplockWrapConfig::default()
+    };
+    assert!(cap_bridge.build_wrap_spec(&cfg_pol_up).is_ok());
+    assert!(CaplockBridge::validate_wrap_upstreams(&cfg_pol_up).is_ok());
+
+    // CaissonBridge::build_forge_declassifier_spec_with_pubkey & forge_declassifier_with_pubkey
+    let csn_mock = Arc::new(MockBridgeRunner::new());
+    csn_mock.push_ok(r#"{"forged":true,"wasi_import_count":0}"#);
+    let caisson = CaissonBridge::with_runner("/opt/caisson", csn_mock.clone());
+    let spec_legacy = caisson.build_forge_declassifier_spec(
+        Path::new("/tmp/spec.csn"),
+        Path::new("/tmp/out.wasm"),
+        Path::new("/tmp/manifest.json"),
+        Some(Path::new("/tmp/seal.json")),
+        Some(Path::new("/tmp/key.ed25519")),
+    );
+    assert!(!spec_legacy.args.iter().any(|a| a == "--seal-pubkey"));
+
+    let forged = caisson
+        .forge_declassifier_with_pubkey(
+            Path::new("/tmp/spec.csn"),
+            Path::new("/tmp/out.wasm"),
+            Path::new("/tmp/manifest.json"),
+            Some(Path::new("/tmp/seal.json")),
+            Some(Path::new("/tmp/custom_frost.pub")),
+            Some(Path::new("/tmp/key.ed25519")),
+        )
+        .await
+        .expect("forge with pubkey");
+    assert_eq!(forged["wasi_import_count"], 0);
+    let recorded_args = &csn_mock.recorded()[0].args;
+    assert!(recorded_args
+        .windows(2)
+        .any(|w| w == ["--seal-pubkey", "/tmp/custom_frost.pub"]));
+    assert!(recorded_args
+        .windows(2)
+        .any(|w| w == ["--intent-seal", "/tmp/seal.json"]));
+    assert!(matches!(
+        caisson
+            .forge_declassifier_with_pubkey(
+                Path::new("/tmp/spec.csn"),
+                Path::new("/tmp/out.wasm"),
+                Path::new("/tmp/manifest.json"),
+                Some(Path::new("/tmp/seal.json")),
+                Some(Path::new("-evil.pub")),
+                None,
+            )
+            .await,
+        Err(BridgeError::InvalidInput(_))
+    ));
 }
 
 // ============================================================================

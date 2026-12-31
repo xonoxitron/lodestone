@@ -19,8 +19,9 @@ use lodestone_core::{AdapterStatus, BridgeError, EcosystemBridge, SecretRedactor
 use serde::{Deserialize, Serialize};
 
 use crate::runner::{
-    is_executable_file, parse_json_stdout, pinned_python3_path, validate_cli_arg,
-    validate_cli_path, BridgeCommandRunner, BridgeInvocation, TokioBridgeRunner,
+    is_executable_file, parse_json_stdout, parse_json_stdout_allowing_exit_one,
+    pinned_python3_path, validate_cli_arg, validate_cli_path, BridgeCommandRunner,
+    BridgeInvocation, TokioBridgeRunner,
 };
 
 /// Minimum valid GGUF model weight size (50 MiB) — excludes imatrix calibration tables and
@@ -233,6 +234,10 @@ impl LazarusBridge {
     /// Queries `L.A.Z.A.R.U.S.` fail-closed scope gate via
     /// `python3 -m harness scope-check --json -- <target>`.
     ///
+    /// Accepts both `exit_code == 0` (allowed) and `exit_code == 1` (denied/excluded) when
+    /// `stdout` is valid non-truncated JSON containing a boolean `data.allowed` (or top-level
+    /// `allowed`) decision, returning the structured JSON instead of discarding denial details.
+    ///
     /// # Errors
     /// Returns [`BridgeError::InvalidInput`] if `target` is empty, starts with `-`, or contains
     /// NUL bytes, or other [`BridgeError`] variants on execution/JSON decode failure.
@@ -261,7 +266,34 @@ impl LazarusBridge {
         .with_env("PYTHONPATH", self.lazarus_root.display().to_string())
         .with_env("LAZARUS_SCOPE_FILE", allow_file.display().to_string());
         let out = self.runner.run(&inv).await?;
-        parse_json_stdout(&out, self.tool_id())
+        let val: serde_json::Value = parse_json_stdout_allowing_exit_one(&out, self.tool_id())?;
+        if out.exit_code == Some(1) {
+            let has_allowed_decision = val
+                .get("data")
+                .and_then(|d| d.get("allowed"))
+                .and_then(serde_json::Value::as_bool)
+                .is_some()
+                || val
+                    .get("allowed")
+                    .and_then(serde_json::Value::as_bool)
+                    .is_some();
+            if !has_allowed_decision {
+                let raw_detail = if out.stderr.trim().is_empty() {
+                    out.stdout.trim()
+                } else {
+                    out.stderr.trim()
+                };
+                let scrubbed = SecretRedactor::new().scrub(raw_detail);
+                let preview: String = scrubbed.chars().take(400).collect();
+                return Err(BridgeError::InvocationFailed(format!(
+                    "`{}` scope-check exited with code {:?} without `data.allowed`: {}",
+                    self.tool_id(),
+                    out.exit_code,
+                    preview.trim()
+                )));
+            }
+        }
+        Ok(val)
     }
 
     /// Builds a scoped stdio MCP launch invocation for a validated `L.A.Z.A.R.U.S.` profile

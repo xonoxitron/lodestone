@@ -52,6 +52,7 @@ fn make_cli(data_dir: &Path, json: bool, command: Commands) -> Cli {
         config: None,
         json,
         no_color: true,
+        trace_jsonl: false,
         profile: Some("2gb".into()),
         data_dir: Some(data_dir.to_path_buf()),
         shard_index: Some(0),
@@ -870,6 +871,7 @@ async fn cli_scope_chaos_rank_scorecard_run_replay_sync_findings_export_and_ui_b
         config: Some(cfg_path.clone()),
         json: true,
         no_color: true,
+        trace_jsonl: false,
         profile: None,
         data_dir: None,
         shard_index: None,
@@ -1082,8 +1084,8 @@ async fn cli_scope_chaos_rank_scorecard_run_replay_sync_findings_export_and_ui_b
             cycles: 2,
             authorized_active: false,
         }))
-            .await
-            .expect("run"),
+        .await
+        .expect("run"),
         ExitCode::SUCCESS
     );
     assert_eq!(
@@ -2517,8 +2519,8 @@ async fn cli_run_zero_cycles_clamps_to_one_cycle() {
                 authorized_active: false,
             },
         ))
-            .await
-            .expect("run 0"),
+        .await
+        .expect("run 0"),
         ExitCode::SUCCESS
     );
 }
@@ -2530,6 +2532,7 @@ async fn cli_resolve_config_rejects_invalid_shard_bounds_and_bad_profile() {
         config: None,
         json: true,
         no_color: true,
+        trace_jsonl: false,
         profile: Some("2gb".into()),
         data_dir: Some(dir.path().join("d1")),
         shard_index: Some(3),
@@ -2542,6 +2545,7 @@ async fn cli_resolve_config_rejects_invalid_shard_bounds_and_bad_profile() {
         config: None,
         json: true,
         no_color: true,
+        trace_jsonl: false,
         profile: Some("128tb".into()),
         data_dir: Some(dir.path().join("d2")),
         shard_index: Some(0),
@@ -3808,6 +3812,7 @@ async fn stage3_cli_tui_steer_alerts_footprint_collision_gatekeeper_e2e() {
             true,
             Commands::Footprint {
                 fixture: Some(fixture_path),
+                limit: None,
             },
         ))
         .await
@@ -3818,7 +3823,10 @@ async fn stage3_cli_tui_steer_alerts_footprint_collision_gatekeeper_e2e() {
         execute_cli(make_cli(
             &data_dir,
             true,
-            Commands::Footprint { fixture: None },
+            Commands::Footprint {
+                fixture: None,
+                limit: None,
+            },
         ))
         .await
         .expect("cli footprint default"),
@@ -3892,8 +3900,8 @@ async fn stage3_cli_tui_steer_alerts_footprint_collision_gatekeeper_e2e() {
 
 #[tokio::test]
 async fn stage3_mcp_all_19_tools_core_14_vs_full_19_e2e() {
-    assert_eq!(CORE_MCP_TOOLS.len(), 19);
-    assert_eq!(FULL_MCP_TOOLS.len(), 24);
+    assert_eq!(CORE_MCP_TOOLS.len(), 22);
+    assert_eq!(FULL_MCP_TOOLS.len(), 27);
 
     let dir = tempdir().expect("tempdir");
     let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
@@ -3929,7 +3937,7 @@ async fn stage3_mcp_all_19_tools_core_14_vs_full_19_e2e() {
         .handle_message(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
         .await
         .expect("core list");
-    assert_eq!(core_list["result"]["tools"].as_array().unwrap().len(), 19);
+    assert_eq!(core_list["result"]["tools"].as_array().unwrap().len(), 22);
     let core_steer = core_srv
         .handle_message(json!({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -3955,7 +3963,7 @@ async fn stage3_mcp_all_19_tools_core_14_vs_full_19_e2e() {
         .handle_message(json!({"jsonrpc": "2.0", "id": 11, "method": "tools/list"}))
         .await
         .expect("full list");
-    assert_eq!(full_list["result"]["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(full_list["result"]["tools"].as_array().unwrap().len(), 27);
 
     for (id, name, args) in [
         (12, "alerts_list", json!({"program_id": "hackerone:acme"})),

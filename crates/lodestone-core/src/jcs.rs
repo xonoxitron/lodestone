@@ -1604,16 +1604,34 @@ mod tests {
     #[test]
     fn jcs_covers_bytes_variants_tuples_primitives_map_keys_and_errors() {
         let _ = FailingSer;
-        assert_eq!(to_jcs_string(&RawBytes(&[1, 2, 255])).expect("bytes"), "[1,2,255]");
+        assert_eq!(
+            to_jcs_string(&RawBytes(&[1, 2, 255])).expect("bytes"),
+            "[1,2,255]"
+        );
         assert_eq!(to_jcs_string(&'é').expect("char"), "\"é\"");
         assert_eq!(to_jcs_string(&()).expect("unit"), "null");
         assert_eq!(to_jcs_string(&UnitS).expect("unit struct"), "null");
         assert_eq!(to_jcs_string(&NewtypeS(-7)).expect("newtype struct"), "-7");
-        assert_eq!(to_jcs_string(&TupleS(-1, 2)).expect("tuple struct"), "[-1,2]");
-        assert_eq!(to_jcs_string(&(true, false, Option::<u8>::None, Some(9_u64))).expect("tuple"), "[true,false,null,9]");
-        assert_eq!(to_jcs_string(&AllVariants::Unit).expect("unit var"), "\"Unit\"");
-        assert_eq!(to_jcs_string(&AllVariants::Newtype(42)).expect("newtype var"), "{\"Newtype\":42}");
-        assert_eq!(to_jcs_string(&AllVariants::Tuple(-3, 4)).expect("tuple var"), "{\"Tuple\":[-3,4]}");
+        assert_eq!(
+            to_jcs_string(&TupleS(-1, 2)).expect("tuple struct"),
+            "[-1,2]"
+        );
+        assert_eq!(
+            to_jcs_string(&(true, false, Option::<u8>::None, Some(9_u64))).expect("tuple"),
+            "[true,false,null,9]"
+        );
+        assert_eq!(
+            to_jcs_string(&AllVariants::Unit).expect("unit var"),
+            "\"Unit\""
+        );
+        assert_eq!(
+            to_jcs_string(&AllVariants::Newtype(42)).expect("newtype var"),
+            "{\"Newtype\":42}"
+        );
+        assert_eq!(
+            to_jcs_string(&AllVariants::Tuple(-3, 4)).expect("tuple var"),
+            "{\"Tuple\":[-3,4]}"
+        );
         assert_eq!(
             to_jcs_string(&AllVariants::Struct { z: 1, a: -9 }).expect("struct var"),
             "{\"Struct\":{\"a\":-9,\"z\":1}}"
@@ -1626,22 +1644,70 @@ mod tests {
         assert_eq!(format!("{jerr}"), "sample");
 
         // All accepted JcsKeySerializer map key types.
-        assert_eq!(to_jcs_string(&SingleEntryMap(true)).expect("bool key"), "{\"true\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(false)).expect("bool key"), "{\"false\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(-1_i8)).expect("i8 key"), "{\"-1\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(-2_i16)).expect("i16 key"), "{\"-2\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(-3_i32)).expect("i32 key"), "{\"-3\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(-4_i64)).expect("i64 key"), "{\"-4\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(-5_i128)).expect("i128 key"), "{\"-5\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(1_u8)).expect("u8 key"), "{\"1\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(2_u16)).expect("u16 key"), "{\"2\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(3_u32)).expect("u32 key"), "{\"3\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(4_u64)).expect("u64 key"), "{\"4\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(5_u128)).expect("u128 key"), "{\"5\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap('k')).expect("char key"), "{\"k\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(Some("ok"))).expect("some key"), "{\"ok\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(AllVariants::Unit)).expect("enum unit key"), "{\"Unit\":1}");
-        assert_eq!(to_jcs_string(&SingleEntryMap(NewtypeS(11))).expect("newtype key"), "{\"11\":1}");
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(true)).expect("bool key"),
+            "{\"true\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(false)).expect("bool key"),
+            "{\"false\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(-1_i8)).expect("i8 key"),
+            "{\"-1\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(-2_i16)).expect("i16 key"),
+            "{\"-2\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(-3_i32)).expect("i32 key"),
+            "{\"-3\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(-4_i64)).expect("i64 key"),
+            "{\"-4\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(-5_i128)).expect("i128 key"),
+            "{\"-5\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(1_u8)).expect("u8 key"),
+            "{\"1\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(2_u16)).expect("u16 key"),
+            "{\"2\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(3_u32)).expect("u32 key"),
+            "{\"3\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(4_u64)).expect("u64 key"),
+            "{\"4\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(5_u128)).expect("u128 key"),
+            "{\"5\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap('k')).expect("char key"),
+            "{\"k\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(Some("ok"))).expect("some key"),
+            "{\"ok\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(AllVariants::Unit)).expect("enum unit key"),
+            "{\"Unit\":1}"
+        );
+        assert_eq!(
+            to_jcs_string(&SingleEntryMap(NewtypeS(11))).expect("newtype key"),
+            "{\"11\":1}"
+        );
 
         // All rejected JcsKeySerializer map key types.
         assert!(to_jcs_string(&SingleEntryMap(1.5_f32)).is_err());

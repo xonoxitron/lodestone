@@ -13,9 +13,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-rust-version = "1.86"
+rust-version = "1.89"
 license = "Apache-2.0"
 authors = ["Matteo Pisani (@xonoxitron)"]
 homepage = "https://github.com/xonoxitron/lodestone"
@@ -25,14 +25,14 @@ categories = ["command-line-utilities", "network-programming", "cryptography"]
 
 [workspace.dependencies]
 # Internal workspace crates
-lodestone-core = { path = "crates/lodestone-core", version = "0.1.0" }
-lodestone-scope = { path = "crates/lodestone-scope", version = "0.1.0" }
-lodestone-valuation = { path = "crates/lodestone-valuation", version = "0.1.0" }
-lodestone-ai = { path = "crates/lodestone-ai", version = "0.1.0" }
-lodestone-store = { path = "crates/lodestone-store", version = "0.1.0" }
-lodestone-runner = { path = "crates/lodestone-runner", version = "0.1.0" }
-lodestone-evidence = { path = "crates/lodestone-evidence", version = "0.1.0" }
-lodestone-bridges = { path = "crates/lodestone-bridges", version = "0.1.0" }
+lodestone-core = { path = "crates/lodestone-core", version = "0.2.0" }
+lodestone-scope = { path = "crates/lodestone-scope", version = "0.2.0" }
+lodestone-valuation = { path = "crates/lodestone-valuation", version = "0.2.0" }
+lodestone-ai = { path = "crates/lodestone-ai", version = "0.2.0" }
+lodestone-store = { path = "crates/lodestone-store", version = "0.2.0" }
+lodestone-runner = { path = "crates/lodestone-runner", version = "0.2.0" }
+lodestone-evidence = { path = "crates/lodestone-evidence", version = "0.2.0" }
+lodestone-bridges = { path = "crates/lodestone-bridges", version = "0.2.0" }
 
 # Serialization & RFC 8785 JCS
 serde = { version = "1.0", features = ["derive"] }
@@ -57,7 +57,7 @@ hex = "0.4"
 base64 = "0.22"
 uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
 
-# Pure-Rust Compression, Archives & X.509 (MSRV <= 1.86, zero C/zlib/OpenSSL)
+# Pure-Rust Compression, Archives & X.509 (MSRV <= 1.89, zero C/zlib/OpenSSL)
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 zip = { version = "6.0", default-features = false, features = ["deflate-flate2"] }
 x509-parser = "0.18"

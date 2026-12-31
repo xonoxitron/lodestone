@@ -1,6 +1,6 @@
 # CPU-First Micro-AI: LeJEPA+SIGReg, Counterfactual MPC & Tiered Routing
 
-LODESTONE rejects the false dichotomy between dumb static scanners and expensive, prompt-injectable cloud LLM wrappers. Instead, `lodestone-ai` implements a **5-tier CPU-first intelligence hierarchy** (`Tier 0 -> Tier 1 -> Tier 1.5 -> Tier 2 -> Tier 3`) where `95%+` of online routing, anomaly detection, and counterfactual probe planning completes on CPU in **`< 100 us`** and **`< 10 MiB` steady RSS** with zero GPU and zero external API keys.
+LODESTONE rejects the false dichotomy between dumb static scanners and expensive, prompt-injectable cloud LLM wrappers. Instead, `lodestone-ai` implements a **5-tier CPU-first intelligence hierarchy** (`Tier 0 -> Tier 1 -> Tier 1.5 -> Tier 2 -> Tier 3`) where `95%+` of online routing, anomaly detection, and counterfactual probe planning completes on CPU in **`< 100 us`** and **`~10.1 MiB` host steady RSS** (`<= 50 MiB` budget) with zero GPU and zero external API keys.
 
 > **Visual Reference:** See the complete architecture and escalation sequence in [`docs/VISUAL_ARCHITECTURE.md`](VISUAL_ARCHITECTURE.md) — [Diagram 6 (Adaptive 4-Tier AI Decision Architecture)](VISUAL_ARCHITECTURE.md#6-adaptive-4-tier-ai-decision-architecture) and [Diagram 7 (Adaptive Tier Escalation, Egress Redaction and Conformal PID Loop)](VISUAL_ARCHITECTURE.md#7-adaptive-tier-escalation-egress-redaction-and-conformal-pid-loop).
 
@@ -12,7 +12,7 @@ LODESTONE rejects the false dichotomy between dumb static scanners and expensive
 flowchart TD
     IN["Observed Asset / Delta / Declassified Diff"]
     T0["Tier 0: Deterministic Quantitative Core\nEV_0 + 24x24 Cholesky Bandit + Whittle Index\n20/10/70 Knapsack + STADS Stopping\n(< 1 us/asset, 0 ML weights)"]
-    T1["Tier 1: Pure-Safe-Rust LeJEPA + SIGReg\n109,711 FP32 params (51.48 us fwd / 6.24 ms 64-batch)\n3-Head Bootstrapped MPC + 4 Native Laya Heads\nVenn-Abers PAVA + Conformal Risk Control"]
+    T1["Tier 1: Pure-Safe-Rust LeJEPA + SIGReg\n109,711 FP32 params (51.8 us fwd / 6.71 ms 64-batch)\n3-Head Bootstrapped MPC + 4 Native Laya Heads\nVenn-Abers PAVA + Conformal Risk Control"]
     GATE{"Uncertainty Gate\nH_norm >= 0.35 OR\nu_va >= 0.25 OR\nCold-Start?"}
     T15["Tier 1.5 (Optional, 4GB/8GB)\nLoopback Laya ONNX /v1/systemone\n127.0.0.1 pinned via FeedHttpClient"]
     T2["Tier 2 (Optional, 4GB/8GB)\nLocal Micro-SLM: ASMIE CLI / llama-server\nFIDES Nonce-Fenced + deny_unknown_fields"]
@@ -56,7 +56,7 @@ Instead of fragile EMA teacher networks, stop-gradients, or negative pairs, `LeJ
 
 ### 2.3 Pure-Safe-Rust CPU Acceleration & Numerical Safety
 
-Zero `unsafe`, zero C BLAS, yet benchmarked at **`51.48 us` forward pass** and **`6.24 ms` 64-sample online training step** (down from `212.6 us` and `18.1 ms` in initial baseline):
+Zero `unsafe`, zero C BLAS, yet benchmarked at **`51.84 us` forward pass** and **`6.71 ms` 64-sample online training step** (down from `212.6 us` and `18.1 ms` in initial baseline):
 
 - **Transposed `[in_dim, out_dim]` weight layout + 4-batch register-blocked GEMM** so LLVM auto-vectorizes inner loops cleanly on AVX2/NEON under `#![forbid(unsafe_code)]`.
 - **Pre-allocated `TrainScratch`** eliminating per-step heap allocations during online backpropagation.

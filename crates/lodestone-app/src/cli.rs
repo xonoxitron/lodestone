@@ -1,8 +1,8 @@
-//! Complete `clap` CLI surface for `lodestone` covering all 27 top-level subcommands (`init`,
+//! Complete `clap` CLI surface for `lodestone` covering all 29 top-level subcommands (`init`,
 //! `doctor`, `scope`, `chaos`, `rank`, `scorecard`, `run`, `daemon`, `replay`, `sync`,
 //! `findings`, `verify-evidence`, `export`, `ui`, `tui`, `steer`, `alerts`, `footprint`,
-//! `collision`, `gatekeeper`, `race`, `drift`, `blast-radius`, `policy-matrix`, `mcp`, `demo`,
-//! `bench` — 47 leaf commands total).
+//! `collision`, `gatekeeper`, `race`, `drift`, `blast-radius`, `policy-matrix`, `search`,
+//! `ingest-har`, `mcp`, `demo`, `bench` — 49 leaf commands total).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,15 +11,15 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use lodestone_core::{
-    sanitize_ansi_cwe150, DeltaEventKind, EvidenceBundleV1, FindingSeverity, ScopeAction,
-    ScopeCandidate, ScopeEvaluator, ShardConfig, StateStore,
+    now_unix_secs, sanitize_ansi_cwe150, DeltaEventKind, EvidenceBundleV1, FindingSeverity,
+    ScopeAction, ScopeCandidate, ScopeEvaluator, SecretRedactor, ShardConfig,
 };
 use lodestone_evidence::{
     emit_sarif_json, verify_evidence_bundle, verifying_key_from_hex, CollisionCandidate,
     SarifExportOptions,
 };
 use lodestone_runner::TargetFootprintInput;
-use lodestone_scope::{diff_program_records, CompiledScopeAst};
+use lodestone_scope::{diff_program_records, ChaosSyncConfig, DEFAULT_CHAOS_SYNC_CONCURRENCY};
 use owo_colors::OwoColorize;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -27,10 +27,11 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::{parse_pod_profile, pod_profile_slug, LodestoneConfig};
 use crate::control_plane::{
-    AlertCounts, AlertSeverity, CollisionCheckQuery, ProgramFocusMode, SteeringAction,
-    SteeringCommand,
+    memory_pressure_label, AlertCounts, AlertItem, AlertSeverity, BlastRadiusSnapshot,
+    CollisionCheckQuery, CompetitionRaceSummary, GatekeeperStatusSnapshot, ProgramFocusMode,
+    SteeringAction, SteeringCommand, MAX_PRIORITY_BOOST, MIN_PRIORITY_BOOST,
 };
-use crate::daemon::DaemonState;
+use crate::daemon::{DaemonState, HarIngestReport, RankedTargetEntry};
 use crate::demo::{run_benchmarks, run_demo};
 use crate::mcp::{McpProfile, McpServer};
 use crate::tui::{run_tui, run_tui_attach, TuiOptions};
@@ -59,6 +60,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_color: bool,
 
+    /// Emit secret-redacted diagnostic JSONL trace events to stderr (stdout stays 100% pure).
+    #[arg(long, global = true, env = "LODESTONE_TRACE_JSONL")]
+    pub trace_jsonl: bool,
+
     /// Override hardware pod profile (`2gb`, `4gb`, or `8gb`).
     #[arg(long, env = "LODESTONE_PROFILE")]
     pub profile: Option<String>,
@@ -85,7 +90,7 @@ pub struct Cli {
 pub enum Commands {
     /// Scaffold a validated `lodestone.toml` and initialize persistent data directories.
     Init(InitArgs),
-    /// Inspect all 16 PD binaries, 11 public sibling suite tools, cgroup watchdog, and CVD readiness.
+    /// Inspect all 17 recon binaries (16 PD + massdns), 11 public sibling suite tools, cgroup watchdog, and CVD readiness.
     Doctor,
     /// Manage multi-platform bug bounty scopes, diffs, AST evaluations, and sibling policy exports.
     Scope {
@@ -220,6 +225,9 @@ pub enum Commands {
         /// Optional JSON file containing a `Vec<TargetFootprintInput>` fixture (`<= 16 MiB`).
         #[arg(long)]
         fixture: Option<PathBuf>,
+        /// Maximum network-scannable targets to evaluate (default `200`).
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Evaluate 5-axis prior-art duplicate collision and propose ranked non-colliding research pivots.
     Collision {
@@ -252,6 +260,9 @@ pub enum Commands {
         /// Optional program ID filter.
         #[arg(long)]
         program: Option<String>,
+        /// Maximum prioritized programs to evaluate (default `64`, sorted by bounty/priority/EV).
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Inspect Frontier 2 passive 6-axis security-posture lattice regressions & Page-Hinkley boiling-frog drift.
     Drift {
@@ -264,23 +275,52 @@ pub enum Commands {
         /// Optional source program ID to correlate against other active authorized programs.
         #[arg(long)]
         program: Option<String>,
+        /// Maximum prioritized programs to index (default `64`, sorted by bounty/priority/EV).
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Audit Frontier 4 multi-hypothesis EIG-ROI action plans, passive role-policy anomalies & test-account ROI.
     PolicyMatrix {
         /// Optional program ID filter.
         #[arg(long)]
         program: Option<String>,
+        /// Maximum prioritized programs to audit (default `16`, sorted by bounty/priority/EV).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Full-text BM25 search across indexed programs, assets, findings, and hypotheses (SQLite FTS5).
+    Search {
+        /// Search query string (safely tokenized for FTS5 prefix & phrase matching).
+        query: String,
+        /// Optional entity kind filter (`program`, `asset`, `finding`, `hypothesis`).
+        #[arg(long, value_enum)]
+        kind: Option<CliSearchKind>,
+        /// Optional canonical program ID filter.
+        #[arg(long)]
+        program: Option<String>,
+        /// Maximum number of ranked hits to return.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
+    /// Ingest an offline HAR 1.2 browser archive (`<= 16 MiB`) fail-closed into assets, graph, and posture.
+    IngestHar {
+        /// Owning canonical program ID (e.g. `hackerone:acme`).
+        #[arg(long)]
+        program: String,
+        /// Path to local HAR 1.2 JSON file.
+        #[arg(long)]
+        file: PathBuf,
     },
     /// Start the zero-dep stdio JSON-RPC 2.0 MCP server (`2025-11-25`).
     Mcp {
-        /// Tool profile: `core` (19 read-only tools) or `full` (24 tools, zero auto-submit).
+        /// Tool profile: `core` (22 read-only tools) or `full` (27 tools, zero auto-submit).
         #[arg(id = "mcp_profile", long = "profile", value_enum, default_value_t = CliMcpProfile::Core)]
         profile: CliMcpProfile,
         /// Workspace root confining all MCP file paths.
         #[arg(long, default_value = ".")]
         workspace_root: PathBuf,
     },
-    /// Run the 100% zero-network E2E showcase across all 8 crates + loopback digital twin.
+    /// Run the 100% zero-network E2E showcase across all 9 crates + loopback digital twin.
     Demo {
         /// Output directory for demo artifacts (policies, Merkle bundle, SARIF, CVD package).
         #[arg(long, default_value = "./lodestone-out/demo")]
@@ -377,6 +417,12 @@ pub enum ChaosCommands {
         /// Optional offline Chaos `index.json` fixture file.
         #[arg(long)]
         fixture: Option<PathBuf>,
+        /// Optional canonical program ID (e.g. `hackerone:twilio`) or handle slug filter.
+        #[arg(long)]
+        program: Option<String>,
+        /// Maximum changed `.zip` archives to stream per run (defaults to `25` unfiltered live; `0` = unlimited).
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Display Chaos subdomain diff events emitted into the 20% Fast-Lane.
     Diff {
@@ -486,10 +532,40 @@ pub struct ExportArgs {
 /// CLI enum wrapper for [`McpProfile`].
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CliMcpProfile {
-    /// 19 strictly read-only tools.
+    /// 22 strictly read-only tools.
     Core,
-    /// All 24 tools (still zero auto-submission).
+    /// All 27 tools (still zero auto-submission).
     Full,
+}
+
+/// CLI enum wrapper for FTS5 entity kind filters in `lodestone search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliSearchKind {
+    /// Bug bounty program records.
+    #[value(name = "program")]
+    Program,
+    /// Discovered in-scope assets.
+    #[value(name = "asset")]
+    Asset,
+    /// Corroborated or pending findings.
+    #[value(name = "finding")]
+    Finding,
+    /// Tracked hypothesis FSM nodes.
+    #[value(name = "hypothesis")]
+    Hypothesis,
+}
+
+impl CliSearchKind {
+    /// Canonical lowercase FTS5 `entity_kind` string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Program => "program",
+            Self::Asset => "asset",
+            Self::Finding => "finding",
+            Self::Hypothesis => "hypothesis",
+        }
+    }
 }
 
 /// CLI enum wrapper for [`ProgramFocusMode`].
@@ -582,7 +658,7 @@ pub enum SteerCommands {
         /// Canonical program ID.
         #[arg(long)]
         program: String,
-        /// Priority multiplier clamped strictly to `[0.25, 4.0]`.
+        /// Priority multiplier strictly in `[0.25, 4.0]` (fail-closed; no silent clamping).
         #[arg(long, default_value_t = 2.0)]
         multiplier: f64,
         /// Pin eligible targets into the 20% Delta Fast-Lane.
@@ -829,6 +905,7 @@ enum StatefulCommand {
     },
     Footprint {
         fixture: Option<PathBuf>,
+        limit: Option<usize>,
     },
     Collision {
         finding_key: Option<String>,
@@ -842,15 +919,28 @@ enum StatefulCommand {
     Gatekeeper,
     Race {
         program: Option<String>,
+        limit: Option<usize>,
     },
     Drift {
         program: Option<String>,
     },
     BlastRadius {
         program: Option<String>,
+        limit: Option<usize>,
     },
     PolicyMatrix {
         program: Option<String>,
+        limit: Option<usize>,
+    },
+    Search {
+        query: String,
+        kind: Option<CliSearchKind>,
+        program: Option<String>,
+        limit: usize,
+    },
+    IngestHar {
+        program: String,
+        file: PathBuf,
     },
     Mcp {
         profile: CliMcpProfile,
@@ -858,11 +948,110 @@ enum StatefulCommand {
     },
 }
 
+fn cli_command_name(cmd: &Commands) -> &'static str {
+    match cmd {
+        Commands::Init(_) => "init",
+        Commands::Doctor => "doctor",
+        Commands::Scope { .. } => "scope",
+        Commands::Chaos { .. } => "chaos",
+        Commands::Rank { .. } => "rank",
+        Commands::Scorecard { .. } => "scorecard",
+        Commands::Run { .. } => "run",
+        Commands::Daemon { .. } => "daemon",
+        Commands::Replay { .. } => "replay",
+        Commands::Sync { .. } => "sync",
+        Commands::Findings { .. } => "findings",
+        Commands::VerifyEvidence { .. } => "verify-evidence",
+        Commands::Export(_) => "export",
+        Commands::Ui { .. } => "ui",
+        Commands::Tui { .. } => "tui",
+        Commands::Steer { .. } => "steer",
+        Commands::Alerts { .. } => "alerts",
+        Commands::Footprint { .. } => "footprint",
+        Commands::Collision { .. } => "collision",
+        Commands::Gatekeeper => "gatekeeper",
+        Commands::Race { .. } => "race",
+        Commands::Drift { .. } => "drift",
+        Commands::BlastRadius { .. } => "blast-radius",
+        Commands::PolicyMatrix { .. } => "policy-matrix",
+        Commands::Search { .. } => "search",
+        Commands::IngestHar { .. } => "ingest-har",
+        Commands::Mcp { .. } => "mcp",
+        Commands::Demo { .. } => "demo",
+        Commands::Bench => "bench",
+    }
+}
+
+/// Formats a secret-redacted single-line `--trace-jsonl` diagnostic record (never contains ANSI or raw secrets).
+#[must_use]
+pub fn format_trace_jsonl_event(
+    command: &str,
+    event: &str,
+    elapsed_ms: u64,
+    ok: bool,
+    error: Option<&str>,
+) -> String {
+    let redactor = SecretRedactor::new();
+    let mut obj = serde_json::Map::new();
+    obj.insert("ts_unix".into(), serde_json::json!(now_unix_secs()));
+    obj.insert(
+        "event".into(),
+        serde_json::json!(sanitize_ansi_cwe150(&redactor.scrub(event))),
+    );
+    obj.insert(
+        "command".into(),
+        serde_json::json!(sanitize_ansi_cwe150(&redactor.scrub(command))),
+    );
+    obj.insert("elapsed_ms".into(), serde_json::json!(elapsed_ms));
+    obj.insert("ok".into(), serde_json::json!(ok));
+    if let Some(err_str) = error {
+        obj.insert(
+            "error".into(),
+            serde_json::json!(sanitize_ansi_cwe150(&redactor.scrub(err_str))),
+        );
+    }
+    serde_json::Value::Object(obj).to_string()
+}
+
+fn emit_trace_jsonl(command: &str, event: &str, elapsed_ms: u64, ok: bool, error: Option<&str>) {
+    let line = format_trace_jsonl_event(command, event, elapsed_ms, ok, error);
+    eprintln!("{line}");
+}
+
 /// Executes a parsed [`Cli`] command cleanly (also callable from integration tests).
 ///
 /// # Errors
 /// Returns an error if the underlying operation fails.
 pub async fn execute_cli(cli: Cli) -> Result<ExitCode> {
+    let trace_jsonl = cli.trace_jsonl;
+    let cmd_name = cli_command_name(&cli.command);
+    let started = std::time::Instant::now();
+    if trace_jsonl {
+        emit_trace_jsonl(cmd_name, "command_start", 0, true, None);
+    }
+    let res = Box::pin(execute_cli_inner(cli)).await;
+    if trace_jsonl {
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &res {
+            Ok(code) => {
+                emit_trace_jsonl(
+                    cmd_name,
+                    "command_end",
+                    elapsed_ms,
+                    *code == ExitCode::SUCCESS,
+                    None,
+                );
+            }
+            Err(err) => {
+                let err_msg = format!("{err:#}");
+                emit_trace_jsonl(cmd_name, "command_end", elapsed_ms, false, Some(&err_msg));
+            }
+        }
+    }
+    res
+}
+
+async fn execute_cli_inner(cli: Cli) -> Result<ExitCode> {
     let json_out = cli.json;
     let no_color = cli.no_color;
     let globals = GlobalOverrides {
@@ -931,7 +1120,8 @@ pub async fn execute_cli(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Demo { out_dir } => {
             let cfg = resolve_config(&globals)?;
-            let report = Box::pin(run_demo(&out_dir, Some(&cfg.ecosystem.bounty_studio_cli))).await?;
+            let report =
+                Box::pin(run_demo(&out_dir, Some(&cfg.ecosystem.bounty_studio_cli))).await?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1034,10 +1224,7 @@ pub async fn execute_cli(cli: Cli) -> Result<ExitCode> {
                     report.shard_index,
                     report.shard_total
                 );
-                println!(
-                    "  Data Dir Writable    : {}",
-                    report.data_dir_writable
-                );
+                println!("  Data Dir Writable    : {}", report.data_dir_writable);
                 println!(
                     "  Recon Binaries Ready : {}/{}",
                     pd_ready,
@@ -1048,9 +1235,18 @@ pub async fn execute_cli(cli: Cli) -> Result<ExitCode> {
                     eco_ready,
                     report.ecosystem.tools.len()
                 );
+                for opt in &report.optional_adapters {
+                    let state_str = if opt.installed {
+                        "installed"
+                    } else {
+                        "optional — offline HAR 1.2 ready"
+                    };
+                    println!("  {:<20} : {} ({})", opt.role, opt.name, state_str);
+                }
                 println!(
-                    "  Watchdog RAM Usage   : {:.1}% ({:?})",
-                    report.watchdog.usage_pct, report.watchdog.pressure
+                    "  Watchdog RAM Usage   : {:.1}% ({})",
+                    report.watchdog.usage_pct,
+                    memory_pressure_label(report.watchdog.pressure)
                 );
                 println!(
                     "  Zero Auto-Submit     : {}",
@@ -1123,7 +1319,7 @@ pub async fn execute_cli(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Steer { action } => StatefulCommand::Steer { action },
         Commands::Alerts { severity, program } => StatefulCommand::Alerts { severity, program },
-        Commands::Footprint { fixture } => StatefulCommand::Footprint { fixture },
+        Commands::Footprint { fixture, limit } => StatefulCommand::Footprint { fixture, limit },
         Commands::Collision {
             finding_key,
             program,
@@ -1142,10 +1338,24 @@ pub async fn execute_cli(cli: Cli) -> Result<ExitCode> {
             component,
         },
         Commands::Gatekeeper => StatefulCommand::Gatekeeper,
-        Commands::Race { program } => StatefulCommand::Race { program },
+        Commands::Race { program, limit } => StatefulCommand::Race { program, limit },
         Commands::Drift { program } => StatefulCommand::Drift { program },
-        Commands::BlastRadius { program } => StatefulCommand::BlastRadius { program },
-        Commands::PolicyMatrix { program } => StatefulCommand::PolicyMatrix { program },
+        Commands::BlastRadius { program, limit } => StatefulCommand::BlastRadius { program, limit },
+        Commands::PolicyMatrix { program, limit } => {
+            StatefulCommand::PolicyMatrix { program, limit }
+        }
+        Commands::Search {
+            query,
+            kind,
+            program,
+            limit,
+        } => StatefulCommand::Search {
+            query,
+            kind,
+            program,
+            limit,
+        },
+        Commands::IngestHar { program, file } => StatefulCommand::IngestHar { program, file },
         Commands::Mcp {
             profile,
             workspace_root,
@@ -1250,9 +1460,7 @@ async fn execute_stateful_command(
             }
             ScopeCommands::Eval { target, action } => {
                 let act: ScopeAction = action.into();
-                let progs = state.store.list_programs().await?;
-                let ast = CompiledScopeAst::from_programs(&progs)
-                    .with_allow_loopback_sim(state.config.runtime.allow_loopback_sim);
+                let ast = state.compile_fleet_scope_ast().await?;
                 let cand = if starts_with_http_scheme(&target) {
                     ScopeCandidate::Url { url: target }
                 } else if let Ok(ip) = target.parse() {
@@ -1283,8 +1491,31 @@ async fn execute_stateful_command(
             }
         },
         StatefulCommand::Chaos { action } => match action {
-            ChaosCommands::Sync { dry_run, fixture } => {
-                let report = state.sync_chaos(dry_run, fixture.as_deref()).await?;
+            ChaosCommands::Sync {
+                dry_run,
+                fixture,
+                program,
+                limit,
+            } => {
+                let max_archives = match limit {
+                    Some(0) => None,
+                    Some(n) => Some(n),
+                    None => {
+                        if program.is_some() || fixture.is_some() {
+                            None
+                        } else {
+                            Some(25)
+                        }
+                    }
+                };
+                let chaos_cfg = ChaosSyncConfig {
+                    max_archives,
+                    program_filter: program,
+                    max_concurrency: DEFAULT_CHAOS_SYNC_CONCURRENCY,
+                };
+                let report = state
+                    .sync_chaos_with_config(dry_run, fixture.as_deref(), &chaos_cfg)
+                    .await?;
                 print_value(&report, json_out)?;
                 Ok(ExitCode::SUCCESS)
             }
@@ -1306,7 +1537,11 @@ async fn execute_stateful_command(
             }
             ChaosCommands::Status => {
                 let status = state.chaos_status_summary().await?;
-                print_value(&status, json_out)?;
+                if json_out {
+                    print_value(&status, true)?;
+                } else {
+                    print_chaos_status_table(&status);
+                }
                 Ok(ExitCode::SUCCESS)
             }
             ChaosCommands::SeedBoresight { handle } => {
@@ -1317,7 +1552,11 @@ async fn execute_stateful_command(
         },
         StatefulCommand::Rank { limit } => {
             let ranked = state.rank_targets(limit).await?;
-            print_value(&ranked, json_out)?;
+            if json_out {
+                print_value(&ranked, true)?;
+            } else {
+                print_rank_table(&ranked);
+            }
             Ok(ExitCode::SUCCESS)
         }
         StatefulCommand::Scorecard { fdr } => {
@@ -1384,6 +1623,9 @@ async fn execute_stateful_command(
             });
 
             let mut completed = 0_u32;
+            let mut total_work_units_processed = 0_u64;
+            let mut total_stopped_early_stads = 0_u64;
+            let mut cycle_errors = 0_u32;
             let mut error_backoff_secs = 1_u64;
             let interval = Duration::from_secs(state.config.runtime.cycle_interval_secs.max(1));
             let sync_interval = Duration::from_secs(state.config.scope.sync_interval_secs);
@@ -1401,7 +1643,15 @@ async fn execute_stateful_command(
                         warn!(error = %err, "periodic daemon scope sync failed; will retry next window");
                     }
                     if state.config.scope.enable_chaos_public {
-                        if let Err(err) = Box::pin(state.sync_chaos(false, None)).await {
+                        let periodic_chaos = ChaosSyncConfig {
+                            max_archives: Some(25),
+                            program_filter: None,
+                            max_concurrency: DEFAULT_CHAOS_SYNC_CONCURRENCY,
+                        };
+                        if let Err(err) =
+                            Box::pin(state.sync_chaos_with_config(false, None, &periodic_chaos))
+                                .await
+                        {
                             warn!(error = %err, "periodic daemon Chaos sync failed; will retry next window");
                         }
                     }
@@ -1409,9 +1659,13 @@ async fn execute_stateful_command(
                 }
 
                 let sleep_for = match Box::pin(state.run_single_cycle()).await {
-                    Ok(_) => {
+                    Ok(cyc) => {
                         error_backoff_secs = 1;
                         completed = completed.saturating_add(1);
+                        total_work_units_processed =
+                            total_work_units_processed.saturating_add(cyc.work_units_processed);
+                        total_stopped_early_stads =
+                            total_stopped_early_stads.saturating_add(cyc.stopped_early_stads);
                         interval
                     }
                     Err(err) => {
@@ -1423,6 +1677,7 @@ async fn execute_stateful_command(
                         let d = Duration::from_secs(error_backoff_secs);
                         error_backoff_secs = (error_backoff_secs.saturating_mul(2)).min(60);
                         completed = completed.saturating_add(1);
+                        cycle_errors = cycle_errors.saturating_add(1);
                         d
                     }
                 };
@@ -1441,6 +1696,23 @@ async fn execute_stateful_command(
             let _ = wd_task.await;
             if let Some(h) = ui_handle {
                 h.shutdown().await;
+            }
+            let shutdown_summary = serde_json::json!({
+                "status": "shutdown",
+                "boot_id": state.boot_id(),
+                "cycles_completed": completed,
+                "work_units_processed": total_work_units_processed,
+                "stopped_early_stads": total_stopped_early_stads,
+                "cycle_errors": cycle_errors,
+                "max_cycles": max_cycles,
+                "with_ui": with_ui,
+            });
+            if json_out {
+                print_value(&shutdown_summary, true)?;
+            } else {
+                println!(
+                    "LODESTONE daemon shutdown: cycles={completed}, processed={total_work_units_processed}, stads_saved={total_stopped_early_stads}, errors={cycle_errors}"
+                );
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1617,9 +1889,11 @@ async fn execute_stateful_command(
                     pin_fast_lane,
                     reason,
                 } => {
-                    if !multiplier.is_finite() || multiplier <= 0.0 || multiplier > 4.0 {
+                    if !multiplier.is_finite()
+                        || !(MIN_PRIORITY_BOOST..=MAX_PRIORITY_BOOST).contains(&multiplier)
+                    {
                         bail!(
-                            "invalid --multiplier `{multiplier}`: must be finite and in (0.0, 4.0] (no silent clamping)"
+                            "invalid --multiplier `{multiplier}`: must be finite and in [{MIN_PRIORITY_BOOST}, {MAX_PRIORITY_BOOST}] (no silent clamping)"
                         );
                     }
                     (
@@ -1753,16 +2027,20 @@ async fn execute_stateful_command(
                 alerts.retain(|a| a.program_id.as_deref() == Some(pid.as_str()));
             }
             let counts = AlertCounts::from_alerts(&alerts);
-            print_value(
-                &serde_json::json!({
-                    "alert_counts": counts,
-                    "alerts": alerts,
-                }),
-                json_out,
-            )?;
+            if json_out {
+                print_value(
+                    &serde_json::json!({
+                        "alert_counts": counts,
+                        "alerts": alerts,
+                    }),
+                    true,
+                )?;
+            } else {
+                print_alerts_table(&counts, &alerts);
+            }
             Ok(ExitCode::SUCCESS)
         }
-        StatefulCommand::Footprint { fixture } => {
+        StatefulCommand::Footprint { fixture, limit } => {
             let custom_inputs: Option<Vec<TargetFootprintInput>> = match fixture {
                 Some(ref path) => {
                     let raw = read_regular_utf8_bounded(path, "footprint fixture")?;
@@ -1777,8 +2055,15 @@ async fn execute_stateful_command(
                 }
                 None => None,
             };
-            let plan = state.footprint_batch_plan(custom_inputs.as_deref()).await?;
-            print_value(&plan, json_out)?;
+            let max_targets = limit.unwrap_or(200);
+            let plan = state
+                .footprint_batch_plan_with_limit(custom_inputs.as_deref(), max_targets)
+                .await?;
+            if json_out {
+                print_value(&plan, true)?;
+            } else {
+                print_footprint_table(&plan, limit.unwrap_or(25));
+            }
             Ok(ExitCode::SUCCESS)
         }
         StatefulCommand::Collision {
@@ -1830,12 +2115,22 @@ async fn execute_stateful_command(
         }
         StatefulCommand::Gatekeeper => {
             let status = state.gatekeeper_status_snapshot();
-            print_value(&status, json_out)?;
+            if json_out {
+                print_value(&status, true)?;
+            } else {
+                print_gatekeeper_table(&status);
+            }
             Ok(ExitCode::SUCCESS)
         }
-        StatefulCommand::Race { program } => {
-            let summary = state.competition_race_snapshot(program.as_deref()).await?;
-            print_value(&summary, json_out)?;
+        StatefulCommand::Race { program, limit } => {
+            let summary = state
+                .competition_race_snapshot_with_limit(program.as_deref(), limit)
+                .await?;
+            if json_out {
+                print_value(&summary, true)?;
+            } else {
+                print_race_table(&summary);
+            }
             Ok(ExitCode::SUCCESS)
         }
         StatefulCommand::Drift { program } => {
@@ -1843,14 +2138,63 @@ async fn execute_stateful_command(
             print_value(&summary, json_out)?;
             Ok(ExitCode::SUCCESS)
         }
-        StatefulCommand::BlastRadius { program } => {
-            let report = state.blast_radius_scan(program.as_deref()).await?;
-            print_value(&report, json_out)?;
+        StatefulCommand::BlastRadius { program, limit } => {
+            let report = state
+                .blast_radius_scan_with_limit(program.as_deref(), limit)
+                .await?;
+            if json_out {
+                print_value(&report, true)?;
+            } else {
+                print_blast_radius_table(&report);
+            }
             Ok(ExitCode::SUCCESS)
         }
-        StatefulCommand::PolicyMatrix { program } => {
-            let summaries = state.policy_matrix_audit(program.as_deref()).await?;
-            print_value(&summaries, json_out)?;
+        StatefulCommand::PolicyMatrix { program, limit } => {
+            let summaries = state
+                .policy_matrix_audit_with_limit(program.as_deref(), limit)
+                .await?;
+            if json_out {
+                print_value(&summaries, true)?;
+            } else {
+                print_policy_matrix_table(&summaries);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        StatefulCommand::Search {
+            query,
+            kind,
+            program,
+            limit,
+        } => {
+            let hits = state
+                .search_fts(
+                    &query,
+                    kind.map(CliSearchKind::as_str),
+                    program.as_deref(),
+                    limit,
+                )
+                .await?;
+            if json_out {
+                print_value(
+                    &serde_json::json!({
+                        "query": query,
+                        "count": hits.len(),
+                        "hits": hits,
+                    }),
+                    true,
+                )?;
+            } else {
+                print_search_table(&query, &hits);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        StatefulCommand::IngestHar { program, file } => {
+            let report = state.ingest_har_surface(&program, &file).await?;
+            if json_out {
+                print_value(&report, true)?;
+            } else {
+                print_har_ingest_summary(&report);
+            }
             Ok(ExitCode::SUCCESS)
         }
         StatefulCommand::Mcp {
@@ -1876,6 +2220,424 @@ fn print_value<T: serde::Serialize>(val: &T, json_out: bool) -> Result<()> {
         println!("{}", sanitize_ansi_cwe150(&text));
     }
     Ok(())
+}
+
+fn cli_trunc(s: &str, max_chars: usize) -> String {
+    let safe = sanitize_ansi_cwe150(s);
+    let count = safe.chars().count();
+    if count <= max_chars {
+        safe
+    } else if max_chars <= 3 {
+        safe.chars().take(max_chars).collect()
+    } else {
+        let mut out: String = safe.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn print_rank_table(entries: &[RankedTargetEntry]) {
+    if entries.is_empty() {
+        println!("No ranked targets available (run `lodestone scope sync` or `lodestone chaos sync` first).");
+        return;
+    }
+    println!(
+        "{:<4} {:<28} {:<36} {:>10} {:>7} {:<16}",
+        "#", "PROGRAM", "TARGET", "EV $/ps", "WHITTLE", "SLICE"
+    );
+    for (idx, e) in entries.iter().enumerate() {
+        let slice = match e.allocation_slice {
+            lodestone_valuation::AllocationSlice::DeltaFastLane => "fast_lane",
+            lodestone_valuation::AllocationSlice::ExplorationFloor => "explore",
+            lodestone_valuation::AllocationSlice::EvExploitation => "exploit_ev",
+        };
+        println!(
+            "{:<4} {:<28} {:<36} {:>10.2} {:>6.2}x {:<16}",
+            idx + 1,
+            cli_trunc(&e.program_id, 28),
+            cli_trunc(&e.asset_id, 36),
+            e.breakdown.ev_per_pod_sec,
+            e.whittle_urgency,
+            slice
+        );
+    }
+    println!(
+        "({} target(s); pass --json for full breakdown)",
+        entries.len()
+    );
+}
+
+fn print_footprint_table(plan: &lodestone_runner::BatchPartitionPlan, row_limit: usize) {
+    let cap = row_limit.max(1);
+    println!(
+        "Auth Footprint Partition (seen={}, shard_owned={}, skipped_other_shards={})",
+        plan.targets_seen, plan.targets_owned_by_shard, plan.targets_skipped_other_shards
+    );
+    println!(
+        "  Lane 1 ImmediateUnauth       : {}",
+        plan.immediate_unauth.len()
+    );
+    println!(
+        "  Lane 2 ImmediateCredentialed : {}",
+        plan.immediate_credentialed.len()
+    );
+    println!(
+        "  Lane 3 SelfServiceAccountQ   : {}",
+        plan.self_service_account_queue.len()
+    );
+    println!(
+        "  Lane 4 ProvisionedWaitQ      : {}",
+        plan.provisioned_account_wait_queue.len()
+    );
+    println!(
+        "  Auth-Wall Probes Avoided     : {} | Unlockable EV: ${:.0}",
+        plan.wasted_auth_wall_probes_avoided, plan.total_unlocked_ev_if_provisioned_usd
+    );
+    let onboarding_total =
+        plan.self_service_account_queue.len() + plan.provisioned_account_wait_queue.len();
+    if onboarding_total > 0 {
+        println!(
+            "\n{:<28} {:<34} {:>5} {:>10} {:<18}",
+            "PROGRAM", "ASSET", "ROLES", "EV UPLIFT", "QUEUE"
+        );
+        for item in plan
+            .self_service_account_queue
+            .iter()
+            .chain(plan.provisioned_account_wait_queue.iter())
+            .take(cap)
+        {
+            let q = match item.lane {
+                lodestone_runner::BatchExecutionLane::SelfServiceAccountQueue => "self_signup",
+                lodestone_runner::BatchExecutionLane::ProvisionedAccountWaitQueue => {
+                    "vendor_provision"
+                }
+                _ => "other",
+            };
+            println!(
+                "{:<28} {:<34} {:>5} {:>9.0}$ {:<18}",
+                cli_trunc(&item.program_id, 28),
+                cli_trunc(&item.asset_canonical, 34),
+                item.accounts_needed,
+                item.estimated_auth_ev_uplift_usd,
+                q
+            );
+        }
+    } else if !plan.immediate_unauth.is_empty() || !plan.immediate_credentialed.is_empty() {
+        println!(
+            "\n{:<28} {:<36} {:>10} {:<20}",
+            "PROGRAM", "ASSET", "EV USD", "LANE"
+        );
+        for s in plan
+            .immediate_credentialed
+            .iter()
+            .chain(plan.immediate_unauth.iter())
+            .take(cap)
+        {
+            let lane = match s.lane {
+                lodestone_runner::BatchExecutionLane::ImmediateCredentialed => "credentialed",
+                _ => "unauth",
+            };
+            println!(
+                "{:<28} {:<36} {:>9.0}$ {:<20}",
+                cli_trunc(&s.program_id, 28),
+                cli_trunc(&s.asset_canonical, 36),
+                s.expected_ev_usd,
+                lane
+            );
+        }
+    }
+    println!("(showing up to {cap} rows; pass --json for full batch partition plan)");
+}
+
+fn print_race_table(summary: &CompetitionRaceSummary) {
+    println!(
+        "Frontier 1 Duplicate-Race Summary: evaluated={}, zombies={}, max_crowd={:.2}, shortest_half_life={}",
+        summary.programs_evaluated,
+        summary.zombie_program_count,
+        summary.max_crowd_intensity,
+        summary
+            .shortest_half_life_hours
+            .map_or_else(|| "-".to_owned(), |h| format!("{h:.1}h"))
+    );
+    if summary.assessments.is_empty() {
+        println!("(no active programs evaluated)");
+        return;
+    }
+    println!(
+        "{:<30} {:>8} {:>9} {:>8} {:>8} {:<16}",
+        "PROGRAM", "URGENCY", "HALF-LIFE", "CROWD", "P(1ST)", "SLA LIQUIDITY"
+    );
+    for a in &summary.assessments {
+        let hl = if a.first_mover_half_life_hours.is_finite() {
+            format!("{:.1}h", a.first_mover_half_life_hours)
+        } else {
+            "-".to_owned()
+        };
+        let liq = match a.liquidity.verdict {
+            lodestone_valuation::ZombieProgramVerdict::ActiveResponsive => "active",
+            lodestone_valuation::ZombieProgramVerdict::SlowSlaDegraded => "slow_sla",
+            lodestone_valuation::ZombieProgramVerdict::ZombieUnresponsive => "zombie",
+        };
+        println!(
+            "{:<30} {:>7.2}x {:>9} {:>8.2} {:>7.0}% {:<16}",
+            cli_trunc(&a.program_id, 30),
+            a.race_urgency_multiplier,
+            hl,
+            a.total_crowd_intensity,
+            a.first_mover_survival * 100.0,
+            liq
+        );
+    }
+    println!("(pass --json for full competition assessment details)");
+}
+
+fn print_policy_matrix_table(summaries: &[lodestone_valuation::EigPolicySummary]) {
+    if summaries.is_empty() {
+        println!("No Frontier 4 EIG/Role-Policy summaries available.");
+        return;
+    }
+    println!(
+        "{:<26} {:<28} {:<18} {:>10} {:>9} {:>10}",
+        "PROGRAM", "TARGET", "DECISION", "EIG_ROI", "ANOMALIES", "UNLOCK EV"
+    );
+    for s in summaries {
+        let (decision, roi) = match &s.eig_decision {
+            lodestone_valuation::EigPlanDecision::ExecuteAction { best, .. } => {
+                let act = serde_json::to_value(best.action)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "probe".to_owned());
+                (act, format!("{:.1}", best.eig_roi_usd_bits_per_step))
+            }
+            lodestone_valuation::EigPlanDecision::OptimalStop {
+                remaining_entropy_bits,
+                ..
+            } => (
+                format!("stop(H={remaining_entropy_bits:.2}b)"),
+                "0.0".to_owned(),
+            ),
+        };
+        println!(
+            "{:<26} {:<28} {:<18} {:>10} {:>9} {:>9.0}$",
+            cli_trunc(
+                if s.program_id.is_empty() {
+                    "-"
+                } else {
+                    &s.program_id
+                },
+                26
+            ),
+            cli_trunc(&s.target_id, 28),
+            cli_trunc(&decision, 18),
+            roi,
+            s.anomalies.len(),
+            s.test_account_roi.total_unlockable_ev_usd
+        );
+    }
+    println!(
+        "({} program(s) audited; pass --json for full EIG/RBAC matrix)",
+        summaries.len()
+    );
+}
+
+fn print_alerts_table(counts: &AlertCounts, alerts: &[AlertItem]) {
+    let total = counts.critical + counts.warn + counts.info;
+    println!(
+        "Control-Plane Alerts: total={total} (critical={}, warn={}, info={})",
+        counts.critical, counts.warn, counts.info
+    );
+    if alerts.is_empty() {
+        println!("  No active alerts.");
+        return;
+    }
+    println!(
+        "{:<8} {:<26} {:<44} {:<24}",
+        "SEV", "PROGRAM", "TITLE", "HINT"
+    );
+    for a in alerts.iter().take(50) {
+        let sev = match a.severity {
+            AlertSeverity::Critical => "CRIT",
+            AlertSeverity::Warn => "WARN",
+            AlertSeverity::Info => "INFO",
+        };
+        let hint = a
+            .remediation
+            .as_ref()
+            .map(|r| r.label.as_str())
+            .unwrap_or("-");
+        println!(
+            "{:<8} {:<26} {:<44} {:<24}",
+            sev,
+            cli_trunc(a.program_id.as_deref().unwrap_or("-"), 26),
+            cli_trunc(&a.title, 44),
+            cli_trunc(hint, 24)
+        );
+    }
+    if alerts.len() > 50 {
+        println!(
+            "  ... {} more alert(s) (pass --json for all)",
+            alerts.len() - 50
+        );
+    }
+}
+
+fn print_gatekeeper_table(status: &GatekeeperStatusSnapshot) {
+    let t = &status.telemetry;
+    println!(
+        "BehavioralGatekeeper: chain_valid={}, zero_auto_submit={}, llm_override_allowed={}",
+        status.receipt_chain_valid,
+        status.policy.enforce_zero_auto_submit,
+        status.policy.allow_llm_override
+    );
+    println!(
+        "  Evaluated : {} (allowed={}, denied_scope={}, denied_taint={}, rerouted_loops={}, halted_budget={}, blocked_auto_submit={})",
+        t.total_evaluated,
+        t.allowed,
+        t.denied_scope,
+        t.denied_taint,
+        t.rerouted_loops,
+        t.halted_budget,
+        t.blocked_auto_submit
+    );
+    println!(
+        "  Chain Head: {} | History Keys: {} | Recent Receipts: {}",
+        cli_trunc(&t.chain_head_blake3, 24),
+        status.tracked_history_keys,
+        status.recent_receipts.len()
+    );
+}
+
+fn print_chaos_status_table(status: &serde_json::Value) {
+    let tracked = status["tracked_programs"].as_u64().unwrap_or(0);
+    let total_hashes = status["total_tracked_hashes"].as_u64().unwrap_or(0);
+    println!("Chaos Public Dataset Status: tracked_programs={tracked}, total_tracked_hashes={total_hashes}");
+    if let Some(progs) = status["programs"].as_array() {
+        if progs.is_empty() {
+            println!("  (no Chaos programs tracked yet; run `lodestone chaos sync` or `lodestone chaos seed-boresight`)");
+            return;
+        }
+        println!(
+            "{:<30} {:<24} {:>12} {:<16}",
+            "PROGRAM", "CHAOS NAME", "HASHES", "LAST UPDATED"
+        );
+        for p in progs.iter().take(40) {
+            println!(
+                "{:<30} {:<24} {:>12} {:<16}",
+                cli_trunc(p["program_id"].as_str().unwrap_or("-"), 30),
+                cli_trunc(p["chaos_name"].as_str().unwrap_or("-"), 24),
+                p["tracked_hashes"].as_u64().unwrap_or(0),
+                cli_trunc(p["last_updated"].as_str().unwrap_or("-"), 16)
+            );
+        }
+        if progs.len() > 40 {
+            println!(
+                "  ... {} more program(s) (pass --json for all)",
+                progs.len() - 40
+            );
+        }
+    }
+}
+
+fn print_search_table(query: &str, hits: &[lodestone_store::SearchHit]) {
+    if hits.is_empty() {
+        println!(
+            "No FTS5 matches for \"{}\" (run `lodestone scope sync` or `lodestone ingest-har` first).",
+            cli_trunc(query, 64)
+        );
+        return;
+    }
+    println!(
+        "{:<10} {:<24} {:>7} {:<28} {:<36}",
+        "KIND", "PROGRAM", "BM25", "TITLE", "SNIPPET"
+    );
+    for h in hits {
+        println!(
+            "{:<10} {:<24} {:>7.2} {:<28} {:<36}",
+            cli_trunc(&h.entity_kind, 10),
+            cli_trunc(&h.program_id, 24),
+            h.bm25_score,
+            cli_trunc(&h.title, 28),
+            cli_trunc(&h.snippet, 36)
+        );
+    }
+    println!(
+        "({} hit(s) for \"{}\"; pass --json for full records)",
+        hits.len(),
+        cli_trunc(query, 48)
+    );
+}
+
+fn print_har_ingest_summary(report: &HarIngestReport) {
+    println!(
+        "HAR 1.2 Surface Ingest ({}): snapshots={}, assets_upserted={}, graph_nodes={}, graph_edges={}, forms={}, xhr_endpoints={}, deltas={}, posture_captures={}, oos_dropped={}",
+        cli_trunc(&report.program_id, 48),
+        report.snapshots_parsed,
+        report.assets_upserted,
+        report.graph_nodes_upserted,
+        report.graph_edges_upserted,
+        report.forms_detected,
+        report.xhr_endpoints,
+        report.deltas_emitted,
+        report.posture_captures_ingested,
+        report.dropped_out_of_scope
+    );
+}
+
+fn print_blast_radius_table(snap: &BlastRadiusSnapshot) {
+    let h = &snap.portfolio_hhi;
+    println!(
+        "Blast-Radius Portfolio: assets={}, vendors={}, HHI={:.4}, eff_vendors={:.2}, reports={}, opportunities={} (auto_submit_prohibited={})",
+        h.total_assets,
+        h.distinct_vendors,
+        h.hhi,
+        h.effective_vendor_count,
+        snap.reports.len(),
+        snap.top_opportunities.len(),
+        snap.auto_submit_prohibited
+    );
+    if !h.top_vendor_shares.is_empty() {
+        let top_vendors: Vec<String> = h
+            .top_vendor_shares
+            .iter()
+            .take(5)
+            .map(|v| {
+                format!(
+                    "{} ({}, {:.1}%)",
+                    cli_trunc(&v.vendor_key, 22),
+                    v.asset_count,
+                    v.share * 100.0
+                )
+            })
+            .collect();
+        println!("  Top Vendors : {}", top_vendors.join(", "));
+    }
+    if snap.top_opportunities.is_empty() {
+        println!(
+            "  (no cross-program blast-radius opportunities matched yet; pass --json for full portfolio detail)"
+        );
+        return;
+    }
+    println!(
+        "{:<24} {:<30} {:<12} {:>6} {:>6} {:>9}",
+        "TARGET PROGRAM", "ASSET", "CLASS", "SIM", "1ST-M", "BLAST EV"
+    );
+    for opp in snap.top_opportunities.iter().take(25) {
+        println!(
+            "{:<24} {:<30} {:<12} {:>6.2} {:>6.2} {:>9.0}",
+            cli_trunc(&opp.target_program_id, 24),
+            cli_trunc(&opp.target_asset_canonical, 30),
+            cli_trunc(&opp.finding_class, 12),
+            opp.idf_similarity,
+            opp.first_mover_prob,
+            opp.blast_ev_usd
+        );
+    }
+    if snap.top_opportunities.len() > 25 {
+        println!(
+            "  ... {} more opportunity(ies) (pass --json for all)",
+            snap.top_opportunities.len() - 25
+        );
+    }
 }
 
 /// Utility helper comparing two scope JSON snapshot files offline (used in CLI tests).
@@ -1928,7 +2690,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_command_debug_assert_and_exact_inventory_27_top_47_leaves() {
+    fn cli_command_debug_assert_and_exact_inventory_29_top_49_leaves() {
         let cmd = Cli::command();
         cmd.clone().debug_assert();
 
@@ -1936,14 +2698,14 @@ mod tests {
             .get_subcommands()
             .filter(|s| s.get_name() != "help")
             .collect();
-        assert_eq!(top_level.len(), 27, "expected 27 top-level subcommands");
+        assert_eq!(top_level.len(), 29, "expected 29 top-level subcommands");
         assert_eq!(
             count_leaf_commands(&cmd),
-            47,
-            "expected 47 total leaf commands"
+            49,
+            "expected 49 total leaf commands"
         );
 
-        // Verify all 5 new SOTA frontier CLI commands + scorecard --fdr parse cleanly.
+        // Verify all 5 SOTA frontier CLI commands + scorecard --fdr + Wave 2C search/ingest-har/--trace-jsonl parse cleanly.
         for argv in [
             vec!["lodestone", "race", "--program", "hackerone:acme", "--json"],
             vec!["lodestone", "drift", "--json"],
@@ -1958,6 +2720,28 @@ mod tests {
                 "--json",
             ],
             vec!["lodestone", "scorecard", "--fdr", "--json"],
+            vec![
+                "lodestone",
+                "--trace-jsonl",
+                "search",
+                "graphql",
+                "--kind",
+                "finding",
+                "--program",
+                "hackerone:acme",
+                "--limit",
+                "10",
+                "--json",
+            ],
+            vec![
+                "lodestone",
+                "ingest-har",
+                "--program",
+                "hackerone:acme",
+                "--file",
+                "./capture.har",
+                "--json",
+            ],
         ] {
             assert!(
                 Cli::try_parse_from(&argv).is_ok(),
@@ -1968,7 +2752,10 @@ mod tests {
 
     #[tokio::test]
     async fn cli_focus_modes_colored_demo_config_workers_and_edge_commands() {
-        assert_eq!(ProgramFocusMode::from(CliFocusMode::All), ProgramFocusMode::All);
+        assert_eq!(
+            ProgramFocusMode::from(CliFocusMode::All),
+            ProgramFocusMode::All
+        );
         assert_eq!(
             ProgramFocusMode::from(CliFocusMode::RareCornersFirst),
             ProgramFocusMode::RareCornersFirst
@@ -2110,10 +2897,16 @@ mod tests {
         };
         let old_path = dir.path().join("old.json");
         let new_path = dir.path().join("new.json");
-        std::fs::write(&old_path, serde_json::to_vec(&make_prog("a.example.test")).unwrap())
-            .unwrap();
-        std::fs::write(&new_path, serde_json::to_vec(&make_prog("b.example.test")).unwrap())
-            .unwrap();
+        std::fs::write(
+            &old_path,
+            serde_json::to_vec(&make_prog("a.example.test")).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &new_path,
+            serde_json::to_vec(&make_prog("b.example.test")).unwrap(),
+        )
+        .unwrap();
         let deltas = diff_program_files(&old_path, &new_path).expect("diff ok");
         assert!(!deltas.is_empty());
 

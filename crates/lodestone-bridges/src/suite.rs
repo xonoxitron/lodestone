@@ -19,9 +19,10 @@ use lodestone_core::{AdapterStatus, BridgeError, EcosystemBridge, Platform, Secr
 use serde::{Deserialize, Serialize};
 
 use crate::runner::{
-    extract_version_line, is_executable_file, parse_json_stdout, pinned_python3_path,
-    resolve_node_path, sanitize_flag_path, validate_cli_arg, validate_cli_path,
-    BridgeCommandRunner, BridgeInvocation, BridgeOutput, TokioBridgeRunner,
+    extract_version_line, is_executable_file, parse_json_stdout,
+    parse_json_stdout_allowing_exit_one, pinned_python3_path, resolve_node_path,
+    sanitize_flag_path, validate_cli_arg, validate_cli_path, BridgeCommandRunner, BridgeInvocation,
+    BridgeOutput, TokioBridgeRunner,
 };
 
 // ============================================================================
@@ -84,9 +85,13 @@ impl IronforgeBridge {
 
     /// Runs Gate 2 polyglot `SBM/v1` Datalog AuthZ-drift scanning against an authorized repo.
     ///
+    /// Accepts both `exit_code == 0` (clean) and `exit_code == 1` (vulnerabilities/policy failures
+    /// detected) whenever `stdout` is valid non-truncated JSON so callers inspect `report["passed"]`
+    /// and findings without losing scan results.
+    ///
     /// # Errors
-    /// Returns [`BridgeError`] if argument validation fails, `ironforge scan` fails, or output
-    /// is malformed JSON.
+    /// Returns [`BridgeError`] if argument validation fails, `ironforge scan` fails unexpectedly,
+    /// stdout is truncated, or output is malformed JSON.
     pub async fn scan_repo(
         &self,
         repo_path: &Path,
@@ -98,14 +103,17 @@ impl IronforgeBridge {
         }
         let inv = self.build_scan_spec(repo_path, sarif_out);
         let out = self.runner.run(&inv).await?;
-        parse_json_stdout(&out, self.tool_id())
+        parse_json_stdout_allowing_exit_one(&out, self.tool_id())
     }
 
     /// Runs Gate 1 cleanroom TR39/MCP/PkgGate audit via `ironforge doctor --json -- <repo>`.
     ///
+    /// Accepts both `exit_code == 0` (clean) and `exit_code == 1` (findings present) whenever
+    /// `stdout` is valid non-truncated JSON.
+    ///
     /// # Errors
-    /// Returns [`BridgeError`] if argument validation fails, `ironforge doctor` fails, or output
-    /// is malformed JSON.
+    /// Returns [`BridgeError`] if argument validation fails, `ironforge doctor` fails unexpectedly,
+    /// stdout is truncated, or output is malformed JSON.
     pub async fn doctor_repo(&self, repo_path: &Path) -> Result<serde_json::Value, BridgeError> {
         validate_cli_path("ironforge repo_path", repo_path)?;
         let inv = BridgeInvocation::new(
@@ -118,7 +126,7 @@ impl IronforgeBridge {
             ],
         );
         let out = self.runner.run(&inv).await?;
-        parse_json_stdout(&out, self.tool_id())
+        parse_json_stdout_allowing_exit_one(&out, self.tool_id())
     }
 }
 
@@ -342,6 +350,10 @@ impl CaissonBridge {
     }
 
     /// Builds `caisson forge-declassifier --json --out-wasm <wasm> --out-manifest <manifest> -- <spec>`.
+    ///
+    /// Note: `caisson 0.2.0` enforces `NO_AI_AUTHORED_SPECS` unconditionally, so `intent_seal`
+    /// must be supplied at runtime. Use [`Self::build_forge_declassifier_spec_with_pubkey`] when
+    /// specifying an explicit `--seal-pubkey` path instead of relying on `<seal>.pub`.
     #[must_use]
     pub fn build_forge_declassifier_spec(
         &self,
@@ -349,6 +361,28 @@ impl CaissonBridge {
         out_wasm: &Path,
         out_manifest: &Path,
         intent_seal: Option<&Path>,
+        key_path: Option<&Path>,
+    ) -> BridgeInvocation {
+        self.build_forge_declassifier_spec_with_pubkey(
+            spec_path,
+            out_wasm,
+            out_manifest,
+            intent_seal,
+            None,
+            key_path,
+        )
+    }
+
+    /// Builds `caisson forge-declassifier` with optional `--intent-seal`, `--seal-pubkey`, and
+    /// `--key` flags.
+    #[must_use]
+    pub fn build_forge_declassifier_spec_with_pubkey(
+        &self,
+        spec_path: &Path,
+        out_wasm: &Path,
+        out_manifest: &Path,
+        intent_seal: Option<&Path>,
+        seal_pubkey: Option<&Path>,
         key_path: Option<&Path>,
     ) -> BridgeInvocation {
         let mut args = vec![
@@ -363,6 +397,10 @@ impl CaissonBridge {
             args.push("--intent-seal".to_string());
             args.push(sanitize_flag_path(seal));
         }
+        if let Some(pubkey) = seal_pubkey {
+            args.push("--seal-pubkey".to_string());
+            args.push(sanitize_flag_path(pubkey));
+        }
         if let Some(key) = key_path {
             args.push("--key".to_string());
             args.push(sanitize_flag_path(key));
@@ -374,6 +412,9 @@ impl CaissonBridge {
 
     /// Forges a signed zero-import C7 Wasm declassifier via `caisson forge-declassifier`.
     ///
+    /// Note: `caisson 0.2.0` requires `intent_seal` under `NO_AI_AUTHORED_SPECS`. Use
+    /// [`Self::forge_declassifier_with_pubkey`] to pass an explicit `--seal-pubkey`.
+    ///
     /// # Errors
     /// Returns [`BridgeError`] if argument validation or forging fails, or outputs invalid JSON.
     pub async fn forge_declassifier(
@@ -384,20 +425,48 @@ impl CaissonBridge {
         intent_seal: Option<&Path>,
         key_path: Option<&Path>,
     ) -> Result<serde_json::Value, BridgeError> {
+        self.forge_declassifier_with_pubkey(
+            spec_path,
+            out_wasm,
+            out_manifest,
+            intent_seal,
+            None,
+            key_path,
+        )
+        .await
+    }
+
+    /// Forges a signed zero-import C7 Wasm declassifier with optional `--seal-pubkey` override.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError`] if argument validation or forging fails, or outputs invalid JSON.
+    pub async fn forge_declassifier_with_pubkey(
+        &self,
+        spec_path: &Path,
+        out_wasm: &Path,
+        out_manifest: &Path,
+        intent_seal: Option<&Path>,
+        seal_pubkey: Option<&Path>,
+        key_path: Option<&Path>,
+    ) -> Result<serde_json::Value, BridgeError> {
         validate_cli_path("caisson spec_path", spec_path)?;
         validate_cli_path("caisson out_wasm", out_wasm)?;
         validate_cli_path("caisson out_manifest", out_manifest)?;
         if let Some(seal) = intent_seal {
             validate_cli_path("caisson intent_seal", seal)?;
         }
+        if let Some(pubkey) = seal_pubkey {
+            validate_cli_path("caisson seal_pubkey", pubkey)?;
+        }
         if let Some(key) = key_path {
             validate_cli_path("caisson key_path", key)?;
         }
-        let inv = self.build_forge_declassifier_spec(
+        let inv = self.build_forge_declassifier_spec_with_pubkey(
             spec_path,
             out_wasm,
             out_manifest,
             intent_seal,
+            seal_pubkey,
             key_path,
         );
         let out = self.runner.run(&inv).await?;
@@ -733,8 +802,11 @@ impl MetamorphBridge {
 
     /// Runs `metamorph validate --strict --json -- <dossier_dir>` (all 16 fail-closed gates).
     ///
+    /// Accepts both `exit_code == 0` (pass) and `exit_code == 1` (gate failure report on stdout)
+    /// whenever `stdout` is valid non-truncated JSON.
+    ///
     /// # Errors
-    /// Returns [`BridgeError`] if argument validation, execution, or JSON decoding fails.
+    /// Returns [`BridgeError`] if argument validation, execution, stdout cap, or JSON decoding fails.
     pub async fn validate_strict(
         &self,
         dossier_dir: &Path,
@@ -742,7 +814,7 @@ impl MetamorphBridge {
         validate_cli_path("metamorph dossier_dir", dossier_dir)?;
         let inv = self.build_validate_strict_spec(dossier_dir);
         let out = self.runner.run(&inv).await?;
-        parse_json_stdout(&out, self.tool_id())
+        parse_json_stdout_allowing_exit_one(&out, self.tool_id())
     }
 
     /// Builds `metamorph export --target <target> --out <out_path> --json -- <dossier_dir>`.
@@ -1004,9 +1076,12 @@ impl BountyStudioBridge {
 
     /// Executes `bounty-studio lint --strict --json` against a disclosure draft JSON file.
     ///
+    /// Accepts both `exit_code == 0` (clean) and `exit_code == 1` (lint findings emitted on stdout)
+    /// whenever `stdout` is valid non-truncated JSON.
+    ///
     /// # Errors
-    /// Returns [`BridgeError`] if `finding_path` fails validation, the CLI exits non-zero, or
-    /// JSON output is malformed.
+    /// Returns [`BridgeError`] if `finding_path` fails validation, the CLI exits unexpectedly,
+    /// stdout is truncated, or JSON output is malformed.
     pub async fn lint_strict(
         &self,
         finding_path: &Path,
@@ -1015,7 +1090,7 @@ impl BountyStudioBridge {
         validate_cli_path("bounty-studio finding_path", finding_path)?;
         let inv = self.build_lint_strict_spec(finding_path, platform);
         let out = self.runner.run(&inv).await?;
-        parse_json_stdout(&out, self.tool_id())
+        parse_json_stdout_allowing_exit_one(&out, self.tool_id())
     }
 
     /// Builds `bounty-studio manifest <finding> --verify <manifest> --attach <evidence> --root <root>`
@@ -1290,10 +1365,22 @@ mod tests {
             Some(Path::new("/run/trigger.sock")),
             Some(Path::new("/run/caplock.sock")),
         );
-        assert!(spec.args.windows(2).any(|w| w == ["--ebpf-mode", "userspace"]));
-        assert!(spec.args.windows(2).any(|w| w == ["--config", "/etc/bulkhead.toml"]));
-        assert!(spec.args.windows(2).any(|w| w == ["--trigger-sock", "/run/trigger.sock"]));
-        assert!(spec.args.windows(2).any(|w| w == ["--caplock-sock", "/run/caplock.sock"]));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--ebpf-mode", "userspace"]));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--config", "/etc/bulkhead.toml"]));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--trigger-sock", "/run/trigger.sock"]));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--caplock-sock", "/run/caplock.sock"]));
         assert!(format!("{bulkhead:?}").contains("BulkheadBridge"));
 
         // 2. Exercise Debug impls on all suite bridges.
@@ -1352,11 +1439,8 @@ mod tests {
 
         // ProofrigBridge doctor: non-exec, non-zero exit, runner error, and workspace.package manifest version!
         let cargo_toml = root.join("Cargo.toml");
-        std::fs::write(
-            &cargo_toml,
-            "[workspace.package]\nversion = \"2.3.4\"\n",
-        )
-        .expect("write cargo toml");
+        std::fs::write(&cargo_toml, "[workspace.package]\nversion = \"2.3.4\"\n")
+            .expect("write cargo toml");
         let pr_nonexec = ProofrigBridge::with_runner(&non_exec, &cargo_toml, mock.clone());
         #[cfg(unix)]
         assert!(matches!(

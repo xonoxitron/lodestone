@@ -13,7 +13,7 @@ Use this skill when checking whether a candidate finding or hypothesis duplicate
 
 ## 1. Multi-Signal Prior-Art Collision Detection (`CollisionAvoidanceEngine`)
 
-Invoke via MCP `collision_check` (accepting `finding_key`, `{ program_id, hypothesis_id }`, or a structured `CollisionCandidate`) or inspect Tab `[5] Hypotheses, Collisions & Findings`:
+Invoke via MCP `collision_check` (accepting `finding_key`, `{ program_id, hypothesis_id }`, or a structured `CollisionCandidate`), query temporal attack-chain neighborhoods via MCP `chain_ego` / `GET /api/graph/ego`, or inspect Tab `[3] Findings & Proof` (interactive SVG Attack-Chain Ego Graph):
 
 - **Five Bounded Similarity Axes:**
   1. **Parameterized Endpoint-Template Jaccard:** Normalizes numeric/UUID path segments (`/users/123/orders == /users/999/orders == /users/{uuid}/orders -> /users/{param}/orders`).

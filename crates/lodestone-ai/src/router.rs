@@ -313,7 +313,7 @@ impl TieredDecisionRouter {
         let mut wm = self.world_model.write();
         wm.push_transition(tr);
         let observed = wm.total_transitions_observed();
-        if observed > 0 && observed % 32 == 0 {
+        if observed > 0 && observed.is_multiple_of(32) {
             let metrics = wm.online_step();
             let (z_ts, actions, z_nexts) = wm.sample_encoded_transitions(32);
             if !z_ts.is_empty() {
@@ -632,9 +632,8 @@ impl TieredDecisionRouter {
 }
 
 fn enforce_llm_prompt_sink(payload: &Declassified<String>) -> Result<(), AiError> {
-    if let SinkDecision::Deny { reason, .. } = payload
-        .label()
-        .evaluate_sink(SinkKind::Tier2LlmPrompt)
+    if let SinkDecision::Deny { reason, .. } =
+        payload.label().evaluate_sink(SinkKind::Tier2LlmPrompt)
     {
         return Err(AiError::Core(CoreError::ScopeDenied(
             ScopeDenyReason::PolicyDisallowed { detail: reason },
@@ -1137,9 +1136,8 @@ mod tests {
         ));
 
         // #273 #29: Adversarial cwe_rubric attempting to inject trusted oracle markers MUST fail closed!
-        let clean_diff =
-            Untrusted::new("benign diff".to_owned(), "http:target", 1_700_000_000)
-                .declassify_with(|s| s);
+        let clean_diff = Untrusted::new("benign diff".to_owned(), "http:target", 1_700_000_000)
+            .declassify_with(|s| s);
         let (v_inj, _) = router
             .blind_dual_pass_critique(
                 &clean_diff,

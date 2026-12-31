@@ -429,9 +429,7 @@ impl MemoryWatchdog {
                 .filter(|(_, h)| h.program_id == program_id)
                 .map(|(k, _)| k.clone())
                 .collect();
-            keys.into_iter()
-                .filter_map(|k| guard.remove(&k))
-                .collect()
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
         };
         let count = victims.len();
         for child in victims {
@@ -840,7 +838,10 @@ mod tests {
         assert!(!tok.is_cancelled());
         let snap = wd.evaluate_once(None).await;
         assert_eq!(snap.preempted_work_id.as_deref(), Some("active-nuclei-1"));
-        assert!(tok.is_cancelled(), "CancellationChildPreemptor must cancel token");
+        assert!(
+            tok.is_cancelled(),
+            "CancellationChildPreemptor must cancel token"
+        );
     }
 
     struct FailingPreemptor;

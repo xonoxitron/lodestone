@@ -86,7 +86,7 @@
   <text x="94" y="74.5" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.4" font-weight="700" letter-spacing="1.7" fill="#B4C4D8">AUTONOMOUS PENTEST · BUG BOUNTY VALUATION · CPU MICRO-AI · CVD</text>
 
   <rect x="978" y="50" width="230" height="38" rx="8" fill="#0F1724" stroke="#334E73" stroke-width="1.2"/>
-  <text x="1093" y="74" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="13" font-weight="700" letter-spacing="1.2" fill="#F1F5F9">v0.1.0 · APACHE-2.0</text>
+  <text x="1093" y="74" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="13" font-weight="700" letter-spacing="1.2" fill="#F1F5F9">v0.2.0 · APACHE-2.0</text>
 
   <!-- CENTER STAGE: LEFT EMBLEM + RIGHT HERO LOCKUP -->
   <g transform="translate(214.00, 276.00) scale(0.88000)">
@@ -151,7 +151,7 @@
   <rect x="416" y="276" width="640" height="4" rx="2" fill="url(#socRule)"/>
 
   <text x="416" y="326" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="24.2" font-weight="600" fill="#F1F5F9">True-north autonomous pentesting &amp; bug bounty for 2 GB pods.</text>
-  <text x="416" y="366" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="13.5" font-weight="500" fill="#B4C4D8">Zero-Key Chaos · LeJEPA+SIGReg · 6 SOTA Frontiers · Dual TUI · 24-Tool MCP</text>
+  <text x="416" y="366" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="13.5" font-weight="500" fill="#B4C4D8">Zero-Key Chaos · LeJEPA+SIGReg · 6 SOTA Frontiers · Dual TUI · 27-Tool MCP</text>
 
   <!-- BOTTOM 4-METRIC TELEMETRY DOCK -->
   <rect x="72" y="446" width="1136" height="122" rx="12" fill="#0F1724" stroke="#1F3047" stroke-width="1.2"/>
@@ -174,5 +174,5 @@
   <!-- MICRO FOOTER RAIL -->
   <text x="72" y="608" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="600" letter-spacing="0.8" fill="#7D93AE">github.com/xonoxitron/lodestone</text>
   <circle cx="776" cy="603.5" r="3.4" fill="#10B981"/>
-  <text x="1208" y="608" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.0" font-weight="600" letter-spacing="0.8" fill="#B4C4D8">PURE SAFE RUST · 1,067 PASS · 95.08% COV · 0 DEFECTS</text>
+  <text x="1208" y="608" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.0" font-weight="600" letter-spacing="0.8" fill="#B4C4D8">PURE SAFE RUST · 1,108 PASS · 95.08% COV · 0 DEFECTS</text>
 </svg>

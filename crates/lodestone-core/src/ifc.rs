@@ -46,7 +46,7 @@ pub struct DataProvenance {
     pub captured_at_unix: i64,
 }
 
-/// FIDES `(Confidentiality, Integrity)` security label.
+/// FIDES `(Confidentiality, Integrity)` security label with monotone post-secret taint latch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FidesLabel {
     /// Confidentiality tier.
@@ -55,6 +55,11 @@ pub struct FidesLabel {
     pub integrity: Integrity,
     /// Audit provenance.
     pub provenance: DataProvenance,
+    /// Monotone post-secret lockout latch (`#400` §4 Rank 5): once `true` (e.g. a credentialed
+    /// session, cookie, or token entered the lane), joining or declassifying can NEVER clear it
+    /// and remote LLM / arbitrary browser-eval / remote screenshot egress sinks fail closed.
+    #[serde(default)]
+    pub secret_tainted: bool,
 }
 
 impl FidesLabel {
@@ -68,7 +73,26 @@ impl FidesLabel {
                 source: source.into(),
                 captured_at_unix,
             },
+            secret_tainted: false,
         }
+    }
+
+    /// Returns a copy of this label with the monotone post-secret lockout latch enabled.
+    #[must_use]
+    pub const fn with_secret_taint(mut self) -> Self {
+        self.secret_tainted = true;
+        self
+    }
+
+    /// Irreversibly enables the monotone post-secret lockout latch in place.
+    pub fn latch_secret_taint(&mut self) {
+        self.secret_tainted = true;
+    }
+
+    /// Returns `true` if this label has been tainted by a credentialed/secret lane.
+    #[must_use]
+    pub const fn is_secret_tainted(&self) -> bool {
+        self.secret_tainted
     }
 
     /// Computes the FIDES/CaMeL security-lattice join of `self` and `other`.
@@ -76,9 +100,10 @@ impl FidesLabel {
     /// Monotone non-interference guarantee:
     /// - Confidentiality takes the upper bound (`max`: `Restricted` dominates `Internal` dominates `Public`).
     /// - Integrity takes the lower bound (`min`: `Low` dominates `Declassified` dominates `High`).
+    /// - `secret_tainted` takes logical OR (`self.secret_tainted || other.secret_tainted`).
     ///
-    /// Combining trusted and untrusted data therefore can NEVER silently upgrade integrity
-    /// or downgrade confidentiality.
+    /// Combining trusted and untrusted data therefore can NEVER silently upgrade integrity,
+    /// downgrade confidentiality, or clear a post-secret lockout latch.
     #[must_use]
     pub fn join(&self, other: &Self) -> Self {
         let confidentiality = self.confidentiality.max(other.confidentiality);
@@ -100,6 +125,7 @@ impl FidesLabel {
                 source,
                 captured_at_unix,
             },
+            secret_tainted: self.secret_tainted || other.secret_tainted,
         }
     }
 
@@ -123,10 +149,14 @@ pub enum SinkKind {
     PolicyExport,
     /// Filesystem write initiated through MCP or local exporters (requires `High`).
     McpFileWrite,
-    /// Nonce-fenced Tier-2/3 local or remote SLM prompt (requires `>= Declassified`, `!= Restricted`).
+    /// Nonce-fenced Tier-2/3 local or remote SLM prompt (requires `>= Declassified`, `!= Restricted`, `!secret_tainted`).
     Tier2LlmPrompt,
     /// Redacted human-facing CVD dossier or SARIF artifact leaf (requires `>= Declassified`, `!= Restricted`).
     CvdDossierLeaf,
+    /// Arbitrary script evaluation inside a headless browser context (requires `High`, `!= Restricted`, `!secret_tainted`).
+    BrowserScriptEval,
+    /// Remote egress of browser screenshots or raw rendered DOM captures (requires `>= Declassified`, `!= Restricted`, `!secret_tainted`).
+    RemoteScreenshotEgress,
 }
 
 /// Structured audit verdict returned by [`CapabilitySinkPolicy::evaluate_sink`].
@@ -180,10 +210,13 @@ impl CapabilitySinkPolicy {
     ///
     /// Rules:
     /// - `Confidentiality::Restricted` is rejected on ALL outbound, prompt, write, and control-flow sinks.
+    /// - Post-secret lockout latch (`label.secret_tainted == true`) fails closed on
+    ///   `Tier2LlmPrompt`, `BrowserScriptEval`, and `RemoteScreenshotEgress`.
     /// - Control-flow & write sinks (`HttpProbeTarget`, `SubprocessArg`, `PolicyExport`,
-    ///   `McpFileWrite`) strictly require `Integrity::High`.
-    /// - Sanitized analysis/reporting sinks (`Tier2LlmPrompt`, `CvdDossierLeaf`) require at
-    ///   least `Integrity::Declassified` (raw `Integrity::Low` is always denied).
+    ///   `McpFileWrite`, `BrowserScriptEval`) strictly require `Integrity::High`.
+    /// - Sanitized analysis/reporting sinks (`Tier2LlmPrompt`, `CvdDossierLeaf`,
+    ///   `RemoteScreenshotEgress`) require at least `Integrity::Declassified` (raw `Integrity::Low`
+    ///   is always denied).
     #[must_use]
     pub fn evaluate_sink(&self, label: &FidesLabel, sink: SinkKind) -> SinkDecision {
         if label.confidentiality == Confidentiality::Restricted {
@@ -198,12 +231,34 @@ impl CapabilitySinkPolicy {
             };
         }
 
+        if label.secret_tainted
+            && matches!(
+                sink,
+                SinkKind::Tier2LlmPrompt
+                    | SinkKind::BrowserScriptEval
+                    | SinkKind::RemoteScreenshotEgress
+            )
+        {
+            return SinkDecision::Deny {
+                sink,
+                confidentiality: label.confidentiality,
+                integrity: label.integrity,
+                reason: format!(
+                    "post_secret_lockout: secret-tainted lane from `{}` cannot flow to `{sink:?}`",
+                    label.provenance.source
+                ),
+            };
+        }
+
         let min_integrity = match sink {
             SinkKind::HttpProbeTarget
             | SinkKind::SubprocessArg
             | SinkKind::PolicyExport
-            | SinkKind::McpFileWrite => Integrity::High,
-            SinkKind::Tier2LlmPrompt | SinkKind::CvdDossierLeaf => Integrity::Declassified,
+            | SinkKind::McpFileWrite
+            | SinkKind::BrowserScriptEval => Integrity::High,
+            SinkKind::Tier2LlmPrompt
+            | SinkKind::CvdDossierLeaf
+            | SinkKind::RemoteScreenshotEgress => Integrity::Declassified,
         };
 
         if label.integrity < min_integrity {
@@ -275,6 +330,7 @@ impl<T> Untrusted<T> {
                     source: source.into(),
                     captured_at_unix,
                 },
+                secret_tainted: false,
             },
         }
     }
@@ -296,8 +352,16 @@ impl<T> Untrusted<T> {
                     source: source.into(),
                     captured_at_unix,
                 },
+                secret_tainted: false,
             },
         }
+    }
+
+    /// Irreversibly sets the post-secret lockout latch on this untrusted value.
+    #[must_use]
+    pub const fn with_secret_taint(mut self) -> Self {
+        self.label.secret_tainted = true;
+        self
     }
 
     /// Returns the FIDES security label of this untrusted value.
@@ -346,6 +410,13 @@ impl<T> Declassified<T> {
     #[must_use]
     pub fn into_inner(self) -> T {
         self.inner
+    }
+
+    /// Irreversibly enables the post-secret lockout latch on this declassified value.
+    #[must_use]
+    pub const fn with_secret_taint(mut self) -> Self {
+        self.label.secret_tainted = true;
+        self
     }
 }
 
@@ -1013,7 +1084,8 @@ mod tests {
         assert!(!excerpt.contains("html5 end"));
 
         // 6-deep nested `<scr...<script>x</script>...ipt>` MUST NOT reconstruct `<script>` (CWE-79).
-        let deep_nested = "<scr<scr<scr<scr<scr<scr<script>x</script>ipt>ipt>ipt>ipt>ipt>ipt>evil()</script>";
+        let deep_nested =
+            "<scr<scr<scr<scr<scr<scr<script>x</script>ipt>ipt>ipt>ipt>ipt>ipt>evil()</script>";
         let cleaned = strip_html_dangerous_blocks(deep_nested);
         assert!(
             !cleaned.to_ascii_lowercase().contains("<script"),
@@ -1199,6 +1271,96 @@ mod tests {
         assert!(!declassified_restricted
             .evaluate_sink(SinkKind::CvdDossierLeaf)
             .is_allowed());
+        assert!(!declassified_restricted
+            .evaluate_sink(SinkKind::BrowserScriptEval)
+            .is_allowed());
+        assert!(!declassified_restricted
+            .evaluate_sink(SinkKind::RemoteScreenshotEgress)
+            .is_allowed());
+    }
+
+    #[test]
+    fn post_secret_capability_lockout_latch_is_monotone_and_blocks_remote_and_eval_sinks() {
+        let policy = CapabilitySinkPolicy::new();
+        let clean = FidesLabel::trusted_policy("scope_ast", 1_700_000_100);
+        assert!(!clean.is_secret_tainted());
+        assert!(policy
+            .evaluate_sink(&clean, SinkKind::Tier2LlmPrompt)
+            .is_allowed());
+        assert!(policy
+            .evaluate_sink(&clean, SinkKind::BrowserScriptEval)
+            .is_allowed());
+        assert!(policy
+            .evaluate_sink(&clean, SinkKind::RemoteScreenshotEgress)
+            .is_allowed());
+
+        // Latch via builder and via mutable method.
+        let tainted_high = clean.clone().with_secret_taint();
+        assert!(tainted_high.is_secret_tainted());
+        let mut latched = clean.clone();
+        latched.latch_secret_taint();
+        assert_eq!(latched, tainted_high);
+
+        // Secret-tainted lane MUST fail closed on remote LLM, arbitrary browser eval, and remote screenshots!
+        for locked_sink in [
+            SinkKind::Tier2LlmPrompt,
+            SinkKind::BrowserScriptEval,
+            SinkKind::RemoteScreenshotEgress,
+        ] {
+            let dec = policy.evaluate_sink(&tainted_high, locked_sink);
+            assert!(
+                matches!(dec, SinkDecision::Deny { ref reason, .. } if reason.contains("post_secret_lockout")),
+                "expected post_secret_lockout for {locked_sink:?}, got {dec:?}"
+            );
+        }
+
+        // Joining a tainted label with a clean trusted label MUST keep secret_tainted == true.
+        let joined_a = clean.join(&tainted_high);
+        let joined_b = tainted_high.join(&clean);
+        assert!(joined_a.is_secret_tainted());
+        assert!(joined_b.is_secret_tainted());
+        assert!(!joined_a
+            .evaluate_sink(SinkKind::Tier2LlmPrompt)
+            .is_allowed());
+        assert!(!joined_b
+            .evaluate_sink(SinkKind::BrowserScriptEval)
+            .is_allowed());
+
+        // Declassification preserves secret_tainted (cannot launder post-secret lockout).
+        let decl_tainted = Untrusted::new("session_body", "http:auth", 1_700_000_200)
+            .with_secret_taint()
+            .declassify_with(|s| s);
+        assert!(decl_tainted.label().is_secret_tainted());
+        assert!(!decl_tainted
+            .label()
+            .evaluate_sink(SinkKind::Tier2LlmPrompt)
+            .is_allowed());
+        assert!(!decl_tainted
+            .label()
+            .evaluate_sink(SinkKind::RemoteScreenshotEgress)
+            .is_allowed());
+        // Local redacted CVD dossier leaf remains permitted for non-restricted Declassified data.
+        assert!(decl_tainted
+            .label()
+            .evaluate_sink(SinkKind::CvdDossierLeaf)
+            .is_allowed());
+
+        // Non-tainted Declassified Public fails BrowserScriptEval (requires High) but allows RemoteScreenshotEgress.
+        let decl_clean =
+            Untrusted::new("public_dom", "http:public", 1_700_000_300).declassify_with(|s| s);
+        assert!(!decl_clean
+            .label()
+            .evaluate_sink(SinkKind::BrowserScriptEval)
+            .is_allowed());
+        assert!(decl_clean
+            .label()
+            .evaluate_sink(SinkKind::RemoteScreenshotEgress)
+            .is_allowed());
+
+        // Legacy serialized FidesLabel without `secret_tainted` defaults to `false`.
+        let legacy_json = r#"{"confidentiality":"internal","integrity":"high","provenance":{"source":"legacy","captured_at_unix":100}}"#;
+        let parsed: FidesLabel = serde_json::from_str(legacy_json).expect("legacy deser");
+        assert!(!parsed.secret_tainted);
     }
 
     #[test]

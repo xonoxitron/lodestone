@@ -36,8 +36,11 @@ pub const MAX_FEED_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_SECURITY_TXT_BYTES: u64 = 64 * 1024;
 
 /// Default HTTP User-Agent for LODESTONE read-only scope feed connectors.
-pub const DEFAULT_FEED_USER_AGENT: &str =
-    "lodestone-scope/0.1 (+https://github.com/xonoxitron/lodestone)";
+pub const DEFAULT_FEED_USER_AGENT: &str = concat!(
+    "lodestone-scope/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/xonoxitron/lodestone)"
+);
 
 /// Conditional HTTP caching state carried across connector polling cycles.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,7 +271,8 @@ fn parse_platform_str(raw: &str) -> Platform {
 }
 
 /// Zero-key aggregator connector reading `arkadiyt/bounty-targets-data` JSON datasets
-/// (`hackerone`, `bugcrowd`, `intigriti`, `yeswehack`, `federacy`) with conditional `ETag` caching.
+/// (4 default platforms: `hackerone`, `bugcrowd`, `intigriti`, `yeswehack`; optional
+/// custom-mirror-only `federacy` via [`Self::with_platforms`]) with conditional `ETag` caching.
 #[derive(Debug, Clone)]
 pub struct BountyTargetsDataConnector {
     client: FeedHttpClient,
@@ -310,7 +314,6 @@ impl BountyTargetsDataConnector {
                 Platform::Bugcrowd,
                 Platform::Intigriti,
                 Platform::YesWeHack,
-                Platform::Federacy,
             ],
             max_response_bytes: MAX_FEED_RESPONSE_BYTES,
         })
@@ -358,6 +361,8 @@ impl ScopeConnector for BountyTargetsDataConnector {
     ) -> Result<FeedFetchResult, ScopeGovError> {
         let mut records = Vec::new();
         let mut any_updated = false;
+        let mut any_succeeded = false;
+        let mut last_err: Option<ScopeGovError> = None;
         let now = now_unix_secs();
 
         for &platform in &self.platforms {
@@ -365,23 +370,91 @@ impl ScopeConnector for BountyTargetsDataConnector {
                 continue;
             };
             let url = format!("{}/{file}", self.base_url);
-            let Some(pending) =
-                conditional_get_bytes(&self.client, &url, None, state, self.max_response_bytes)
-                    .await?
-            else {
-                continue;
-            };
-            let parsed = parse_bounty_targets_platform_json(platform, &pending.body, now)?;
-            commit_conditional_headers(state, &url, pending.etag, pending.last_modified);
-            any_updated = true;
-            records.extend(parsed);
+            match conditional_get_bytes(&self.client, &url, None, state, self.max_response_bytes)
+                .await
+            {
+                Ok(Some(pending)) => {
+                    match parse_bounty_targets_platform_json(platform, &pending.body, now) {
+                        Ok(parsed) => {
+                            commit_conditional_headers(
+                                state,
+                                &url,
+                                pending.etag,
+                                pending.last_modified,
+                            );
+                            any_updated = true;
+                            any_succeeded = true;
+                            records.extend(parsed);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                platform = platform.slug(),
+                                url = %url,
+                                error = %err,
+                                "bounty_targets_data platform JSON parse failed; skipping platform"
+                            );
+                            last_err = Some(err);
+                        }
+                    }
+                }
+                Ok(None) => {
+                    any_succeeded = true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        platform = platform.slug(),
+                        url = %url,
+                        error = %err,
+                        "bounty_targets_data platform feed fetch failed; skipping platform"
+                    );
+                    last_err = Some(err);
+                }
+            }
         }
 
-        if !any_updated {
-            Ok(FeedFetchResult::NotModified)
-        } else {
+        if any_updated {
             Ok(FeedFetchResult::Updated(records))
+        } else if any_succeeded {
+            Ok(FeedFetchResult::NotModified)
+        } else if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(FeedFetchResult::NotModified)
         }
+    }
+}
+
+fn parse_bounty_amount_u32(val: &Value) -> Option<u32> {
+    if let Some(u) = val.as_u64() {
+        return Some(u.min(u64::from(u32::MAX)) as u32);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f >= 0.0 {
+            let floored = f.floor();
+            if floored >= f64::from(u32::MAX) {
+                return Some(u32::MAX);
+            }
+            return Some(floored as u32);
+        }
+        return None;
+    }
+    if let Some(obj) = val.as_object() {
+        return obj.get("value").and_then(parse_bounty_amount_u32);
+    }
+    None
+}
+
+fn parse_non_neg_finite_f64(val: &Value) -> Option<f64> {
+    val.as_f64().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn combine_intigriti_handle(company_handle: Option<&str>, base_handle: String) -> String {
+    match company_handle.map(slugify).filter(|s| !s.is_empty()) {
+        Some(company_slug) if company_slug != base_handle => {
+            format!("{company_slug}-{base_handle}")
+        }
+        Some(company_slug) => company_slug,
+        None => base_handle,
     }
 }
 
@@ -406,7 +479,7 @@ pub fn parse_bounty_targets_platform_json(
             .and_then(Value::as_str)
             .unwrap_or("unnamed")
             .to_owned();
-        let handle = obj
+        let base_handle = obj
             .get("handle")
             .or_else(|| obj.get("slug"))
             .or_else(|| obj.get("id"))
@@ -414,22 +487,40 @@ pub fn parse_bounty_targets_platform_json(
             .map(slugify)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| slugify(&name));
-        if handle.is_empty() {
+        if base_handle.is_empty() {
             continue;
         }
+        let handle = if platform == Platform::Intigriti {
+            combine_intigriti_handle(
+                obj.get("company_handle").and_then(Value::as_str),
+                base_handle,
+            )
+        } else {
+            base_handle
+        };
         let url = obj
             .get("url")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+
+        let max_bounty = obj
+            .get("max_payout")
+            .and_then(parse_bounty_amount_u32)
+            .or_else(|| obj.get("max_bounty").and_then(parse_bounty_amount_u32));
+        let min_bounty = obj
+            .get("min_bounty")
+            .and_then(parse_bounty_amount_u32)
+            .unwrap_or(0);
         let offers_bounty = obj
-            .get("offers_bounty")
+            .get("offers_bounties")
             .and_then(Value::as_bool)
-            .or_else(|| obj.get("max_payout").and_then(Value::as_u64).map(|v| v > 0))
-            .or_else(|| obj.get("max_bounty").and_then(Value::as_u64).map(|v| v > 0))
+            .or_else(|| obj.get("offers_bounty").and_then(Value::as_bool))
+            .or_else(|| max_bounty.map(|v| v > 0))
             .unwrap_or(false);
         let managed = obj
             .get("managed_program")
+            .or_else(|| obj.get("managed_by_bugcrowd"))
             .or_else(|| obj.get("managed"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
@@ -440,11 +531,33 @@ pub fn parse_bounty_targets_platform_json(
             && obj
                 .get("status")
                 .and_then(Value::as_str)
-                .is_none_or(|s| !s.eq_ignore_ascii_case("closed"));
+                .is_none_or(|s| !s.eq_ignore_ascii_case("closed"))
+            && !obj
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
         let mut policy = ProgramPolicy::default();
         if let Some(sh) = obj.get("safe_harbor").and_then(Value::as_str) {
             policy.safe_harbor = parse_safe_harbor_tier(sh);
+        }
+        if let Some(hours) = obj
+            .get("average_time_to_first_program_response")
+            .and_then(parse_non_neg_finite_f64)
+        {
+            policy.average_time_to_first_response_hours = Some(hours);
+        }
+        if let Some(hours) = obj
+            .get("average_time_to_bounty_awarded")
+            .and_then(parse_non_neg_finite_f64)
+        {
+            policy.average_time_to_bounty_hours = Some(hours);
+        }
+        if let Some(pct) = obj
+            .get("response_efficiency_percentage")
+            .and_then(parse_non_neg_finite_f64)
+        {
+            policy.response_efficiency_percentage = Some(pct.clamp(0.0, 100.0));
         }
         if let Some(brief) = obj
             .get("policy")
@@ -457,16 +570,6 @@ pub fn parse_bounty_targets_platform_json(
             policy.source_policy_url = Some(url.clone());
         }
 
-        let max_bounty = obj
-            .get("max_payout")
-            .or_else(|| obj.get("max_bounty"))
-            .and_then(Value::as_u64)
-            .map(|v| v.min(u64::from(u32::MAX)) as u32);
-        let min_bounty = obj
-            .get("min_bounty")
-            .and_then(Value::as_u64)
-            .map(|v| v.min(u64::from(u32::MAX)) as u32)
-            .unwrap_or(0);
         let payout_table = if let Some(max_u) = max_bounty.filter(|&v| v > 0) {
             PayoutTable {
                 low: Some((
@@ -715,6 +818,24 @@ impl ScopeConnector for HackerOneDirectConnector {
                 == Some(true)
             {
                 policy.safe_harbor = SafeHarborTier::Full;
+            }
+            if let Some(hours) = attrs
+                .get("average_time_to_first_program_response")
+                .and_then(parse_non_neg_finite_f64)
+            {
+                policy.average_time_to_first_response_hours = Some(hours);
+            }
+            if let Some(hours) = attrs
+                .get("average_time_to_bounty_awarded")
+                .and_then(parse_non_neg_finite_f64)
+            {
+                policy.average_time_to_bounty_hours = Some(hours);
+            }
+            if let Some(pct) = attrs
+                .get("response_efficiency_percentage")
+                .and_then(parse_non_neg_finite_f64)
+            {
+                policy.response_efficiency_percentage = Some(pct.clamp(0.0, 100.0));
             }
             if let Some(prose) = attrs.get("policy").and_then(Value::as_str) {
                 policy = extract_policy_from_text(prose, policy);
@@ -1016,15 +1137,21 @@ impl ScopeConnector for IntigritiDirectConnector {
         let mut out = Vec::with_capacity(items.len());
 
         for item in items {
-            let handle = item
+            let base_handle = item
                 .get("handle")
                 .or_else(|| item.get("id"))
                 .and_then(Value::as_str)
                 .map(slugify)
                 .unwrap_or_default();
-            if handle.is_empty() {
+            if base_handle.is_empty() {
                 continue;
             }
+            let handle = combine_intigriti_handle(
+                item.get("companyHandle")
+                    .or_else(|| item.get("company_handle"))
+                    .and_then(Value::as_str),
+                base_handle,
+            );
             let name = item
                 .get("name")
                 .and_then(Value::as_str)
@@ -2151,8 +2278,14 @@ mod unit_tests {
         assert_eq!(btd.id(), "bounty_targets_data");
         assert_eq!(btd.platform(), None);
 
-        let h1 = HackerOneDirectConnector::new(None, Some("u"), Some("t"), Duration::from_secs(5), false)
-            .expect("h1");
+        let h1 = HackerOneDirectConnector::new(
+            None,
+            Some("u"),
+            Some("t"),
+            Duration::from_secs(5),
+            false,
+        )
+        .expect("h1");
         assert_eq!(h1.id(), "hackerone_direct");
         assert_eq!(h1.platform(), Some(Platform::HackerOne));
         assert!(format!("{h1:?}").contains("[REDACTED]"));

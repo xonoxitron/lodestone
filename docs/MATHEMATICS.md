@@ -71,7 +71,7 @@ Anti-persistent arms ($p_{11} < p_{01}$) safely fall back to the monotone myopic
 
 $$M_{\text{whittle}} = 1 + 2 \cdot \frac{W(b)}{W(b) + W_{\text{scale}}} \in [1.0,\; 3.0]$$
 
-- **Verification & Speed:** Verified numerically against a 2001-grid Bellman dynamic programming oracle across the parameter space; executes in **`29.16 ns/asset`** via branchless paired binary exponentiation (`powu_pair_fast`) with `32 B` per-asset state (`WhittleAssetState`).
+- **Verification & Speed:** Verified numerically against a 2001-grid Bellman dynamic programming oracle across the parameter space; executes in **`29.36 ns/asset`** via branchless paired binary exponentiation (`powu_pair_fast`) with `32 B` per-asset state (`WhittleAssetState`).
 
 ---
 
@@ -83,7 +83,7 @@ Allocates finite scheduling-window capacities across 4 pod dimensions `(CPU pod-
 2. **10% Exploration Floor** (highest contextual epistemic uncertainty $\sigma = \sqrt{\phi^\top A^{-1}\phi}$),
 3. **70% EV Exploitation** (plus any unused capacity from slices 1 and 2 so zero pod capacity sits idle while strictly obeying `100%` of every dimension and per-program RPS cap, including exact `0.0` budget/RPS ceilings).
 
-Uses reusable `SchedulerScratch` buffers and partial selection (`select_nth_unstable_by`), scheduling **`10,000` candidate jobs in `0.65 ms`** (`< 1.0 ms` target) and emitting the exact complementary-slackness marginal shadow price $\lambda_{\text{alt}}$ (`$/pod-sec`) directly into STADS optimal stopping.
+Uses reusable `SchedulerScratch` buffers and partial selection (`select_nth_unstable_by`), scheduling **`10,000` candidate jobs in `0.91 ms`** (`< 1.0 ms` target) and emitting the exact complementary-slackness marginal shadow price $\lambda_{\text{alt}}$ (`$/pod-sec`) directly into STADS optimal stopping.
 
 ---
 

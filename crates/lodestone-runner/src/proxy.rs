@@ -458,7 +458,8 @@ impl ProxyState {
             );
         }
         for (ex_host, ex_port) in &self.options.path_excluded_connect_targets {
-            if host_matches_connect_pattern(ex_host, &norm_host) && ex_port.is_none_or(|p| p == port)
+            if host_matches_connect_pattern(ex_host, &norm_host)
+                && ex_port.is_none_or(|p| p == port)
             {
                 return Some(
                     "CONNECT denied: target host has path-specific exclusions that cannot be enforced inside an encrypted tunnel",
@@ -510,10 +511,7 @@ fn wildcard_glob_match(pat: &[u8], text: &[u8]) -> bool {
 }
 
 fn parse_strict_port(port_str: &str) -> Option<u16> {
-    if port_str.is_empty()
-        || port_str.len() > 5
-        || !port_str.bytes().all(|b| b.is_ascii_digit())
-    {
+    if port_str.is_empty() || port_str.len() > 5 || !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let port = port_str.parse::<u16>().ok()?;
@@ -553,7 +551,10 @@ fn parse_wildcard_url_exclusion(raw: &str) -> Option<(String, Option<u16>, Strin
     } else {
         return None;
     };
-    let pre_qf = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+    let pre_qf = after_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
     let (authority, raw_path) = match pre_qf.find('/') {
         Some(idx) => (&pre_qf[..idx], &pre_qf[idx..]),
         None => (pre_qf, "/"),
@@ -1474,9 +1475,10 @@ async fn handle_connect_tunnel(
     // Authoritative CONNECT scope gate: routes through `ScopeEvaluator::evaluate_connect_target`
     // so wildcard-URL exclusions, path-specific exclusions, IDN homographs, and inactive-program
     // exclusions are enforced fail-closed directly by the scope AST.
-    if let ScopeDecision::Deny { reason } = state
-        .scope
-        .evaluate_connect_target(&host, port, state.action)
+    if let ScopeDecision::Deny { reason } =
+        state
+            .scope
+            .evaluate_connect_target(&host, port, state.action)
     {
         let detail = format!("CONNECT target denied by scope evaluator: {reason}");
         state.record_audit(
@@ -4062,7 +4064,10 @@ mod tests {
         assert!(parse_host_header("api.example:+443").is_none());
         assert!(parse_host_header("[::1]:+443").is_none());
         assert!(parse_host_header("[::1]:0").is_none());
-        assert_eq!(parse_host_header("[::1]:8443"), Some(("::1".into(), Some(8443))));
+        assert_eq!(
+            parse_host_header("[::1]:8443"),
+            Some(("::1".into(), Some(8443)))
+        );
         assert_eq!(parse_host_header("[::1]"), Some(("::1".into(), None)));
 
         // 2. IDNA strict normalization maps Unicode host to punycode and rejects invalid IDN.
@@ -4209,8 +4214,14 @@ mod tests {
             .iter()
             .any(|(h, p)| h == "staging-*.acme.example" && *p == Some(8443)));
 
-        assert!(host_matches_connect_pattern("*.acme.example", "api.acme.example"));
-        assert!(!host_matches_connect_pattern("*.acme.example", "acme.example"));
+        assert!(host_matches_connect_pattern(
+            "*.acme.example",
+            "api.acme.example"
+        ));
+        assert!(!host_matches_connect_pattern(
+            "*.acme.example",
+            "acme.example"
+        ));
         assert!(host_matches_connect_pattern(
             "staging-*.acme.example",
             "staging-eu.acme.example"
@@ -4245,7 +4256,10 @@ mod tests {
         });
 
         let scope = Arc::new(ConnectGateScope {
-            denied_connect_hosts: vec!["blocked-connect.example".into(), "xn--mnchen-3ya.de".into()],
+            denied_connect_hosts: vec![
+                "blocked-connect.example".into(),
+                "xn--mnchen-3ya.de".into(),
+            ],
             excluded_ips: vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 55))],
             allow_loopback: true,
         });
@@ -4266,7 +4280,10 @@ mod tests {
                     vec!["metadata.google.internal".into()],
                 )),
                 // Req 5: excluded resolved IP -> 403 DeniedDns
-                Ok((vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 55))], Vec::new())),
+                Ok((
+                    vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 55))],
+                    Vec::new(),
+                )),
                 // Req 6: CONNECT to closed port -> 502 Bad Gateway
                 Ok((vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], Vec::new())),
                 // Req 7: plain HTTP to closed port -> 502 Bad Gateway
@@ -4464,7 +4481,10 @@ mod tests {
         let mut slow_hdr = TcpStream::connect(proxy.local_addr())
             .await
             .expect("connect");
-        slow_hdr.write_all(b"GET http://a.example/ HTTP/1.1\r\n").await.expect("write");
+        slow_hdr
+            .write_all(b"GET http://a.example/ HTTP/1.1\r\n")
+            .await
+            .expect("write");
         let mut hdr_out = Vec::new();
         let _ = slow_hdr.read_to_end(&mut hdr_out).await;
         assert!(String::from_utf8_lossy(&hdr_out).starts_with("HTTP/1.1 408"));
@@ -4588,7 +4608,9 @@ mod tests {
 
         let scope: Arc<dyn ScopeEvaluator> = Arc::new(RichProxyScope);
         let resolver: Arc<dyn ProxyDnsResolver> = Arc::new(SequenceDnsResolver::new(vec![
-            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+            vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            ];
             16
         ]));
         let rate_controller = Arc::new(EgressRateController::new(
@@ -4843,13 +4865,24 @@ mod tests {
             .await
             .expect("write pipelined connect");
         let mut pipe_resp = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_millis(400), conn_pipe.read_to_end(&mut pipe_resp)).await;
-        assert!(String::from_utf8_lossy(&pipe_resp).starts_with("HTTP/1.1 200 Connection Established"));
+        let _ = tokio::time::timeout(
+            Duration::from_millis(400),
+            conn_pipe.read_to_end(&mut pipe_resp),
+        )
+        .await;
+        assert!(
+            String::from_utf8_lossy(&pipe_resp).starts_with("HTTP/1.1 200 Connection Established")
+        );
 
         // 6. Upstream total_timeout exceeded across slow chunks triggers 504 before sent_any_bytes,
         //    and upstream immediate drop on large POST triggers upstream write error 502.
-        let slow_tot_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind slow tot");
-        let slow_tot_port = slow_tot_listener.local_addr().expect("slow tot addr").port();
+        let slow_tot_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind slow tot");
+        let slow_tot_port = slow_tot_listener
+            .local_addr()
+            .expect("slow tot addr")
+            .port();
         let slow_tot_task = tokio::spawn(async move {
             while let Ok((mut sock, _)) = slow_tot_listener.accept().await {
                 tokio::spawn(async move {
@@ -4919,7 +4952,10 @@ mod tests {
         drop_task.abort();
 
         // 7. Helper coverage: `parse_host_header` IPv6, `format_host_for_header`, `status_reason`, `ProxyRuntimeOptions`.
-        assert_eq!(parse_host_header("[::1]:8443"), Some(("::1".into(), Some(8443))));
+        assert_eq!(
+            parse_host_header("[::1]:8443"),
+            Some(("::1".into(), Some(8443)))
+        );
         assert_eq!(parse_host_header("[::1]"), Some(("::1".into(), None)));
         assert_eq!(parse_host_header(""), None);
         assert_eq!(

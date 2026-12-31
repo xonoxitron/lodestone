@@ -237,7 +237,10 @@ impl VennAbersCache {
 
     #[inline]
     fn lookup(&self, score: f64) -> (f64, f64) {
-        match self.distinct_scores.binary_search_by(|x| x.total_cmp(&score)) {
+        match self
+            .distinct_scores
+            .binary_search_by(|x| x.total_cmp(&score))
+        {
             Ok(idx) => self.tie_bounds[idx],
             Err(ins) => self.interval_bounds[ins],
         }

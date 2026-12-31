@@ -18,5 +18,5 @@ Adopt a **CPU-first 5-tier intelligence architecture** (`Tier 0 -> 1 -> 1.5 -> 2
 
 ## Consequences
 
-- **Positive:** Verified `--release` CPU latency of **`51.48 us` forward** and **`6.24 ms` 64-batch online update** inside **`10.02 MiB` Tier-0+1 steady RSS**, zero GPU requirement, zero mandatory API keys, and provable self-demotion if calibration degrades.
+- **Positive:** Verified `--release` CPU latency of **`51.84 us` forward** and **`6.71 ms` 64-batch online update** inside **`10.06 MiB` Tier-0+1 steady RSS**, zero GPU requirement, zero mandatory API keys, and provable self-demotion if calibration degrades.
 - **Trade-offs:** Tier-1 latent embeddings capture structural/behavioral dynamics rather than deep semantic natural-language reasoning—handled intentionally by optional uncertainty-gated Tier 2/3 micro-SLMs and human researchers.

@@ -47,24 +47,26 @@ Measured on an unloaded Linux host (`x86_64`, `rustc 1.96.0`, stripped LTO `--re
 | **Dinic Min-Cut Choke-Point Plan (`min_cut_us`)** | `261.49 us` | **`84.52 us`** (`82.86 – 93.73`) | `< 500 us` | **`3.09x` faster** (CSR graph reuse + iterative stack-safe pure-Rust Dinic) |
 | **`10,000`-Job Lagrangian Knapsack (`knapsack_10k_ms`)** | `0.660 ms` | **`0.913 ms`** (`0.905 – 0.920`) | `< 1.0 ms` | Dense program indexing (**`10.1x` faster** on tight 50k budgets) |
 | **LeJEPA 64-Sample Online Step (`lejepa_64batch_update_ms`)** | `6.338 ms` | **`6.711 ms`** (`6.613 – 7.017`) | `< 8.0 ms` | 4-batch GEMM + angle-addition SIGReg + single AdamW `sqrt()` |
-| **Stripped LTO Release Binary (`target/release/lodestone`)** | `18.58 MiB` | **`19.86 MiB`** (`20,824,088` B) | `< 25 MiB` | Single pure-safe-Rust + bundled SQLite + active PD stages + `57.7 KB` Web UI + TUI + 24-tool MCP |
+| **Stripped LTO Release Binary (`target/release/lodestone`)** | `18.58 MiB` | **`22.06 MiB`** (`23,129,688` B) | `< 25 MiB` | Single pure-safe-Rust + bundled SQLite v5/FTS5 + active PD stages + `59.3 KB` Web UI + TUI + `27`-tool MCP |
 | **Live Read-Only Chaos Public Index (`chaos sync --dry-run`)** | `773` entries | **`773` entries (`507` paid)** | Zero keys | Conditional `ETag`/`Last-Modified` polling |
 
-### 2.1 Control Plane, SQLite WAL v4 & Adversarial DoS Hardening Benchmarks
+### 2.1 Control Plane, SQLite WAL v5 (FTS5) & Adversarial DoS Hardening Benchmarks
 
 | Subsystem Stress Benchmark | Before Hardening | Final Verified (`--release`) | Improvement |
 | :--- | :---: | :---: | :---: |
 | **`control_plane_snapshot` Warm `Arc` TTL Hit** | `1,989.9 ms` | **`0.297 ms`** (`46.98 ms` cold uncached) | **`6,700x` warm** / **`42.4x` cold** (`520x` w/ 5k corpus) |
 | **Blob-Less Chaos Projection (`50 x 10k` blobs = `3.82 MiB`)** | `5.414 ms` | **`0.562 ms`** | **`9.6x–13.8x` faster** (zero blob reads) |
 | **SQLite WAL Storm (`4` concurrent writers, `19.7k` txns)** | `887.50 MiB` | **`16.09 MiB`** (`PRAGMA wal_autocheckpoint=4096`) | **`55.2x` smaller WAL** (zero checkpoint starvation) |
-| **SQLite `EXPLAIN QUERY PLAN` (Schema v4, all hot + 15 CRDT)** | `4` scans / `1` temp B-tree | **`62 / 62` CLEAN (`0 SCAN`, `0 TEMP B-TREE`)** | `100%` indexed covering plans |
+| **SQLite `EXPLAIN QUERY PLAN` (Schema v5, all hot + 15 CRDT)** | `4` scans / `1` temp B-tree | **`62 / 62` CLEAN (`0 SCAN`, `0 TEMP B-TREE`)** | `100%` indexed covering plans + FTS5 BM25 |
+| **`chaos seed-boresight` Peak RSS (Full 889-Program DB)** | `1.37 GiB` | **`106.6 MiB`** (`169` progs, `866,754` hashes) | **`12.9x` lower peak RSS** |
+| **MCP LEANE `format: "compact"` Wire Savings (7 Multi-Item Tools)** | `100%` raw JSON | **`61.2%–93.1%` smaller** (`93.1%` on `rank_targets`) | Up to **`14.4x`** fewer tokens |
 | **`CalibrationScorecard::record_prediction` (`W=2,048`)** | `77.27 us/obs` | **`15.29 us/obs`** (`O(log W)` incremental ECE) | **`5.05x` faster** |
 | **Adversarial PEM Excavator DoS (`1 MiB` hostile input)** | `14,060 ms` | **`4.88 ms`** (linear scan) | **`2,882x` faster** |
 | **Adversarial GraphQL SDL Parser DoS (`1 MiB` nested)** | `~300,000 ms` | **`77.01 ms`** (`O(N)` jump table) | **`~3,870x` faster** |
 
 ### 2.2 Hardened `2 GB` Docker Cgroup v2 Verification (`lodestone:local`)
 
-Built via multi-stage Debian-slim `Dockerfile` (final image **`120.53 MiB` / `126,388,412` bytes**, non-root `uid=10001(lodestone)`, PID-1 `tini`) and executed under `--memory=2g --memory-swap=2g --cpus=2 --read-only --cap-drop=ALL --security-opt=no-new-privileges:true` (`cgroup v2 memory.max = 2,147,483,648` B):
+Built via multi-stage Debian-slim `Dockerfile` (final image **`124.97 MiB` / `131,038,204` bytes**, non-root `uid=10001(lodestone)`, PID-1 `tini`) and executed under `--memory=2g --memory-swap=2g --cpus=2 --read-only --cap-drop=ALL --security-opt=no-new-privileges:true` (`cgroup v2 memory.max = 2,147,483,648` B):
 
 | Workload (Hardened `2 GB` / `2 vCPU` Container) | Exit | Kernel Cgroup v2 `memory.peak` | Share of `2,048 MiB` Ceiling | Notes |
 | :--- | :-: | :---: | :---: | :--- |
@@ -76,7 +78,7 @@ Built via multi-stage Debian-slim `Dockerfile` (final image **`120.53 MiB` / `12
 
 ### 2.3 Final Workspace Test, LLVM Coverage & Adversarial Sign-Off
 
-`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, strict zero-panic `--lib --bins` clippy (`unwrap_used`/`expect_used`/`panic`/`unreachable`/`todo`/`unimplemented`), `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `0` banned crates in `Cargo.lock`, `0` static GH013 secret literals, **`45/45` adversarial findings verified closed (`0 CRITICAL / 0 HIGH / 0 MEDIUM / 0 LOW`)**, and `#![forbid(unsafe_code)]` (`10/10` entry files) ALL pass with **`1,067 / 1,067` tests (`0` failed, `0` ignored across `30` suites)** and **`95.08%` LLVM Production Line Coverage** (`96.20%` Raw Line / `95.54%` Region, all `76/76` library/module files `>= 90.26%` Prod Line):
+`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, strict zero-panic `--lib --bins` clippy (`unwrap_used`/`expect_used`/`panic`/`unreachable`/`todo`/`unimplemented`), `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `0` banned crates in `Cargo.lock`, `0` static GH013 secret literals, **`45/45` adversarial findings + 100% Wave 3C live QA verified closed (`0 P0 / 0 P1 / 0 P2`)**, and `#![forbid(unsafe_code)]` (`10/10` entry files) ALL pass with **`1,108 / 1,108` tests (`0` failed, `0` ignored across `30` suites in `--release`)** (expanding on the `v0.1.0` `1,067`-test **`95.08%` LLVM Production Line Coverage** baseline below with `+41` new `v0.2.0` regression & feature tests):
 
 | Crate | Raw Line % | Raw Region % | Prod Line % (`excl. #[cfg(test)]`) | Prod Missed / Total |
 | :--- | :---: | :---: | :---: | :---: |
@@ -89,7 +91,7 @@ Built via multi-stage Debian-slim `Dockerfile` (final image **`120.53 MiB` / `12
 | `lodestone-ai` | `96.10%` | `96.12%` | **`94.80%`** | `319 / 6,136` |
 | `lodestone-runner` | `96.22%` | `96.12%` | **`94.60%`** | `618 / 11,447` |
 | `lodestone-scope` | `94.31%` | `93.93%` | **`94.33%`** | `275 / 4,851` |
-| **Workspace Total (`1,067 / 1,067` Tests)** | **`96.20%`** | **`95.54%`** | **`95.08%`** | **`3,225 / 65,566`** |
+| **Workspace Total (`v0.1.0` LLVM Baseline · `v0.2.0`: `1,108 / 1,108` PASS)** | **`96.20%`** | **`95.54%`** | **`95.08%`** | **`3,225 / 65,566`** |
 
 ---
 
@@ -101,7 +103,7 @@ All speedups above were achieved without a single line of `unsafe`, SIMD intrins
 2. **Tier-0 & Frontier Valuation (`crates/lodestone-valuation`):** Closed-form pure Weibull + incomplete-gamma series + safeguarded Newton-Raphson (`CompetitionEngine`: `63.9x` -> `3.45 us`), precomputed log thresholds (`e_value`: `7.15x` -> `129.89 ns`), `O(log W)` incremental ECE (`CalibrationScorecard`: `5.05x`), cached Cholesky (`ContextualBandit`), dense program indexing (`LagrangianKnapsackScheduler`), and paired branchless binary exponentiation (`WhittleRescanIndex`: `29.36 ns`).
 3. **Scope Governance (`crates/lodestone-scope/src/ast.rs`):** `HashMap` exact tables, trie-indexed `WildcardTrie` includes & exclusions, and IPv4/IPv6 `BitRadixTrie` CIDR lookups.
 4. **Attack-Surface Graph & Shapley (`crates/lodestone-evidence`):** Tarjan `O(V+E)` SCC condensation in `CompactNoisyOrGraph` (`N=13` cyclic Shapley `32.2x` -> `18.82 ms`; benchmark graph `4.61x` -> `45.19 us`), CSR graph reuse in iterative Dinic Min-Cut (`3.09x` -> `84.52 us`), incremental portfolio `HHI` in `BlastRadiusCorrelator` (`38.4x` @ 25k), and linear `O(N)` `scrub_for_disclosure`.
-5. **SQLite WAL v4 & Control Plane (`crates/lodestone-store`, `crates/lodestone-app`):** `62/62` covering-index `EXPLAIN QUERY PLAN` (`0 SCAN`, `0 TEMP B-TREE`), checkpoint-prioritized writer loop + `wal_autocheckpoint=4096` (`55.2x` smaller WAL under storm), blob-less Chaos summaries (`9.6x–13.8x`), and zero-clone `Arc<ControlPlaneSnapshot>` TTL caching (`6,700x` -> `0.297 ms`).
+5. **SQLite WAL v5 (FTS5) & Control Plane (`crates/lodestone-store`, `crates/lodestone-app`):** `62/62` covering-index `EXPLAIN QUERY PLAN` (`0 SCAN`, `0 TEMP B-TREE`) + FTS5 BM25 (`lodestone_search_fts`), checkpoint-prioritized writer loop + `wal_autocheckpoint=4096` (`55.2x` smaller WAL under storm), blob-less Chaos summaries (`9.6x–13.8x`), and zero-clone `Arc<ControlPlaneSnapshot>` TTL caching (`6,700x` -> `0.297 ms`).
 
 ---
 

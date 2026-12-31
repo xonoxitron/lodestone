@@ -300,11 +300,9 @@ fn scan_pem_private_keys(slice: &str, max_hits: usize) -> Vec<&str> {
             break;
         } else {
             // Retain a small overlap so a `-----BEGIN ` marker straddling `window_end` is never missed.
-            cursor = floor_char_boundary_idx(
-                slice,
-                window_end.saturating_sub(PEM_BEGIN_MARKER.len()),
-            )
-            .max(body_start);
+            cursor =
+                floor_char_boundary_idx(slice, window_end.saturating_sub(PEM_BEGIN_MARKER.len()))
+                    .max(body_start);
         }
     }
 
@@ -425,11 +423,7 @@ impl PassiveExcavator {
             "jwt_token",
             ex.jwt_token.as_ref(),
         );
-        collect_secret(
-            PrefilterCategory::AiKey,
-            "ai_api_key",
-            ex.ai_key.as_ref(),
-        );
+        collect_secret(PrefilterCategory::AiKey, "ai_api_key", ex.ai_key.as_ref());
 
         if artifacts.len() < MAX_EXCAVATED_ARTIFACTS_PER_PAGE {
             if let Some(offset) = first_offsets[PrefilterCategory::PrivateKeyPem as usize] {
@@ -883,8 +877,7 @@ mod tests {
         for i in 0..(MAX_EXCAVATED_ARTIFACTS_PER_PAGE + 300) {
             flood.push_str(&format!("https://host-{i}.partner.example/p "));
         }
-        let capped =
-            ex.excavate_with_affiliates("https://app.acme.test/", "app.acme.test", &flood);
+        let capped = ex.excavate_with_affiliates("https://app.acme.test/", "app.acme.test", &flood);
         assert_eq!(capped.len(), MAX_EXCAVATED_ARTIFACTS_PER_PAGE);
     }
 
@@ -904,9 +897,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
 
         // 2. Mismatched END label (CERTIFICATE) followed by valid PRIVATE KEY END.
-        let mixed_end = format!(
-            "{pem_begin}BODY\n-----END CERTIFICATE-----\nMORE\n{pem_end}"
-        );
+        let mixed_end = format!("{pem_begin}BODY\n-----END CERTIFICATE-----\nMORE\n{pem_end}");
         assert_eq!(scan_pem_private_keys(&mixed_end, 10).len(), 1);
 
         // 3. Hard-blocked hex/octal/shorthand IPv4, public IPv4 & public IPv6 affiliates.

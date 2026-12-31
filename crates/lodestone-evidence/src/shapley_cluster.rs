@@ -351,10 +351,8 @@ impl ShapleyChainAttributor {
             return self.trivial_zero_report(program_id, player_ids, canonical_keys, baseline_risk);
         }
 
-        let player_to_local: Vec<Option<usize>> = player_ids
-            .iter()
-            .map(|pid| fast.local_index(pid))
-            .collect();
+        let player_to_local: Vec<Option<usize>> =
+            player_ids.iter().map(|pid| fast.local_index(pid)).collect();
 
         let mut report = self.attribute_value_function_mut(program_id, player_ids, |coalition| {
             let rem_risk =
@@ -1153,9 +1151,7 @@ impl RootCauseClusterer {
                 } else {
                     (p.node_b.as_str(), p.node_a.as_str())
                 };
-                synergy_map
-                    .entry((lo, hi))
-                    .or_insert(p.chain_synergy_index);
+                synergy_map.entry((lo, hi)).or_insert(p.chain_synergy_index);
             }
         }
 
@@ -1261,8 +1257,7 @@ impl RootCauseClusterer {
                     && !templates[i].is_empty()
                     && templates[i] != "/"
                     && templates[i] == templates[j];
-                let shared_resolver =
-                    opt_norm_eq(resolvers[i].as_deref(), resolvers[j].as_deref());
+                let shared_resolver = opt_norm_eq(resolvers[i].as_deref(), resolvers[j].as_deref());
                 let shared_issuer = opt_norm_eq(issuers[i].as_deref(), issuers[j].as_deref());
                 if shared_template || shared_resolver || shared_issuer {
                     weight += 0.40;
@@ -2374,7 +2369,11 @@ mod tests {
         let templates = [
             ("bola_rule", "BOLA cross-tenant read", "CWE-639"),
             ("info_leak_rule", "UUID info leak", "CWE-200"),
-            ("oauth_redirect_rule", "OAuth redirect_uri bypass", "CWE-601"),
+            (
+                "oauth_redirect_rule",
+                "OAuth redirect_uri bypass",
+                "CWE-601",
+            ),
             ("open_redirect_rule", "Open redirect", "CWE-601"),
         ];
         for i in 0..13 {
@@ -2412,7 +2411,10 @@ mod tests {
         let elapsed = t0.elapsed();
         let rep2 = attr.attribute_graph(&g, prog);
 
-        assert_eq!(rep, rep2, "cyclic Shapley attribution must be deterministic");
+        assert_eq!(
+            rep, rep2,
+            "cyclic Shapley attribution must be deterministic"
+        );
         assert_eq!(rep.player_count, 13);
         assert_eq!(rep.method, ShapleyMethod::AntitheticMonteCarlo);
         assert!(rep.baseline_sink_risk > 0.0);
@@ -2526,11 +2528,13 @@ mod tests {
             assert!(b
                 .causal_signals
                 .contains(&CausalSignalKind::PositiveShapleySynergy));
-            assert!(b.primary_root_cause_finding_key.ends_with("00")
-                || b.primary_root_cause_finding_key.ends_with("20")
-                || b.primary_root_cause_finding_key.ends_with("40")
-                || b.primary_root_cause_finding_key.ends_with("60")
-                || b.primary_root_cause_finding_key.ends_with("80"));
+            assert!(
+                b.primary_root_cause_finding_key.ends_with("00")
+                    || b.primary_root_cause_finding_key.ends_with("20")
+                    || b.primary_root_cause_finding_key.ends_with("40")
+                    || b.primary_root_cause_finding_key.ends_with("60")
+                    || b.primary_root_cause_finding_key.ends_with("80")
+            );
         }
         assert!(
             elapsed.as_secs_f64() < 5.0,

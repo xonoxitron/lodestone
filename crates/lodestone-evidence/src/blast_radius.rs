@@ -257,6 +257,7 @@ impl LabeledFacet {
                     source: source.into(),
                     captured_at_unix,
                 },
+                secret_tainted: false,
             },
         }
     }
@@ -1148,6 +1149,7 @@ mod tests {
                 source: "test".into(),
                 captured_at_unix: 1_700_000_000,
             },
+            secret_tainted: false,
         };
 
         // 1. Confidentiality::Restricted rejected on index AND correlate.
@@ -1649,7 +1651,13 @@ mod tests {
         let oversized = "a".repeat(MAX_FACET_VALUE_BYTES + 1);
 
         // Blank, whitespace, oversized, and control-char program_id -> InvalidIdentifier.
-        for bad_pid in ["", "   \t  ", oversized.as_str(), "h1:acme\x07", "h1:acme\x7f"] {
+        for bad_pid in [
+            "",
+            "   \t  ",
+            oversized.as_str(),
+            "h1:acme\x07",
+            "h1:acme\x7f",
+        ] {
             assert!(
                 matches!(
                     corr.register_program(ProgramPortfolioProfile::active(bad_pid, 1_000.0)),
@@ -1667,7 +1675,13 @@ mod tests {
         }
 
         // Blank, oversized, and control-char asset_canonical -> InvalidIdentifier.
-        for bad_asset in ["", "   ", oversized.as_str(), "api.acme.test\x01", "api\x7f.test"] {
+        for bad_asset in [
+            "",
+            "   ",
+            oversized.as_str(),
+            "api.acme.test\x01",
+            "api\x7f.test",
+        ] {
             assert!(
                 matches!(
                     corr.index_asset(&AuthorizedAssetFingerprint {
@@ -1799,9 +1813,7 @@ mod tests {
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
             let mut total = 0_usize;
             for ((pid, _), asset) in &corr.assets {
-                if !corr.programs.is_empty()
-                    && !corr.programs.get(pid).is_some_and(|p| p.active)
-                {
+                if !corr.programs.is_empty() && !corr.programs.get(pid).is_some_and(|p| p.active) {
                     continue;
                 }
                 let vendor = asset.resolved_vendor.clone();
@@ -2037,7 +2049,9 @@ mod tests {
                 corr.index_asset(&AuthorizedAssetFingerprint {
                     program_id: "h1:sec".into(),
                     asset_canonical: "app.sec.test".into(),
-                    facets: vec![public_facet(FingerprintFacet::TechCpeVersion(ok.to_owned()))],
+                    facets: vec![public_facet(FingerprintFacet::TechCpeVersion(
+                        ok.to_owned()
+                    ))],
                     first_mover_prob: None,
                     collision_prob: None,
                     vendor_cluster: None,

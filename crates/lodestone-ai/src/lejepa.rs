@@ -2315,9 +2315,7 @@ impl P2Quantile {
                         self.q[i] = q_lin;
                     }
                 }
-                self.n[i] = self.n[i]
-                    .saturating_add(d_sign)
-                    .clamp(1, MAX_P2_MARKER_POS);
+                self.n[i] = self.n[i].saturating_add(d_sign).clamp(1, MAX_P2_MARKER_POS);
             }
         }
     }
@@ -4125,12 +4123,19 @@ mod tests {
         assert_eq!(sigmoid_f32(f32::NAN), 0.5);
         assert_eq!(sigmoid_f32(f32::INFINITY), 1.0);
         assert_eq!(sigmoid_f32(f32::NEG_INFINITY), 0.0);
-        let sm_nan = softmax_scaled_fixed(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0], f32::NAN);
-        assert!(sm_nan.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        let sm_nan =
+            softmax_scaled_fixed(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0], f32::NAN);
+        assert!(sm_nan
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
         let nan_state = FeatureVector160([f32::NAN; STATE_DIM]);
         let z_nan = wm.encode(&nan_state);
         assert!(z_nan.iter().all(|v| v.is_finite()));
-        let heads_nan = wm.evaluate_heads(&[f32::NAN; LATENT_DIM], &[f32::INFINITY; LATENT_DIM], f32::NAN);
+        let heads_nan = wm.evaluate_heads(
+            &[f32::NAN; LATENT_DIM],
+            &[f32::INFINITY; LATENT_DIM],
+            f32::NAN,
+        );
         assert!(heads_nan.p_high_value_anomaly.is_finite());
         assert!(heads_nan.p_likely_fp_or_waf_noise.is_finite());
         assert!(heads_nan.expected_severity.is_finite());

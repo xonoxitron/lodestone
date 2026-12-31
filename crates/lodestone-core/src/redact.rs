@@ -1,8 +1,11 @@
 //! Linear-time (`O(n)`) secret/PII redaction and CWE-150 ANSI terminal sanitization.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use regex::{Captures, Regex, RegexSet};
 
 const AUTH_HEADER_PREFIX_PAT: &str = r"(?im)\b(proxy-authorization|authorization)[ \t]*:[ \t]*";
@@ -118,7 +121,10 @@ const fn is_posix_shell_word_delimiter(b: u8) -> bool {
 ///
 /// Returns `None` if the opening single quote is never closed before EOF (allowing the caller
 /// to fall back safely to line-bounded redaction without consuming an entire unrelated document).
-fn find_single_quoted_shell_word_end(input: &str, val_start: usize) -> Option<(usize, usize, bool)> {
+fn find_single_quoted_shell_word_end(
+    input: &str,
+    val_start: usize,
+) -> Option<(usize, usize, bool)> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = val_start;
@@ -186,16 +192,14 @@ fn extend_folded_header_line_end(input: &str, val_start: usize, mut line_end: us
         return line_end;
     }
     while line_end < len {
-        let next_line_start = if bytes[line_end] == b'\r'
-            && line_end + 1 < len
-            && bytes[line_end + 1] == b'\n'
-        {
-            line_end + 2
-        } else if bytes[line_end] == b'\n' || bytes[line_end] == b'\r' {
-            line_end + 1
-        } else {
-            break;
-        };
+        let next_line_start =
+            if bytes[line_end] == b'\r' && line_end + 1 < len && bytes[line_end + 1] == b'\n' {
+                line_end + 2
+            } else if bytes[line_end] == b'\n' || bytes[line_end] == b'\r' {
+                line_end + 1
+            } else {
+                break;
+            };
         if next_line_start < len && matches!(bytes[next_line_start], b' ' | b'\t') {
             line_end = input[next_line_start..]
                 .find(['\r', '\n'])
@@ -328,10 +332,7 @@ const RULE_SPECS: &[(&str, &str)] = &[
         "[REDACTED_AI_KEY]",
     ),
     // 9: Google API keys
-    (
-        r"\bAIza[0-9A-Za-z_-]{35}\b",
-        "[REDACTED_GCP_KEY]",
-    ),
+    (r"\bAIza[0-9A-Za-z_-]{35}\b", "[REDACTED_GCP_KEY]"),
 ];
 
 fn compiled_rules() -> &'static [CompiledRule] {
@@ -551,7 +552,9 @@ impl SecretRedactor {
                     let key = caps.get(2).map_or("", |m| m.as_str());
                     let val = caps.get(3).map_or("", |m| m.as_str());
                     if is_already_redacted_query_value(val) {
-                        return caps.get(0).map_or_else(String::new, |m| m.as_str().to_owned());
+                        return caps
+                            .get(0)
+                            .map_or_else(String::new, |m| m.as_str().to_owned());
                     }
                     q_hits += 1;
                     format!("{delim}{key}=<REDACTED_SECRET>")
@@ -586,6 +589,141 @@ impl SecretRedactor {
     #[must_use]
     pub fn scrub(&self, input: &str) -> String {
         self.redact_str(input).0
+    }
+
+    /// Masks each non-empty registered secret (`len >= 6`) across **5 encodings** —
+    /// raw, lowercase & uppercase URL percent-encoded, standard & URL-safe base64
+    /// (padded and unpadded), lowercase (& uppercase) hex, and JSON-escaped — and then
+    /// passes the result through standard pattern-based [`Self::scrub`] (`#400` §4 Rank 5).
+    ///
+    /// Inspired by Blood Browser's `agent_guard` multi-encoding secret masker.
+    #[must_use]
+    pub fn scrub_known_secrets(&self, input: &str, known_secrets: &[&str]) -> String {
+        if input.is_empty() {
+            return String::new();
+        }
+        let mut needles: BTreeSet<String> = BTreeSet::new();
+        for &raw_secret in known_secrets {
+            if raw_secret.len() < 6 {
+                continue;
+            }
+            collect_secret_encodings(raw_secret, &mut needles);
+        }
+
+        if needles.is_empty() {
+            return self.scrub(input);
+        }
+
+        // Replace longest encodings first so padded/escaped forms are masked atomically
+        // before any shorter prefix (e.g. padded base64 before unpadded base64).
+        let mut sorted_needles: Vec<String> = needles.into_iter().collect();
+        sorted_needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+        let mut current = input.to_owned();
+        for needle in &sorted_needles {
+            if current.contains(needle.as_str()) {
+                current = current.replace(needle.as_str(), "[REDACTED]");
+            }
+        }
+        self.scrub(&current)
+    }
+}
+
+/// Minimum byte length of a registered secret eligible for multi-encoding masking.
+const MIN_KNOWN_SECRET_LEN: usize = 6;
+
+fn percent_encode_bytes(
+    bytes: &[u8],
+    keep_unreserved: bool,
+    keep_alnum_only: bool,
+    upper: bool,
+) -> String {
+    const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
+    const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
+    let hex_table = if upper { UPPER_HEX } else { LOWER_HEX };
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        let keep = if keep_unreserved {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+        } else if keep_alnum_only {
+            b.is_ascii_alphanumeric()
+        } else {
+            false
+        };
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(hex_table[(b >> 4) as usize] as char);
+            out.push(hex_table[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn json_escape_inner(secret: &str) -> Option<String> {
+    let encoded = serde_json::to_string(secret).ok()?;
+    encoded
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map(str::to_owned)
+}
+
+fn json_html_safe_escape_inner(base_json_inner: &str) -> String {
+    let mut out = String::with_capacity(base_json_inner.len());
+    for ch in base_json_inner.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\'' => out.push_str("\\u0027"),
+            '/' => out.push_str("\\/"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn collect_secret_encodings(secret: &str, out: &mut BTreeSet<String>) {
+    if secret.len() < MIN_KNOWN_SECRET_LEN {
+        return;
+    }
+    let bytes = secret.as_bytes();
+    // 1. Raw
+    out.insert(secret.to_owned());
+
+    // 2. URL percent-encoded (lowercase & uppercase; RFC 3986 unreserved, alnum-only, and full-byte)
+    for upper in [false, true] {
+        out.insert(percent_encode_bytes(bytes, true, false, upper));
+        out.insert(percent_encode_bytes(bytes, false, true, upper));
+        out.insert(percent_encode_bytes(bytes, false, false, upper));
+    }
+
+    // 3. Base64 (standard & URL-safe, padded & unpadded)
+    for b64 in [
+        STANDARD.encode(bytes),
+        STANDARD_NO_PAD.encode(bytes),
+        URL_SAFE.encode(bytes),
+        URL_SAFE_NO_PAD.encode(bytes),
+    ] {
+        if b64.len() >= MIN_KNOWN_SECRET_LEN {
+            out.insert(b64);
+        }
+    }
+
+    // 4. Hex (lowercase & uppercase)
+    out.insert(hex::encode(bytes));
+    out.insert(hex::encode_upper(bytes));
+
+    // 5. JSON-escaped (standard + HTML/slash-escaped variant)
+    if let Some(json_esc) = json_escape_inner(secret) {
+        if json_esc.len() >= MIN_KNOWN_SECRET_LEN {
+            let html_esc = json_html_safe_escape_inner(&json_esc);
+            if html_esc.len() >= MIN_KNOWN_SECRET_LEN {
+                out.insert(html_esc);
+            }
+            out.insert(json_esc);
+        }
     }
 }
 
@@ -783,7 +921,8 @@ mod tests {
         );
 
         // Trigger A5: POSIX escaped single-quote `'\''` inside a single-quoted header value.
-        let escaped_quote = "curl -H 'Authorization: Bearer part1'\\''LIVE_AFTER_ESC' 'https://ex.com'";
+        let escaped_quote =
+            "curl -H 'Authorization: Bearer part1'\\''LIVE_AFTER_ESC' 'https://ex.com'";
         let (out5, hits5) = redactor.redact_str(escaped_quote);
         assert_eq!(hits5, 1);
         assert!(!out5.contains("part1"));
@@ -794,12 +933,7 @@ mod tests {
         );
 
         // Trigger B: unsigned trailing-dot JWT (alg=none) and hyphen-terminated JWT signature.
-        let unsigned_jwt = [
-            "eyJhbGciOiJub25lIn0",
-            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
-            "",
-        ]
-        .join(".");
+        let unsigned_jwt = ["eyJhbGciOiJub25lIn0", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", ""].join(".");
         let jwt_sample = format!("token={unsigned_jwt} next=ok");
         let (out_jwt, hits_jwt) = redactor.redact_str(&jwt_sample);
         assert!(hits_jwt >= 1);
@@ -845,10 +979,13 @@ mod tests {
         assert!(scrubbed_q.contains("safe=keep_me"));
         assert!(scrubbed_q.contains("access_token=<REDACTED_SECRET>"));
         for leak in [
-            "tok_a1", "sec_b2", "key_c3", "key_d4", "ref_e5", "id_f6", "tok_g7", "sec_h8",
-            "pw_i9", "pw_j0", "pw_k1", "sig_l2", "sid_m3", "jwt_n4", "br_o5", "frag_p6",
+            "tok_a1", "sec_b2", "key_c3", "key_d4", "ref_e5", "id_f6", "tok_g7", "sec_h8", "pw_i9",
+            "pw_j0", "pw_k1", "sig_l2", "sid_m3", "jwt_n4", "br_o5", "frag_p6",
         ] {
-            assert!(!scrubbed_q.contains(leak), "leaked `{leak}` in {scrubbed_q}");
+            assert!(
+                !scrubbed_q.contains(leak),
+                "leaked `{leak}` in {scrubbed_q}"
+            );
         }
         // Idempotent on second pass.
         let (again, again_hits) = redactor.redact_cow(&scrubbed_q);
@@ -993,7 +1130,8 @@ mod tests {
         assert_eq!(out_ml, "curl -H 'X-Api-Key: [REDACTED]' 'https://ex.com'");
 
         // Already-redacted prefix concatenated immediately with live secret MUST be scrubbed.
-        let bypass_concat = "curl -H 'Authorization: Bearer [REDACTED]''LIVE_CONCAT' 'https://ex.com'";
+        let bypass_concat =
+            "curl -H 'Authorization: Bearer [REDACTED]''LIVE_CONCAT' 'https://ex.com'";
         let (out_bc, hits_bc) = redactor.redact_str(bypass_concat);
         assert_eq!(hits_bc, 1);
         assert!(!out_bc.contains("LIVE_CONCAT"));
@@ -1004,5 +1142,53 @@ mod tests {
         assert_eq!(hits_fold, 1);
         assert!(!out_fold.contains("FOLDED_SECRET_VAL"));
         assert!(out_fold.contains("Safe: ok"));
+    }
+
+    #[test]
+    fn scrub_known_secrets_masks_all_five_encodings_and_ignores_short_tokens() {
+        let redactor = SecretRedactor::new();
+        // Deliberately includes special chars (`+`, `/`, `=`, `"`, `\`, `&`, `?`, `\n`) so
+        // raw, URL, std/url-safe base64 (padded/unpadded), hex, and JSON encodings all differ!
+        let secret = "s3cr3t+tok/\"\\&?=\n99";
+        let raw = secret.to_owned();
+        let url_upper = percent_encode_bytes(secret.as_bytes(), true, false, true);
+        let url_lower = percent_encode_bytes(secret.as_bytes(), true, false, false);
+        let b64_std = STANDARD.encode(secret.as_bytes());
+        let b64_std_nopad = STANDARD_NO_PAD.encode(secret.as_bytes());
+        let b64_url = URL_SAFE.encode(secret.as_bytes());
+        let b64_url_nopad = URL_SAFE_NO_PAD.encode(secret.as_bytes());
+        let hex_low = hex::encode(secret.as_bytes());
+        let hex_up = hex::encode_upper(secret.as_bytes());
+        let json_esc = json_escape_inner(secret).expect("json esc");
+        let json_html_esc = json_html_safe_escape_inner(&json_esc);
+
+        let payload = format!(
+            "raw={raw} | u1={url_upper} | u2={url_lower} | \
+             b1={b64_std} | b2={b64_std_nopad} | b3={b64_url} | b4={b64_url_nopad} | \
+             h1={hex_low} | h2={hex_up} | j1={json_esc} | j2={json_html_esc} | keep=short"
+        );
+        // Short secrets (< 6 bytes) MUST NOT be masked to prevent clobbering ordinary text.
+        let scrubbed = redactor.scrub_known_secrets(&payload, &[secret, "short", ""]);
+        for variant in [
+            raw.as_str(),
+            url_upper.as_str(),
+            url_lower.as_str(),
+            b64_std.as_str(),
+            b64_std_nopad.as_str(),
+            b64_url.as_str(),
+            b64_url_nopad.as_str(),
+            hex_low.as_str(),
+            hex_up.as_str(),
+            json_esc.as_str(),
+            json_html_esc.as_str(),
+        ] {
+            assert!(
+                !scrubbed.contains(variant),
+                "encoded secret variant `{variant}` leaked in `{scrubbed}`"
+            );
+        }
+        assert!(scrubbed.contains("keep=short"));
+        assert!(scrubbed.contains("[REDACTED]"));
+        assert_eq!(redactor.scrub_known_secrets("", &[secret]), "");
     }
 }

@@ -326,9 +326,7 @@ pub struct WhittleRescanIndex {
 
 impl PartialEq for WhittleRescanIndex {
     fn eq(&self, other: &Self) -> bool {
-        self.config == other.config
-            && self.classes == other.classes
-            && self.assets == other.assets
+        self.config == other.config && self.classes == other.classes && self.assets == other.assets
     }
 }
 
@@ -861,13 +859,7 @@ fn whittle_closed_form_for_l(b: f64, pi_inf: f64, delta: f64, beta: f64, l_u32: 
 }
 
 #[inline]
-fn whittle_closed_form_for_l_real(
-    b: f64,
-    pi_inf: f64,
-    delta: f64,
-    beta: f64,
-    l_real: f64,
-) -> f64 {
+fn whittle_closed_form_for_l_real(b: f64, pi_inf: f64, delta: f64, beta: f64, l_real: f64) -> f64 {
     if !l_real.is_finite() {
         return whittle_from_powers(b, pi_inf, delta, beta, 0.0, 0.0);
     }
@@ -1355,7 +1347,10 @@ mod tests {
         assert_eq!(idx.class_counts(&key), before_counts);
         let st = idx.asset_state("a.example").expect("state exists");
         assert_eq!(st.last_probed_unix, 2_000);
-        assert_eq!(st.last_belief, 0.0, "stale rescan must not overwrite last_belief");
+        assert_eq!(
+            st.last_belief, 0.0,
+            "stale rescan must not overwrite last_belief"
+        );
         assert_eq!(st.observations, 2);
 
         // Tiny sub-1e-12 `dt` must stay continuous near 0.0 (never jump to full 1-window drift!).
@@ -1378,8 +1373,8 @@ mod tests {
         let e_100k = idx.evaluate_raw(0.0, p01, p11, 100_000.0);
         let e_100k_1 = idx.evaluate_raw(0.0, p01, p11, 100_001.0);
         let rel_b = (e_100k_1.belief - e_100k.belief).abs() / e_100k.belief.max(1e-12);
-        let rel_w = (e_100k_1.whittle_index - e_100k.whittle_index).abs()
-            / e_100k.whittle_index.max(1e-12);
+        let rel_w =
+            (e_100k_1.whittle_index - e_100k.whittle_index).abs() / e_100k.whittle_index.max(1e-12);
         assert!(
             rel_b < 1e-4 && rel_w < 1e-4,
             "discontinuity at dt=100_000 -> 100_001: {e_100k:?} vs {e_100k_1:?}"
@@ -1387,8 +1382,7 @@ mod tests {
 
         let w_direct_100k = compute_whittle_index(e_100k.belief, p01, p11, beta);
         let w_direct_100k_1 = compute_whittle_index(e_100k_1.belief, p01, p11, beta);
-        let rel_direct =
-            (w_direct_100k_1 - w_direct_100k).abs() / w_direct_100k.max(1e-12);
+        let rel_direct = (w_direct_100k_1 - w_direct_100k).abs() / w_direct_100k.max(1e-12);
         assert!(
             rel_direct < 1e-4,
             "compute_whittle_index jump at L=100_000 -> 100_001: {w_direct_100k} vs {w_direct_100k_1}"

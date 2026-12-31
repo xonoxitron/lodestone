@@ -26,11 +26,14 @@ pub use blast_radius::{
 };
 
 pub use chains::{
-    deterministic_node_id, export_oam_json, BayesianRiskConfig, BayesianRiskPropagator,
-    BayesianRiskReport, BoresightCvePrior, CapabilityTag, ChainGraph, ChainSynthConfig,
-    ChokePointMinCutAnalyzer, ChokePointRanking, GraphLayer, IronforgeSinkSignal, MinCutConfig,
-    NodeRiskMarginal, OamExportEdge, OamExportNode, OamGraphExport, OamValidationIssue,
-    RemediationCutPlan, ShearwallKillEdge, OAM_EXPORT_SCHEMA,
+    deterministic_edge_id, deterministic_node_id, export_oam_json, BayesianRiskConfig,
+    BayesianRiskPropagator, BayesianRiskReport, BoresightCvePrior, CapabilityTag, ChainGraph,
+    ChainSynthConfig, ChokePointMinCutAnalyzer, ChokePointRanking, EgoDirection, EgoEdge,
+    EgoGraphResponse, EgoNode, EgoNotShown, EgoQuery, GraphLayer, IronforgeSinkSignal,
+    MinCutConfig, NodeRiskMarginal, OamExportEdge, OamExportNode, OamGraphExport,
+    OamValidationIssue, RemediationCutPlan, ShearwallKillEdge, DEFAULT_EGO_AUTO_SEEDS,
+    DEFAULT_EGO_HOPS, DEFAULT_EGO_LIMIT_EDGES, DEFAULT_EGO_LIMIT_NODES, MAX_EGO_HOPS,
+    MAX_EGO_LIMIT_EDGES, MAX_EGO_LIMIT_NODES, MIN_EGO_HOPS, OAM_EXPORT_SCHEMA,
 };
 pub use collision::*;
 pub use cvd::{

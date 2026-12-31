@@ -127,11 +127,13 @@ proptest! {
             confidentiality: map_c(c1),
             integrity: map_i(i1),
             provenance: DataProvenance { source: "s1".into(), captured_at_unix: t1 },
+            secret_tainted: false,
         };
         let l2 = FidesLabel {
             confidentiality: map_c(c2),
             integrity: map_i(i2),
             provenance: DataProvenance { source: "s2".into(), captured_at_unix: t2 },
+            secret_tainted: false,
         };
         let joined = l1.join(&l2);
         prop_assert_eq!(joined.confidentiality, l1.confidentiality.max(l2.confidentiality));

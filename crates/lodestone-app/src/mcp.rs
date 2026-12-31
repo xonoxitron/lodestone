@@ -5,24 +5,27 @@
 //!   rejected until `initialize` succeeds.
 //! - Hard `16 MiB` frame cap, duplicate `Content-Length` rejection, and recursive `\u0000`
 //!   NUL-byte rejection.
-//! - `--profile core` (19 strictly read-only tools) vs `--profile full` (24 tools: adds 5
+//! - `--profile core` (22 strictly read-only tools) vs `--profile full` (27 tools: adds 5
 //!   local-only write/sync/steering/CVD tools; ZERO bug bounty platform auto-submission!).
+//! - Universal `format: "json" | "compact"` (LEANE prefix-factored blocks) and deterministic
+//!   3-tier `max_tokens` (`UTF-8 bytes / 4`) budgeting across all tools (errors never truncated).
 //! - Canonical workspace confinement (`realpath` jail) for all path-accepting tools.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use lodestone_core::{
-    now_unix_secs, CapabilitySinkPolicy, FidesLabel, ScopeAction, ScopeCandidate, ScopeEvaluator,
-    SecretRedactor, SinkKind, StateStore,
+    now_unix_secs, sanitize_ansi_cwe150, CapabilitySinkPolicy, FidesLabel, ScopeAction,
+    ScopeCandidate, ScopeEvaluator, SecretRedactor, SinkKind, StateStore,
 };
 use lodestone_evidence::{
-    verify_evidence_bundle, verifying_key_from_hex, CollisionCandidate, LabeledFacet,
+    verify_evidence_bundle, verifying_key_from_hex, CollisionCandidate, EgoDirection, EgoQuery,
+    LabeledFacet, DEFAULT_EGO_HOPS, DEFAULT_EGO_LIMIT_EDGES, DEFAULT_EGO_LIMIT_NODES,
 };
 use lodestone_runner::TargetFootprintInput;
-use lodestone_scope::CompiledScopeAst;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{
@@ -48,6 +51,12 @@ const MAX_MCP_HEADER_LINES: usize = 32;
 /// Hard maximum query limit accepted by list/ranking MCP tools (prevents OOM DoS).
 pub const MAX_MCP_QUERY_LIMIT: usize = 500;
 
+/// Maximum sub-calls permitted inside a single read-only `mcp_batch` invocation (`#409`).
+pub const MAX_MCP_BATCH_CALLS: usize = 8;
+
+/// Minimum `max_tokens` budget accepted by universal MCP 3-tier response budgeting (`#409`).
+pub const MIN_MCP_MAX_TOKENS: usize = 32;
+
 /// Maximum JSON nesting depth accepted in MCP requests (prevents stack/CPU DoS).
 pub const MAX_MCP_JSON_DEPTH: usize = 64;
 
@@ -61,15 +70,26 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpProfile {
-    /// 19 strictly read-only tools (default).
+    /// 22 strictly read-only tools (default).
     #[default]
     Core,
-    /// All 24 tools (adds local scope/Chaos sync, policy export, CVD draft prep, and per-bounty
+    /// All 27 tools (adds local scope/Chaos sync, policy export, CVD draft prep, and per-bounty
     /// steering; ZERO auto-submit).
     Full,
 }
 
-/// Core 19 read-only tool names.
+/// Wire output format selectable on every MCP tool call (`"json"` default or `"compact"` LEANE).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpOutputFormat {
+    /// Standard structured JSON text (default, 100% backwards-compatible).
+    #[default]
+    Json,
+    /// Compact 1-space-indented LEANE wire grammar with prefix factoring and honest abstentions.
+    Compact,
+}
+
+/// Core 22 read-only tool names.
 pub const CORE_MCP_TOOLS: &[&str] = &[
     "doctor",
     "scope_list",
@@ -90,9 +110,12 @@ pub const CORE_MCP_TOOLS: &[&str] = &[
     "blast_radius_scan",
     "policy_matrix_audit",
     "chain_shapley_cluster",
+    "state_search",
+    "chain_ego",
+    "mcp_batch",
 ];
 
-/// Full 24 tool names (19 core + 5 local-only action/steering tools).
+/// Full 27 tool names (22 core + 5 local-only action/steering tools).
 pub const FULL_MCP_TOOLS: &[&str] = &[
     "doctor",
     "scope_list",
@@ -113,6 +136,9 @@ pub const FULL_MCP_TOOLS: &[&str] = &[
     "blast_radius_scan",
     "policy_matrix_audit",
     "chain_shapley_cluster",
+    "state_search",
+    "chain_ego",
+    "mcp_batch",
     "scope_sync",
     "chaos_sync",
     "export_policy",
@@ -290,20 +316,44 @@ impl McpServer {
                         ),
                     ));
                 }
-                match Box::pin(self.dispatch_tool(name, &args)).await {
+                let (clean_args, format, max_tokens) = match extract_envelope_controls(&args) {
+                    Ok(ctrl) => ctrl,
+                    Err(err) => {
+                        let safe_err = SecretRedactor::new().scrub(&err.to_string());
+                        return Some(rpc_result(
+                            req_id,
+                            json!({
+                                "content": [{ "type": "text", "text": format!("error: {safe_err}") }],
+                                "isError": true
+                            }),
+                        ));
+                    }
+                };
+                let query_hint = clean_args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .or_else(|| clean_args.get("program_id").and_then(Value::as_str))
+                    .map(str::to_owned);
+                match Box::pin(self.dispatch_tool(name, &clean_args)).await {
                     Ok(structured) => {
-                        let text = serde_json::to_string_pretty(&structured)
-                            .unwrap_or_else(|_| "{}".into());
+                        let (budgeted, text) = apply_token_budget(
+                            name,
+                            structured,
+                            format,
+                            max_tokens,
+                            query_hint.as_deref(),
+                        );
                         Some(rpc_result(
                             req_id,
                             json!({
                                 "content": [{ "type": "text", "text": text }],
-                                "structuredContent": structured,
+                                "structuredContent": budgeted,
                                 "isError": false
                             }),
                         ))
                     }
                     Err(err) => {
+                        // Error payloads are NEVER truncated by `max_tokens` (`#409`).
                         let safe_err = SecretRedactor::new().scrub(&err.to_string());
                         Some(rpc_result(
                             req_id,
@@ -439,8 +489,7 @@ impl McpServer {
                         "invalid `action` `{other}` (expected passive, active_safe, authorized_auth_diff, or whitebox_repo)"
                     ),
                 };
-                let progs = self.daemon.store.list_programs().await?;
-                let ast = CompiledScopeAst::from_programs(&progs);
+                let ast = self.daemon.compile_fleet_scope_ast().await?;
                 let cand = if starts_with_http_scheme(target) {
                     ScopeCandidate::Url {
                         url: target.to_owned(),
@@ -704,6 +753,216 @@ impl McpServer {
                     .await?;
                 Ok(serde_json::to_value(snapshot)?)
             }
+            "state_search" => {
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("missing non-empty `query` argument"))?;
+                let entity_kind = optional_nonempty_str(args, "entity_kind")?;
+                let program_id = optional_nonempty_str(args, "program_id")?;
+                let limit = clamp_mcp_limit(args.get("limit").and_then(Value::as_u64), 25);
+                let hits = self
+                    .daemon
+                    .search_fts(query, entity_kind.as_deref(), program_id.as_deref(), limit)
+                    .await?;
+                Ok(json!({
+                    "query": sanitize_ansi_cwe150(&SecretRedactor::new().scrub(query)),
+                    "count": hits.len(),
+                    "hits": hits,
+                }))
+            }
+            "chain_ego" => {
+                let program_id = args
+                    .get("program_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("missing non-empty `program_id` argument"))?
+                    .to_owned();
+                let seeds: Vec<String> = match args.get("seeds") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(arr)) => {
+                        if arr.len() > 64 {
+                            bail!("`seeds` exceeds maximum 64 entries");
+                        }
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item.as_str().ok_or_else(|| {
+                                anyhow::anyhow!("`seeds` entries must be strings")
+                            })?;
+                            out.push(s.to_owned());
+                        }
+                        out
+                    }
+                    Some(_) => bail!("`seeds` must be an array of node_id strings"),
+                };
+                let hops = match args.get("hops") {
+                    None | Some(Value::Null) => DEFAULT_EGO_HOPS,
+                    Some(v) => {
+                        let raw = v
+                            .as_u64()
+                            .ok_or_else(|| anyhow::anyhow!("`hops` must be an integer in 1..=2"))?;
+                        u8::try_from(raw.clamp(1, 2)).unwrap_or(2)
+                    }
+                };
+                let direction = match args.get("direction") {
+                    None | Some(Value::Null) => EgoDirection::Both,
+                    Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                        "out" => EgoDirection::Out,
+                        "in" => EgoDirection::In,
+                        "both" => EgoDirection::Both,
+                        other => {
+                            bail!("invalid `direction` `{other}` (expected \"out\", \"in\", or \"both\")")
+                        }
+                    },
+                    Some(_) => bail!("`direction` must be a string (\"out\", \"in\", or \"both\")"),
+                };
+                let edge_kinds: Vec<String> = match args.get("edge_kinds") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(arr)) => {
+                        if arr.len() > 32 {
+                            bail!("`edge_kinds` exceeds maximum 32 entries");
+                        }
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item.as_str().ok_or_else(|| {
+                                anyhow::anyhow!("`edge_kinds` entries must be strings")
+                            })?;
+                            out.push(s.to_owned());
+                        }
+                        out
+                    }
+                    Some(_) => bail!("`edge_kinds` must be an array of strings"),
+                };
+                let limit_nodes = args
+                    .get("limit_nodes")
+                    .and_then(Value::as_u64)
+                    .map_or(DEFAULT_EGO_LIMIT_NODES, |n| {
+                        usize::try_from(n).unwrap_or(128).clamp(1, 128)
+                    });
+                let limit_edges = args
+                    .get("limit_edges")
+                    .and_then(Value::as_u64)
+                    .map_or(DEFAULT_EGO_LIMIT_EDGES, |n| {
+                        usize::try_from(n).unwrap_or(256).clamp(1, 256)
+                    });
+                let as_of_unix = match args.get("as_of_unix") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_i64()
+                            .ok_or_else(|| anyhow::anyhow!("`as_of_unix` must be an integer"))?,
+                    ),
+                };
+                let query = EgoQuery {
+                    program_id,
+                    seeds,
+                    hops,
+                    direction,
+                    edge_kinds,
+                    limit_nodes,
+                    limit_edges,
+                    as_of_unix,
+                };
+                let resp = self.daemon.chain_ego_neighborhood(&query).await?;
+                Ok(serde_json::to_value(resp)?)
+            }
+            "mcp_batch" => {
+                let Some(calls) = args.get("calls").and_then(Value::as_array) else {
+                    bail!("missing required `calls` array for `mcp_batch`");
+                };
+                if calls.is_empty() {
+                    bail!("`mcp_batch` requires at least 1 call in `calls`");
+                }
+                if calls.len() > MAX_MCP_BATCH_CALLS {
+                    bail!(
+                        "`mcp_batch` exceeds hard cap of {MAX_MCP_BATCH_CALLS} calls (got {})",
+                        calls.len()
+                    );
+                }
+                // Pre-validate EVERY sub-call strictly against the read-only core allowlist
+                // BEFORE executing any call (fail-closed: zero mutations, zero nesting!).
+                let mut validated: Vec<(String, Value)> = Vec::with_capacity(calls.len());
+                for (idx, item) in calls.iter().enumerate() {
+                    let Some(call_name) = item.get("name").and_then(Value::as_str) else {
+                        bail!("`mcp_batch` calls[{idx}] missing string `name`");
+                    };
+                    if call_name == "mcp_batch" {
+                        bail!("`mcp_batch` rejects nested `mcp_batch` calls fail-closed");
+                    }
+                    if !CORE_MCP_TOOLS.contains(&call_name) {
+                        bail!(
+                            "`mcp_batch` rejected non-read-only or unknown tool `{call_name}` at calls[{idx}] (strict read-only allowlist)"
+                        );
+                    }
+                    let call_args = item.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    validated.push((call_name.to_owned(), call_args));
+                }
+
+                let mut results = Vec::with_capacity(validated.len());
+                for (idx, (call_name, call_args)) in validated.into_iter().enumerate() {
+                    let (clean_args, sub_fmt, sub_budget) =
+                        match extract_envelope_controls(&call_args) {
+                            Ok(ctrl) => ctrl,
+                            Err(err) => {
+                                let safe_err = SecretRedactor::new().scrub(&err.to_string());
+                                results.push(json!({
+                                    "index": idx,
+                                    "name": call_name,
+                                    "ok": false,
+                                    "error": safe_err
+                                }));
+                                continue;
+                            }
+                        };
+                    let sub_hint = clean_args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .or_else(|| clean_args.get("program_id").and_then(Value::as_str))
+                        .map(str::to_owned);
+                    match Box::pin(self.dispatch_tool(&call_name, &clean_args)).await {
+                        Ok(val) => {
+                            let (budgeted, wire) = apply_token_budget(
+                                &call_name,
+                                val,
+                                sub_fmt,
+                                sub_budget,
+                                sub_hint.as_deref(),
+                            );
+                            if matches!(sub_fmt, McpOutputFormat::Compact) {
+                                results.push(json!({
+                                    "index": idx,
+                                    "name": call_name,
+                                    "ok": true,
+                                    "compact": wire,
+                                    "result": budgeted,
+                                }));
+                            } else {
+                                results.push(json!({
+                                    "index": idx,
+                                    "name": call_name,
+                                    "ok": true,
+                                    "result": budgeted,
+                                }));
+                            }
+                        }
+                        Err(err) => {
+                            let safe_err = SecretRedactor::new().scrub(&err.to_string());
+                            results.push(json!({
+                                "index": idx,
+                                "name": call_name,
+                                "ok": false,
+                                "error": safe_err,
+                            }));
+                        }
+                    }
+                }
+                Ok(json!({
+                    "count": results.len(),
+                    "results": results,
+                }))
+            }
             "scope_sync" => {
                 let offline_only = args
                     .get("offline_only")
@@ -714,7 +973,44 @@ impl McpServer {
             }
             "chaos_sync" => {
                 let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
-                let report = self.daemon.sync_chaos(dry_run, None).await?;
+                let fixture_path = match optional_nonempty_str(args, "fixture")? {
+                    Some(raw_path) => {
+                        let confined = self.resolve_confined_path(&raw_path, true)?;
+                        if let Some(ws_root) = self.workspace_canonical.as_ref() {
+                            let candidate = Path::new(&raw_path);
+                            let joined = if candidate.is_absolute() {
+                                candidate.to_path_buf()
+                            } else {
+                                ws_root.join(candidate)
+                            };
+                            if let Ok(meta) = std::fs::symlink_metadata(&joined) {
+                                if meta.file_type().is_symlink() {
+                                    bail!("`fixture` must not be a symlink");
+                                }
+                            }
+                        }
+                        if self.is_forbidden_sensitive_path(&confined) {
+                            bail!("refusing to read sensitive daemon key or store file via MCP");
+                        }
+                        Some(confined)
+                    }
+                    None => None,
+                };
+                let program_filter = optional_nonempty_str(args, "program_id")?;
+                let max_archives = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| usize::try_from(n).unwrap_or(25))
+                    .and_then(|n| if n == 0 { None } else { Some(n) });
+                let chaos_cfg = lodestone_scope::ChaosSyncConfig {
+                    max_archives,
+                    program_filter,
+                    max_concurrency: lodestone_scope::DEFAULT_CHAOS_SYNC_CONCURRENCY,
+                };
+                let report = self
+                    .daemon
+                    .sync_chaos_with_config(dry_run, fixture_path.as_deref(), &chaos_cfg)
+                    .await?;
                 Ok(serde_json::to_value(report)?)
             }
             "export_policy" => {
@@ -995,10 +1291,7 @@ fn is_lsp_header_line(trimmed: &str) -> bool {
     let Some((key, _)) = trimmed.split_once(':') else {
         return false;
     };
-    !key.is_empty()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn is_ndjson_candidate_line(trimmed: &str) -> bool {
@@ -1250,7 +1543,7 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 
 fn tool_definitions(profile: McpProfile) -> Vec<Value> {
     let mut tools = vec![
-        tool_spec("doctor", "Inspect all 16 PD binaries, 11 sibling public security suite tools, cgroup watchdog, and CVD readiness.", true, json!({"type": "object", "properties": {}})),
+        tool_spec("doctor", "Inspect all 17 recon binaries (16 PD + massdns), 11 sibling public security suite tools, cgroup watchdog, and CVD readiness.", true, json!({"type": "object", "properties": {}})),
         tool_spec("scope_list", "List active authorized bug bounty programs in SQLite store.", true, json!({"type": "object", "properties": {}})),
         tool_spec("scope_eval", "Evaluate a host, URL, or IP against the fail-closed CompiledScopeAst.", true, json!({"type": "object", "required": ["target"], "properties": {"target": {"type": "string"}, "action": {"type": "string"}}})),
         tool_spec("chaos_status", "Show tracked Chaos public dataset programs, watermarks, and compressed hash counts.", true, json!({"type": "object", "properties": {}})),
@@ -1269,11 +1562,14 @@ fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         tool_spec("blast_radius_scan", "Correlate strictly FIDES Public+Declassified passive structural fingerprints across other active authorized programs (B != A) and compute portfolio vendor HHI.", true, json!({"type": "object", "properties": {"program_id": {"type": "string"}, "finding_class": {"type": "string"}, "facets": {"type": "array", "items": {"type": "object"}}}})),
         tool_spec("policy_matrix_audit", "Evaluate Frontier 4 Lindley multi-hypothesis EIG-ROI action rankings, passive RBAC/ABAC/multi-tenant role-policy anomalies, and marginal test-account ROI.", true, json!({"type": "object", "properties": {"program_id": {"type": "string"}}})),
         tool_spec("chain_shapley_cluster", "Compute Frontier 5 Shapley-value multi-hop chain attributions, Grabisch-Roubens synergy, and 5-signal causal root-cause CVD clusters preventing self-duplicates.", true, json!({"type": "object", "properties": {"program_id": {"type": "string"}}})),
+        tool_spec("state_search", "BM25 full-text search across indexed programs, assets, findings, and hypotheses via zero-dep SQLite FTS5.", true, json!({"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}, "entity_kind": {"type": "string", "enum": ["program", "asset", "finding", "hypothesis"]}, "program_id": {"type": "string"}, "limit": {"type": "integer"}}})),
+        tool_spec("chain_ego", "Query a bounded 1..=2 hop temporal ego-graph neighborhood with Bayesian marginal risk, Dinic min-cut choke points, Shapley share, and explicit not_shown omission accounting.", true, json!({"type": "object", "required": ["program_id"], "properties": {"program_id": {"type": "string"}, "seeds": {"type": "array", "items": {"type": "string"}}, "hops": {"type": "integer", "minimum": 1, "maximum": 2}, "direction": {"type": "string", "enum": ["out", "in", "both"]}, "edge_kinds": {"type": "array", "items": {"type": "string"}}, "limit_nodes": {"type": "integer", "minimum": 1, "maximum": 128}, "limit_edges": {"type": "integer", "minimum": 1, "maximum": 256}, "as_of_unix": {"type": "integer"}}})),
+        tool_spec("mcp_batch", "Execute up to 8 read-only core MCP tool calls in a single request (strict read-only allowlist; rejects mutating, steering, or nested batch calls fail-closed).", true, json!({"type": "object", "required": ["calls"], "properties": {"calls": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}}}}}})),
     ];
     if matches!(profile, McpProfile::Full) {
         tools.extend([
             tool_spec("scope_sync", "Synchronize configured local/public scope feeds and emit cryptographic diffs.", false, json!({"type": "object", "properties": {"offline_only": {"type": "boolean"}}})),
-            tool_spec("chaos_sync", "Synchronize Chaos public dataset index/deltas with zip-bomb safety guards.", false, json!({"type": "object", "properties": {"dry_run": {"type": "boolean"}}})),
+            tool_spec("chaos_sync", "Synchronize Chaos public dataset index/deltas with zip-bomb safety guards (supports optional workspace-confined offline `fixture` JSON path, `program_id`, and `limit`).", false, json!({"type": "object", "properties": {"dry_run": {"type": "boolean"}, "fixture": {"type": "string"}, "program_id": {"type": "string"}, "limit": {"type": "integer"}}})),
             tool_spec("export_policy", "Compile caplock.toml and L.A.Z.A.R.U.S. allow.txt for an authorized program.", false, json!({"type": "object", "required": ["program_id", "out_dir"], "properties": {"program_id": {"type": "string"}, "out_dir": {"type": "string"}}})),
             tool_spec("prepare_cvd_draft", "Package a corroborated finding via bounty-report-studio (halts strictly at pending_human_review; ZERO auto-submit).", false, json!({"type": "object", "required": ["finding_key", "out_dir"], "properties": {"finding_key": {"type": "string"}, "out_dir": {"type": "string"}}})),
             tool_spec("steer_program", "Apply a typed per-bounty SteeringAction gated by BehavioralGatekeeper, FIDES McpFileWrite, atomic steering-state persistence, and SQLite audit_log (ZERO auto-submit).", false, json!({"type": "object", "required": ["action"], "properties": {"action": {"oneOf": [{"type": "string"}, {"type": "object"}]}, "program_id": {"type": "string"}, "reason": {"type": "string"}}})),
@@ -1282,7 +1578,27 @@ fn tool_definitions(profile: McpProfile) -> Vec<Value> {
     tools
 }
 
-fn tool_spec(name: &str, description: &str, read_only: bool, input_schema: Value) -> Value {
+fn tool_spec(name: &str, description: &str, read_only: bool, mut input_schema: Value) -> Value {
+    if let Some(props) = input_schema
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+    {
+        props.entry("format".to_owned()).or_insert_with(|| {
+            json!({
+                "type": "string",
+                "enum": ["json", "compact"],
+                "description": "Output format: standard `json` (default) or token-efficient LEANE `compact`."
+            })
+        });
+        props.entry("max_tokens".to_owned()).or_insert_with(|| {
+            json!({
+                "type": "integer",
+                "minimum": MIN_MCP_MAX_TOKENS,
+                "description": "Optional deterministic UTF-8 bytes/4 token budget applying 3-tier shrinking (errors are never truncated)."
+            })
+        });
+    }
     json!({
         "name": name,
         "description": description,
@@ -1292,6 +1608,799 @@ fn tool_spec(name: &str, description: &str, read_only: bool, input_schema: Value
             "destructiveHint": false
         }
     })
+}
+
+/// Deterministic UTF-8 `bytes / 4` token estimator (`#400`, `#409`).
+#[must_use]
+pub fn estimate_mcp_tokens(text: &str) -> usize {
+    text.len().div_ceil(4)
+}
+
+fn extract_envelope_controls(args: &Value) -> Result<(Value, McpOutputFormat, Option<usize>)> {
+    let mut format = McpOutputFormat::Json;
+    let mut max_tokens: Option<usize> = None;
+    let mut clean = args.clone();
+    if let Some(obj) = clean.as_object_mut() {
+        if let Some(raw_fmt) = obj.remove("format") {
+            match raw_fmt {
+                Value::Null => {}
+                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "json" => format = McpOutputFormat::Json,
+                    "compact" => format = McpOutputFormat::Compact,
+                    other => {
+                        bail!("invalid `format` `{other}` (expected \"json\" or \"compact\")");
+                    }
+                },
+                _ => bail!("`format` must be a string (\"json\" or \"compact\")"),
+            }
+        }
+        if let Some(raw_budget) = obj.remove("max_tokens") {
+            match raw_budget {
+                Value::Null => {}
+                Value::Number(n) => {
+                    let Some(v) = n.as_u64() else {
+                        bail!("`max_tokens` must be a positive integer >= {MIN_MCP_MAX_TOKENS}");
+                    };
+                    if v < (MIN_MCP_MAX_TOKENS as u64) {
+                        bail!("`max_tokens` ({v}) must be >= {MIN_MCP_MAX_TOKENS}");
+                    }
+                    max_tokens = Some(usize::try_from(v).unwrap_or(usize::MAX));
+                }
+                _ => bail!("`max_tokens` must be an integer >= {MIN_MCP_MAX_TOKENS}"),
+            }
+        }
+    }
+    Ok((clean, format, max_tokens))
+}
+
+fn compact_inline(raw: &str, max_chars: usize) -> String {
+    let safe = sanitize_ansi_cwe150(raw);
+    let mut out = String::with_capacity(safe.len().min(max_chars));
+    let mut prev_space = false;
+    for ch in safe.chars() {
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn push_not_shown_and_budget_leane(lines: &mut Vec<String>, val: &Value) {
+    if let Some(ns) = val.get("not_shown").and_then(Value::as_object) {
+        let parts: Vec<String> = ns
+            .iter()
+            .filter_map(|(k, v)| {
+                let n = v.as_u64().unwrap_or(0);
+                if n > 0 {
+                    Some(format!("{k}={n}"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !parts.is_empty() {
+            lines.push(format!("not_shown: {}", parts.join(" ")));
+        }
+    }
+    if let Some(tb) = val.get("_token_budget").and_then(Value::as_object) {
+        let tier = tb.get("tier").and_then(Value::as_str).unwrap_or("bounded");
+        let max_t = tb.get("max_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let dropped = tb.get("items_dropped").and_then(Value::as_u64).unwrap_or(0);
+        lines.push(format!("budget: tier={tier} max={max_t} dropped={dropped}"));
+    }
+}
+
+/// Renders an MCP tool JSON result into compact 1-space-indented **LEANE** wire blocks with
+/// `in <prefix>/` factoring and honest `no "<query>" : <reason>` empty-result abstentions (`#400`, `#409`).
+#[must_use]
+pub fn render_leane_compact(tool_name: &str, value: &Value, query_hint: Option<&str>) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let label = query_hint
+        .map(|s| compact_inline(s, 48))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| tool_name.to_owned());
+
+    match tool_name {
+        "state_search" => {
+            let hits = value.get("hits").and_then(Value::as_array);
+            if hits.is_none_or(Vec::is_empty) {
+                lines.push(format!("no \"{label}\" : 0 matching entities"));
+                push_not_shown_and_budget_leane(&mut lines, value);
+                return lines.join("\n");
+            }
+            let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if let Some(arr) = hits {
+                for h in arr {
+                    let pid = h
+                        .get("program_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("global")
+                        .to_owned();
+                    let kind = h.get("entity_kind").and_then(Value::as_str).unwrap_or("?");
+                    let id = compact_inline(
+                        h.get("entity_id").and_then(Value::as_str).unwrap_or("-"),
+                        28,
+                    );
+                    let score = h.get("bm25_score").and_then(Value::as_f64).unwrap_or(0.0);
+                    let title =
+                        compact_inline(h.get("title").and_then(Value::as_str).unwrap_or(""), 48);
+                    let snip =
+                        compact_inline(h.get("snippet").and_then(Value::as_str).unwrap_or(""), 64);
+                    groups
+                        .entry(pid)
+                        .or_default()
+                        .push(format!(" {kind} {id} {score:.2} {title} | {snip}"));
+                }
+            }
+            for (pid, items) in groups {
+                lines.push(format!("in {pid}/"));
+                lines.extend(items);
+            }
+            push_not_shown_and_budget_leane(&mut lines, value);
+            return lines.join("\n");
+        }
+        "findings_list" => {
+            let findings = value.get("findings").and_then(Value::as_array);
+            if findings.is_none_or(Vec::is_empty) {
+                lines.push(format!("no \"{label}\" : 0 findings"));
+                push_not_shown_and_budget_leane(&mut lines, value);
+                return lines.join("\n");
+            }
+            let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if let Some(arr) = findings {
+                for f in arr {
+                    let pid = f
+                        .get("program_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    let sev = f.get("severity").and_then(Value::as_str).unwrap_or("?");
+                    let st = f.get("status").and_then(Value::as_str).unwrap_or("?");
+                    let key = compact_inline(
+                        f.get("finding_key").and_then(Value::as_str).unwrap_or("-"),
+                        20,
+                    );
+                    let cwe = f.get("cwe_id").and_then(Value::as_str).unwrap_or("-");
+                    let url = compact_inline(
+                        f.get("target_url").and_then(Value::as_str).unwrap_or("-"),
+                        64,
+                    );
+                    let title =
+                        compact_inline(f.get("title").and_then(Value::as_str).unwrap_or(""), 44);
+                    groups
+                        .entry(pid)
+                        .or_default()
+                        .push(format!(" {sev} {st} {key} {cwe} {url} {title}"));
+                }
+            }
+            for (pid, items) in groups {
+                lines.push(format!("in {pid}/"));
+                lines.extend(items);
+            }
+            push_not_shown_and_budget_leane(&mut lines, value);
+            return lines.join("\n");
+        }
+        "rank_targets" => {
+            let rankings = value.get("rankings").and_then(Value::as_array);
+            if rankings.is_none_or(Vec::is_empty) {
+                lines.push(format!("no \"{label}\" : 0 ranked targets"));
+                push_not_shown_and_budget_leane(&mut lines, value);
+                return lines.join("\n");
+            }
+            let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if let Some(arr) = rankings {
+                for r in arr {
+                    let entry = r.get("entry").unwrap_or(r);
+                    let pid = entry
+                        .get("program_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    let asset = compact_inline(
+                        entry.get("asset_id").and_then(Value::as_str).unwrap_or("-"),
+                        56,
+                    );
+                    let ev = entry
+                        .get("breakdown")
+                        .and_then(|b| b.get("ev_per_pod_sec"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let wh = entry
+                        .get("whittle_urgency")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(1.0);
+                    let rar = r
+                        .get("rarity")
+                        .and_then(|x| x.get("rarity_multiplier"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(1.0);
+                    let vos = r
+                        .get("value_per_step_usd")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let coll = r
+                        .get("collision_verdict")
+                        .and_then(Value::as_str)
+                        .unwrap_or("clear");
+                    groups.entry(pid).or_default().push(format!(
+                        " {asset} ev={ev:.2} w={wh:.2}x r={rar:.2}x vos={vos:.0} {coll}"
+                    ));
+                }
+            }
+            for (pid, items) in groups {
+                lines.push(format!("in {pid}/"));
+                lines.extend(items);
+            }
+            push_not_shown_and_budget_leane(&mut lines, value);
+            return lines.join("\n");
+        }
+        "hypotheses_list" => {
+            let hyps = value.get("hypotheses").and_then(Value::as_array);
+            if hyps.is_none_or(Vec::is_empty) {
+                lines.push(format!("no \"{label}\" : 0 hypotheses"));
+                push_not_shown_and_budget_leane(&mut lines, value);
+                return lines.join("\n");
+            }
+            let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if let Some(arr) = hyps {
+                for h in arr {
+                    let pid = h
+                        .get("program_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    let id = compact_inline(h.get("id").and_then(Value::as_str).unwrap_or("-"), 20);
+                    let state = h.get("state").and_then(Value::as_str).unwrap_or("?");
+                    let cls = h.get("vuln_class").and_then(Value::as_str).unwrap_or("-");
+                    let target =
+                        compact_inline(h.get("target").and_then(Value::as_str).unwrap_or("-"), 56);
+                    groups
+                        .entry(pid)
+                        .or_default()
+                        .push(format!(" {id} {state} {cls} {target}"));
+                }
+            }
+            for (pid, items) in groups {
+                lines.push(format!("in {pid}/"));
+                lines.extend(items);
+            }
+            push_not_shown_and_budget_leane(&mut lines, value);
+            return lines.join("\n");
+        }
+        "alerts_list" => {
+            let alerts = value.get("alerts").and_then(Value::as_array);
+            if alerts.is_none_or(Vec::is_empty) {
+                lines.push(format!("no \"{label}\" : 0 active alerts"));
+                push_not_shown_and_budget_leane(&mut lines, value);
+                return lines.join("\n");
+            }
+            let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if let Some(arr) = alerts {
+                for a in arr {
+                    let pid = a
+                        .get("program_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("system")
+                        .to_owned();
+                    let sev = a.get("severity").and_then(Value::as_str).unwrap_or("info");
+                    let title =
+                        compact_inline(a.get("title").and_then(Value::as_str).unwrap_or(""), 64);
+                    groups
+                        .entry(pid)
+                        .or_default()
+                        .push(format!(" {sev} {title}"));
+                }
+            }
+            for (pid, items) in groups {
+                lines.push(format!("in {pid}/"));
+                lines.extend(items);
+            }
+            push_not_shown_and_budget_leane(&mut lines, value);
+            return lines.join("\n");
+        }
+        "scope_list" => {
+            let progs = value.get("programs").and_then(Value::as_array);
+            if progs.is_none_or(Vec::is_empty) {
+                lines.push(format!("no \"{label}\" : 0 programs"));
+                push_not_shown_and_budget_leane(&mut lines, value);
+                return lines.join("\n");
+            }
+            let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if let Some(arr) = progs {
+                for p in arr {
+                    let pid = p.get("program_id").and_then(Value::as_str).unwrap_or("-");
+                    let (plat, slug) = pid.split_once(':').unwrap_or(("other", pid));
+                    let bounty = if p
+                        .get("offers_bounty")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        "bounty"
+                    } else {
+                        "vdp"
+                    };
+                    let inc = p
+                        .get("includes")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    let exc = p
+                        .get("excludes")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    groups
+                        .entry(plat.to_owned())
+                        .or_default()
+                        .push(format!(" {slug} {bounty} inc={inc} exc={exc}"));
+                }
+            }
+            for (plat, items) in groups {
+                lines.push(format!("in {plat}/"));
+                lines.extend(items);
+            }
+            push_not_shown_and_budget_leane(&mut lines, value);
+            return lines.join("\n");
+        }
+        "chain_ego" => {
+            let nodes = value.get("nodes").and_then(Value::as_array);
+            let edges = value.get("edges").and_then(Value::as_array);
+            let pid = value
+                .get("program_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&label);
+            if nodes.is_none_or(Vec::is_empty) {
+                let dang = value
+                    .get("not_shown")
+                    .and_then(|ns| ns.get("dangling_nodes"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let reason = if dang > 0 {
+                    format!("0 graph nodes (dangling_seeds={dang})")
+                } else {
+                    "0 graph nodes".to_owned()
+                };
+                lines.push(format!("no \"{pid}\" : {reason}"));
+                push_not_shown_and_budget_leane(&mut lines, value);
+                return lines.join("\n");
+            }
+            let hops = value.get("hops").and_then(Value::as_u64).unwrap_or(1);
+            let tot_n = value
+                .get("total_program_nodes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tot_e = value
+                .get("total_program_edges")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            lines.push(format!(
+                "in {pid}/ hops={hops} nodes={}/{tot_n} edges={}/{tot_e}",
+                nodes.map_or(0, Vec::len),
+                edges.map_or(0, Vec::len)
+            ));
+            if let Some(arr) = nodes {
+                for n in arr {
+                    let nid =
+                        compact_inline(n.get("node_id").and_then(Value::as_str).unwrap_or("-"), 20);
+                    let kind = n.get("kind").and_then(Value::as_str).unwrap_or("?");
+                    let risk = n
+                        .get("marginal_risk")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let key = compact_inline(
+                        n.get("canonical_key").and_then(Value::as_str).unwrap_or(""),
+                        44,
+                    );
+                    let mut flags = String::new();
+                    if n.get("is_seed").and_then(Value::as_bool).unwrap_or(false) {
+                        flags.push_str(" seed");
+                    }
+                    if n.get("is_choke_point")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        flags.push_str(" choke");
+                    }
+                    if n.get("is_sink").and_then(Value::as_bool).unwrap_or(false) {
+                        flags.push_str(" sink");
+                    }
+                    lines.push(format!(" node {nid} {kind} p={risk:.2}{flags} {key}"));
+                }
+            }
+            if let Some(arr) = edges {
+                for e in arr {
+                    let src = compact_inline(
+                        e.get("source_id").and_then(Value::as_str).unwrap_or("-"),
+                        16,
+                    );
+                    let dst = compact_inline(
+                        e.get("target_id").and_then(Value::as_str).unwrap_or("-"),
+                        16,
+                    );
+                    let kind = e.get("kind").and_then(Value::as_str).unwrap_or("REL");
+                    let p = e.get("probability").and_then(Value::as_f64).unwrap_or(0.0);
+                    lines.push(format!(" edge {src}->{dst} {kind} p={p:.2}"));
+                }
+            }
+            push_not_shown_and_budget_leane(&mut lines, value);
+            return lines.join("\n");
+        }
+        _ => {}
+    }
+
+    // Generic 1-space-indented LEANE fallback for any remaining tool payload.
+    render_generic_leane(tool_name, value, &mut lines);
+    if lines.is_empty() {
+        format!("no \"{label}\" : empty")
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn render_generic_leane(name: &str, value: &Value, lines: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if map.is_empty() {
+                lines.push(format!("no \"{name}\" : empty"));
+                return;
+            }
+            lines.push(format!("in {name}/"));
+            for (k, v) in map {
+                match v {
+                    Value::Null => {}
+                    Value::Bool(b) => lines.push(format!(" {k}: {b}")),
+                    Value::Number(n) => lines.push(format!(" {k}: {n}")),
+                    Value::String(s) => {
+                        lines.push(format!(" {k}: {}", compact_inline(s, 80)));
+                    }
+                    Value::Array(arr) => {
+                        lines.push(format!(" {k}[{}]:", arr.len()));
+                        for item in arr.iter().take(24) {
+                            let brief = compact_value_one_line(item, 96);
+                            lines.push(format!("  {brief}"));
+                        }
+                        if arr.len() > 24 {
+                            lines.push(format!("  ... +{} more", arr.len() - 24));
+                        }
+                    }
+                    Value::Object(sub) => {
+                        let brief = compact_value_one_line(&Value::Object(sub.clone()), 96);
+                        lines.push(format!(" {k}: {brief}"));
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                lines.push(format!("no \"{name}\" : 0 items"));
+                return;
+            }
+            lines.push(format!("in {name}/"));
+            for item in arr {
+                lines.push(format!(" {}", compact_value_one_line(item, 96)));
+            }
+        }
+        other => {
+            lines.push(format!("{name}: {}", compact_value_one_line(other, 96)));
+        }
+    }
+}
+
+fn compact_value_one_line(v: &Value, max_chars: usize) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut parts = Vec::new();
+            for (k, val) in map {
+                match val {
+                    Value::String(s) => parts.push(format!("{k}={}", compact_inline(s, 32))),
+                    Value::Number(n) => parts.push(format!("{k}={n}")),
+                    Value::Bool(b) => parts.push(format!("{k}={b}")),
+                    Value::Array(a) => parts.push(format!("{k}[{}]", a.len())),
+                    _ => {}
+                }
+                if parts.len() >= 5 {
+                    break;
+                }
+            }
+            compact_inline(&parts.join(" "), max_chars)
+        }
+        Value::String(s) => compact_inline(s, max_chars),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_owned(),
+        Value::Array(arr) => format!("[{} items]", arr.len()),
+    }
+}
+
+fn render_for_format(
+    tool_name: &str,
+    val: &Value,
+    format: McpOutputFormat,
+    compact_json: bool,
+    query_hint: Option<&str>,
+) -> String {
+    match format {
+        McpOutputFormat::Compact => render_leane_compact(tool_name, val, query_hint),
+        McpOutputFormat::Json => {
+            if compact_json {
+                serde_json::to_string(val).unwrap_or_else(|_| "{}".into())
+            } else {
+                serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".into())
+            }
+        }
+    }
+}
+
+/// Applies deterministic 3-tier `max_tokens` (`bytes / 4`) budgeting to successful MCP tool results:
+/// - **Tier 1 (`exact`)**: unchanged payload when `max_tokens` is `None` or output already fits.
+/// - **Tier 2 (`shrunk_lists`)**: deterministically truncates largest array fields from the tail
+///   while preserving top-ranked items, attaching `_token_budget` and `not_shown`.
+/// - **Tier 3 (`bounded_summary`)**: emits a compact scalar + count summary carrying `_token_budget`
+///   and `not_shown` when even Tier 2 cannot fit inside a tight budget.
+///
+/// Error payloads never pass through this function (`#409`).
+#[must_use]
+pub fn apply_token_budget(
+    tool_name: &str,
+    structured: Value,
+    format: McpOutputFormat,
+    max_tokens: Option<usize>,
+    query_hint: Option<&str>,
+) -> (Value, String) {
+    // Tier 1: exact output.
+    let initial_text = render_for_format(tool_name, &structured, format, false, query_hint);
+    let Some(budget) = max_tokens else {
+        return (structured, initial_text);
+    };
+    if estimate_mcp_tokens(&initial_text) <= budget {
+        return (structured, initial_text);
+    }
+    // For Json format, try compact JSON before dropping any data.
+    if matches!(format, McpOutputFormat::Json) {
+        let compact_text = render_for_format(tool_name, &structured, format, true, query_hint);
+        if estimate_mcp_tokens(&compact_text) <= budget {
+            return (structured, compact_text);
+        }
+    }
+
+    // Tier 2: shrink array fields cleanly & attach `_token_budget` + `not_shown`.
+    if let Some(orig_obj) = structured.as_object() {
+        let array_keys: Vec<(String, usize)> = orig_obj
+            .iter()
+            .filter_map(|(k, v)| {
+                v.as_array()
+                    .filter(|a| !a.is_empty())
+                    .map(|a| (k.clone(), a.len()))
+            })
+            .collect();
+
+        if !array_keys.is_empty() {
+            let max_arr_len = array_keys.iter().map(|(_, n)| *n).max().unwrap_or(0);
+            let build_tier2 = |keep_cap: usize| -> (Value, usize) {
+                let mut obj = orig_obj.clone();
+                let mut dropped_map = obj
+                    .get("not_shown")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut total_dropped = 0_usize;
+                for (k, orig_len) in &array_keys {
+                    if let Some(arr) = obj.get_mut(k).and_then(Value::as_array_mut) {
+                        if *orig_len > keep_cap {
+                            let dropped = orig_len.saturating_sub(keep_cap);
+                            arr.truncate(keep_cap);
+                            total_dropped = total_dropped.saturating_add(dropped);
+                            let prev = dropped_map.get(k).and_then(Value::as_u64).unwrap_or(0);
+                            dropped_map
+                                .insert(k.clone(), json!(prev.saturating_add(dropped as u64)));
+                        }
+                    }
+                }
+                obj.insert("not_shown".to_owned(), Value::Object(dropped_map));
+                obj.insert(
+                    "_token_budget".to_owned(),
+                    json!({
+                        "max_tokens": budget,
+                        "tier": "shrunk_lists",
+                        "items_dropped": total_dropped,
+                    }),
+                );
+                (Value::Object(obj), total_dropped)
+            };
+
+            // Fixed-point helper computing exact zero-drift `_token_budget.estimated_tokens`
+            // against the final serialized wire string (`#424 P2`, `#430 #3`).
+            let finalize_tier2 = |mut cand_val: Value| -> Option<(Value, String)> {
+                for _ in 0..4 {
+                    let text = render_for_format(tool_name, &cand_val, format, true, query_hint);
+                    let actual = estimate_mcp_tokens(&text);
+                    let recorded = cand_val
+                        .get("_token_budget")
+                        .and_then(|tb| tb.get("estimated_tokens"))
+                        .and_then(Value::as_u64);
+                    if recorded == Some(actual as u64) {
+                        return (actual <= budget).then_some((cand_val, text));
+                    }
+                    if let Some(tb) = cand_val
+                        .get_mut("_token_budget")
+                        .and_then(Value::as_object_mut)
+                    {
+                        tb.insert("estimated_tokens".to_owned(), json!(actual));
+                    } else {
+                        return (actual <= budget).then_some((cand_val, text));
+                    }
+                }
+                let text = render_for_format(tool_name, &cand_val, format, true, query_hint);
+                let actual = estimate_mcp_tokens(&text);
+                (actual <= budget).then_some((cand_val, text))
+            };
+
+            // Binary-search largest `keep_cap` in `0..max_arr_len` whose rendered text <= `budget`.
+            let mut lo = 0_usize;
+            let mut hi = max_arr_len.saturating_sub(1);
+            let mut best: Option<(Value, String)> = None;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let (mut cand_val, dropped) = build_tier2(mid);
+                if let Some(tb) = cand_val
+                    .get_mut("_token_budget")
+                    .and_then(Value::as_object_mut)
+                {
+                    tb.insert("items_dropped".to_owned(), json!(dropped));
+                }
+                if let Some((final_val, final_text)) = finalize_tier2(cand_val) {
+                    best = Some((final_val, final_text));
+                    if mid == max_arr_len.saturating_sub(1) {
+                        break;
+                    }
+                    lo = mid.saturating_add(1);
+                } else {
+                    if mid == 0 {
+                        break;
+                    }
+                    hi = mid.saturating_sub(1);
+                }
+            }
+            if let Some(hit) = best {
+                return hit;
+            }
+        }
+    } else if let Some(orig_arr) = structured.as_array() {
+        let orig_len = orig_arr.len();
+        let mut lo = 0_usize;
+        let mut hi = orig_len.saturating_sub(1);
+        let mut best: Option<(Value, String)> = None;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let dropped = orig_len.saturating_sub(mid);
+            let mut cand_val = json!({
+                "items": &orig_arr[..mid],
+                "not_shown": { "items": dropped },
+                "_token_budget": {
+                    "max_tokens": budget,
+                    "tier": "shrunk_lists",
+                    "items_dropped": dropped,
+                }
+            });
+            let mut accepted: Option<(Value, String)> = None;
+            for _ in 0..4 {
+                let text = render_for_format(tool_name, &cand_val, format, true, query_hint);
+                let actual = estimate_mcp_tokens(&text);
+                let recorded = cand_val
+                    .get("_token_budget")
+                    .and_then(|tb| tb.get("estimated_tokens"))
+                    .and_then(Value::as_u64);
+                if recorded == Some(actual as u64) {
+                    if actual <= budget {
+                        accepted = Some((cand_val, text));
+                    }
+                    break;
+                }
+                if let Some(tb) = cand_val
+                    .get_mut("_token_budget")
+                    .and_then(Value::as_object_mut)
+                {
+                    tb.insert("estimated_tokens".to_owned(), json!(actual));
+                }
+            }
+            if let Some(hit) = accepted {
+                best = Some(hit);
+                if mid == orig_len.saturating_sub(1) {
+                    break;
+                }
+                lo = mid.saturating_add(1);
+            } else {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid.saturating_sub(1);
+            }
+        }
+        if let Some(hit) = best {
+            return hit;
+        }
+    }
+
+    // Tier 3: bounded summary preserving scalar KPIs, array counts, `not_shown`, & `_token_budget`.
+    let mut summary = serde_json::Map::new();
+    let mut dropped_map = serde_json::Map::new();
+    let mut total_dropped = 0_usize;
+    match &structured {
+        Value::Object(map) => {
+            for (k, v) in map {
+                match v {
+                    Value::Array(arr) => {
+                        summary.insert(format!("{k}_count"), json!(arr.len()));
+                        if !arr.is_empty() {
+                            dropped_map.insert(k.clone(), json!(arr.len()));
+                            total_dropped = total_dropped.saturating_add(arr.len());
+                        }
+                    }
+                    Value::Bool(_) | Value::Number(_) => {
+                        if summary.len() < 8 {
+                            summary.insert(k.clone(), v.clone());
+                        }
+                    }
+                    Value::String(s) => {
+                        if summary.len() < 8 {
+                            summary.insert(k.clone(), json!(compact_inline(s, 40)));
+                        }
+                    }
+                    Value::Object(_) => {
+                        dropped_map.insert(k.clone(), json!(1));
+                        total_dropped = total_dropped.saturating_add(1);
+                    }
+                    Value::Null => {}
+                }
+            }
+        }
+        Value::Array(arr) => {
+            summary.insert("items_count".to_owned(), json!(arr.len()));
+            dropped_map.insert("items".to_owned(), json!(arr.len()));
+            total_dropped = arr.len();
+        }
+        other => {
+            summary.insert("value".to_owned(), json!(compact_value_one_line(other, 64)));
+        }
+    }
+    summary.insert("not_shown".to_owned(), Value::Object(dropped_map.clone()));
+    summary.insert(
+        "_token_budget".to_owned(),
+        json!({
+            "max_tokens": budget,
+            "tier": "bounded_summary",
+            "items_dropped": total_dropped,
+        }),
+    );
+    let summary_val = Value::Object(summary);
+    let text = render_for_format(tool_name, &summary_val, format, true, query_hint);
+    if estimate_mcp_tokens(&text) <= budget {
+        return (summary_val, text);
+    }
+
+    // Minimal guaranteed-fit Tier 3 fallback (`<= 128 B` / `<= 32` tokens even at `MIN_MCP_MAX_TOKENS`,
+    // `#424 P2`, `#430 #3`): omits redundant keys so compact JSON & compact LEANE both fit strictly.
+    let minimal = json!({
+        "not_shown": { "items": total_dropped },
+        "_token_budget": {
+            "max_tokens": budget,
+            "tier": "bounded_summary",
+            "items_dropped": total_dropped,
+        }
+    });
+    let mut minimal_text = render_for_format(tool_name, &minimal, format, true, query_hint);
+    if estimate_mcp_tokens(&minimal_text) > budget {
+        // Hard-bounded single-line fallback for compact LEANE on very long tool names.
+        minimal_text = format!("bounded_summary: dropped={total_dropped} max_tokens={budget}");
+    }
+    (minimal, minimal_text)
 }
 
 #[cfg(test)]
@@ -1412,8 +2521,8 @@ mod tests {
             .await
             .expect("list");
         let core_tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(core_tools.len(), 19);
-        assert_eq!(CORE_MCP_TOOLS.len(), 19);
+        assert_eq!(core_tools.len(), 22);
+        assert_eq!(CORE_MCP_TOOLS.len(), 22);
         for t in core_tools {
             let t_name = t["name"].as_str().unwrap();
             assert!(CORE_MCP_TOOLS.contains(&t_name));
@@ -1468,8 +2577,8 @@ mod tests {
             .await
             .expect("full list");
         let full_tools = full_list["result"]["tools"].as_array().unwrap();
-        assert_eq!(full_tools.len(), 24);
-        assert_eq!(FULL_MCP_TOOLS.len(), 24);
+        assert_eq!(full_tools.len(), 27);
+        assert_eq!(FULL_MCP_TOOLS.len(), 27);
         for t in full_tools {
             let t_name = t["name"].as_str().unwrap();
             assert!(FULL_MCP_TOOLS.contains(&t_name));
@@ -2072,11 +3181,8 @@ mod tests {
             "a".repeat(MAX_MCP_HEADER_LINE_BYTES + 16)
         )
         .into_bytes();
-        let oversized_len = format!(
-            "Content-Length: {}\r\n\r\n{{}}",
-            MAX_MCP_FRAME_BYTES + 1
-        )
-        .into_bytes();
+        let oversized_len =
+            format!("Content-Length: {}\r\n\r\n{{}}", MAX_MCP_FRAME_BYTES + 1).into_bytes();
         let oversized_ndjson = {
             let mut v = vec![b'{'; MAX_MCP_FRAME_BYTES + 16];
             v.push(b'\n');
@@ -2257,9 +3363,11 @@ mod tests {
 
         // Missing tool name -> -32602; unknown JSON-RPC method -> -32601.
         assert_eq!(
-            srv.handle_message(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {}}))
-                .await
-                .unwrap()["error"]["code"],
+            srv.handle_message(
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {}})
+            )
+            .await
+            .unwrap()["error"]["code"],
             -32602
         );
         assert_eq!(
@@ -2281,7 +3389,9 @@ mod tests {
             .unwrap();
         assert_eq!(sc_false["result"]["isError"], false);
         assert!(sc_false["result"]["structuredContent"]["brier_score"].is_number());
-        assert!(sc_false["result"]["structuredContent"].get("fdr_certificate").is_none());
+        assert!(sc_false["result"]["structuredContent"]
+            .get("fdr_certificate")
+            .is_none());
 
         let sc_fdr = srv
             .handle_message(json!({
@@ -2326,24 +3436,48 @@ mod tests {
         for (tool, args) in [
             ("doctor", json!({})),
             ("scope_list", json!({})),
-            ("scope_eval", json!({"target": "http://api.mcp-demo.example/v1", "action": "passive"})),
-            ("scope_eval", json!({"target": "https://api.mcp-demo.example/v1", "action": "active_safe"})),
-            ("scope_eval", json!({"target": "1.2.3.4", "action": "authorized_auth_diff"})),
-            ("scope_eval", json!({"target": "api.mcp-demo.example", "action": "whitebox_repo"})),
+            (
+                "scope_eval",
+                json!({"target": "http://api.mcp-demo.example/v1", "action": "passive"}),
+            ),
+            (
+                "scope_eval",
+                json!({"target": "https://api.mcp-demo.example/v1", "action": "active_safe"}),
+            ),
+            (
+                "scope_eval",
+                json!({"target": "1.2.3.4", "action": "authorized_auth_diff"}),
+            ),
+            (
+                "scope_eval",
+                json!({"target": "api.mcp-demo.example", "action": "whitebox_repo"}),
+            ),
             ("chaos_status", json!({})),
             ("rank_targets", json!({"limit": 10})),
             ("hypotheses_list", json!({"program_id": pid, "limit": 10})),
-            ("findings_list", json!({"program_id": pid, "limit": 10, "oam": true})),
+            (
+                "findings_list",
+                json!({"program_id": pid, "limit": 10, "oam": true}),
+            ),
             ("sync_status", json!({})),
-            ("alerts_list", json!({"severity": "warn", "program_id": "   "})),
+            (
+                "alerts_list",
+                json!({"severity": "warn", "program_id": "   "}),
+            ),
             ("alerts_list", json!({"severity": "info"})),
             ("competition_race", json!({"program_id": pid})),
             ("posture_drift", json!({"program_id": ""})),
-            ("blast_radius_scan", json!({"program_id": pid, "finding_class": "CWE-639", "facets": []})),
+            (
+                "blast_radius_scan",
+                json!({"program_id": pid, "finding_class": "CWE-639", "facets": []}),
+            ),
             ("policy_matrix_audit", json!({"program_id": pid})),
             ("chain_shapley_cluster", json!({"program_id": pid})),
             ("scope_sync", json!({"offline_only": true})),
-            ("export_policy", json!({"program_id": pid, "out_dir": "pol-out"})),
+            (
+                "export_policy",
+                json!({"program_id": pid, "out_dir": "pol-out"}),
+            ),
         ] {
             let r = srv
                 .handle_message(json!({
@@ -2364,20 +3498,32 @@ mod tests {
             .collect();
         for (tool, args) in [
             ("scope_eval", json!({})),
-            ("scope_eval", json!({"target": "api.mcp-demo.example", "action": "bogus"})),
+            (
+                "scope_eval",
+                json!({"target": "api.mcp-demo.example", "action": "bogus"}),
+            ),
             ("verify_evidence", json!({})),
             ("alerts_list", json!({"program_id": 123})),
             ("footprint_batch", json!({"inputs": oversized_inputs})),
             ("collision_check", json!({})),
-            ("collision_check", json!({"kind": "finding_key", "finding_key": "missing"})),
+            (
+                "collision_check",
+                json!({"kind": "finding_key", "finding_key": "missing"}),
+            ),
             ("collision_check", json!({"finding_key": "   "})),
             ("collision_check", json!({"hypothesis_id": "h1"})),
             ("competition_race", json!({"program_id": 42})),
             ("blast_radius_scan", json!({"facets": oversized_vec})),
             ("export_policy", json!({"program_id": pid})),
-            ("prepare_cvd_draft", json!({"finding_key": "missing_fk", "out_dir": "cvd-out"})),
+            (
+                "prepare_cvd_draft",
+                json!({"finding_key": "missing_fk", "out_dir": "cvd-out"}),
+            ),
             ("prepare_cvd_draft", json!({"finding_key": "missing_fk"})),
-            ("steer_program", json!({"reason": 123, "action": "pause_program"})),
+            (
+                "steer_program",
+                json!({"reason": 123, "action": "pause_program"}),
+            ),
             ("steer_program", json!({"action": 123})),
             ("steer_program", json!({})),
         ] {
@@ -2390,11 +3536,17 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            assert_eq!(r["result"]["isError"], true, "tool `{tool}` should error: {r}");
+            assert_eq!(
+                r["result"]["isError"], true,
+                "tool `{tool}` should error: {r}"
+            );
         }
 
         // Direct fallback arm in dispatch_tool.
-        assert!(srv.dispatch_tool("nonexistent_internal", &json!({})).await.is_err());
+        assert!(srv
+            .dispatch_tool("nonexistent_internal", &json!({}))
+            .await
+            .is_err());
 
         daemon.graceful_shutdown().await.expect("shutdown");
     }
@@ -2533,7 +3685,11 @@ mod tests {
         assert!(!bad_txt.contains(&synth_aws));
 
         // 4. Invalid UTF-8 file also returns static parse error.
-        std::fs::write(workspace.path().join("bad-utf8.json"), [0xff_u8, 0xfe, 0x80]).unwrap();
+        std::fs::write(
+            workspace.path().join("bad-utf8.json"),
+            [0xff_u8, 0xfe, 0x80],
+        )
+        .unwrap();
         let bad_utf8_resp = srv
             .handle_message(json!({
                 "jsonrpc": "2.0",
@@ -2545,7 +3701,9 @@ mod tests {
             .unwrap();
         assert_eq!(bad_utf8_resp["result"]["isError"], true);
         assert_eq!(
-            bad_utf8_resp["result"]["content"][0]["text"].as_str().unwrap(),
+            bad_utf8_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
             "error: invalid EvidenceBundleV1 JSON payload"
         );
 
@@ -2573,7 +3731,12 @@ mod tests {
         // 6. Valid sealed bundle outside `data_dir` verifies cleanly (with & without pinned pubkey).
         let now = now_unix_secs();
         let finding = Finding {
-            finding_key: compute_finding_key("hackerone:mcp-demo", "https://api.mcp-demo.example/v1", "r1", "m1"),
+            finding_key: compute_finding_key(
+                "hackerone:mcp-demo",
+                "https://api.mcp-demo.example/v1",
+                "r1",
+                "m1",
+            ),
             program_id: "hackerone:mcp-demo".into(),
             platform: Platform::HackerOne,
             target_url: "https://api.mcp-demo.example/v1".into(),
@@ -2622,7 +3785,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_resp["result"]["isError"], false);
-        assert_eq!(ok_resp["result"]["structuredContent"]["pinned_pubkey_verified"], true);
+        assert_eq!(
+            ok_resp["result"]["structuredContent"]["pinned_pubkey_verified"],
+            true
+        );
 
         let ok_no_pin = srv
             .handle_message(json!({
@@ -2644,12 +3810,16 @@ mod tests {
             McpProfile::Core,
             workspace.path().join("does-not-exist-root"),
         );
-        assert!(bad_ws.resolve_confined_path("valid-bundle.json", true).is_err());
+        assert!(bad_ws
+            .resolve_confined_path("valid-bundle.json", true)
+            .is_err());
 
         // 8. Oversized bundle (> 16 MiB) is rejected fail-closed.
         let huge_path = workspace.path().join("huge.json");
         let huge_file = std::fs::File::create(&huge_path).unwrap();
-        huge_file.set_len((MAX_MCP_FRAME_BYTES as u64) + 16).unwrap();
+        huge_file
+            .set_len((MAX_MCP_FRAME_BYTES as u64) + 16)
+            .unwrap();
         drop(huge_file);
         let huge_resp = srv
             .handle_message(json!({
@@ -2750,6 +3920,432 @@ mod tests {
                 }
                 let dirty_root = Value::Object(dirty_map);
                 prop_assert!(contains_nul_byte(&dirty_root));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_wave2c_leane_budget_batch_state_search_and_chain_ego() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().to_path_buf();
+        let daemon = DaemonState::open(cfg).await.expect("open");
+        let now = now_unix_secs();
+
+        let prog = make_test_program(now);
+        let pid = prog.program_id.clone();
+        daemon
+            .store
+            .scope_snapshot_swap(prog, Vec::new(), Vec::new())
+            .await
+            .expect("swap program");
+
+        // Seed 24 findings to verify FTS5 search, >= 40% LEANE token savings, and 3-tier `max_tokens`.
+        for i in 0..24_u32 {
+            let url = format!("https://api.mcp-demo.example/api/v2/graphql/orders/{i}");
+            let fkey = compute_finding_key(&pid, &url, &format!("graphql-bola-{i}"), "m1");
+            let finding = Finding {
+                finding_key: fkey,
+                program_id: pid.clone(),
+                platform: Platform::HackerOne,
+                target_url: url,
+                rule_id: format!("graphql-bola-{i}"),
+                matcher_name: "m1".into(),
+                title: format!("GraphQL Cross-Tenant Order Exposure #{i}"),
+                severity: FindingSeverity::High,
+                status: FindingStatus::PendingHumanReview,
+                cwe_id: Some("CWE-639".into()),
+                cve_id: None,
+                cvss_vector: None,
+                cvss_score: Some(8.1),
+                redacted_evidence: format!(
+                    "Deterministic replay confirmed unauthorized GraphQL order read #{i}"
+                ),
+                oracle_receipt: None,
+                duplicate_risk: None,
+                first_seen_unix: now - i64::from(i) * 10,
+                last_seen_unix: now,
+            };
+            daemon
+                .store
+                .insert_finding_dedupe(finding)
+                .await
+                .expect("insert finding");
+        }
+
+        let mut srv = McpServer::new(daemon.clone(), McpProfile::Core, dir.path().to_path_buf());
+        let _ = srv
+            .handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+            .await;
+
+        // 1. `state_search` JSON vs LEANE compact (`>= 40%` token savings!) + empty abstention.
+        let search_json = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "state_search",
+                    "arguments": {"query": "graphql", "limit": 24, "format": "json"}
+                }
+            }))
+            .await
+            .expect("search json");
+        assert_eq!(search_json["result"]["isError"], false);
+        assert_eq!(search_json["result"]["structuredContent"]["count"], 24);
+        let search_json_text = search_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+
+        let search_leane = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "state_search",
+                    "arguments": {"query": "graphql", "limit": 24, "format": "compact"}
+                }
+            }))
+            .await
+            .expect("search leane");
+        assert_eq!(search_leane["result"]["isError"], false);
+        let search_leane_text = search_leane["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(search_leane_text.contains("in hackerone:mcp-demo/"));
+        let json_toks = estimate_mcp_tokens(search_json_text);
+        let leane_toks = estimate_mcp_tokens(search_leane_text);
+        assert!(
+            leane_toks * 100 <= json_toks * 60,
+            "LEANE compact must save >= 40% tokens vs JSON (json={json_toks}, leane={leane_toks})"
+        );
+
+        let search_empty = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "state_search",
+                    "arguments": {"query": "nonexistentxyzzy999", "format": "compact"}
+                }
+            }))
+            .await
+            .expect("search empty");
+        assert_eq!(search_empty["result"]["isError"], false);
+        let empty_text = search_empty["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            empty_text.starts_with("no \"nonexistentxyzzy999\" :"),
+            "empty LEANE search must emit honest abstention, got: {empty_text}"
+        );
+
+        // 2. `findings_list` LEANE saves >= 40% tokens AND 3-tier `max_tokens` shrinks lists & summarizes!
+        let f_json = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "findings_list", "arguments": {"limit": 24}}
+            }))
+            .await
+            .expect("findings json");
+        let f_compact = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "findings_list", "arguments": {"limit": 24, "format": "compact"}}
+            }))
+            .await
+            .expect("findings compact");
+        let fj_toks = estimate_mcp_tokens(f_json["result"]["content"][0]["text"].as_str().unwrap());
+        let fc_toks =
+            estimate_mcp_tokens(f_compact["result"]["content"][0]["text"].as_str().unwrap());
+        assert!(
+            fc_toks * 100 <= fj_toks * 60,
+            "findings_list LEANE compact must save >= 40% tokens (json={fj_toks}, leane={fc_toks})"
+        );
+
+        // Tier 2 (`shrunk_lists`) with moderate `max_tokens`:
+        let t2 = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "state_search",
+                    "arguments": {"query": "graphql", "limit": 24, "format": "compact", "max_tokens": 120}
+                }
+            }))
+            .await
+            .expect("tier 2");
+        assert_eq!(t2["result"]["isError"], false);
+        let t2_text = t2["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            estimate_mcp_tokens(t2_text) <= 120,
+            "Tier 2 output ({}) must fit max_tokens=120",
+            estimate_mcp_tokens(t2_text)
+        );
+        assert_eq!(
+            t2["result"]["structuredContent"]["_token_budget"]["tier"],
+            "shrunk_lists"
+        );
+        assert!(
+            t2["result"]["structuredContent"]["not_shown"]["hits"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+
+        // Tier 3 (`bounded_summary`) with ultra-tight `max_tokens: 32` on a large non-trivial payload:
+        let t3 = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "findings_list",
+                    "arguments": {"limit": 24, "format": "json", "max_tokens": 32}
+                }
+            }))
+            .await
+            .expect("tier 3");
+        assert_eq!(t3["result"]["isError"], false);
+        assert_eq!(
+            t3["result"]["structuredContent"]["_token_budget"]["tier"],
+            "bounded_summary"
+        );
+
+        // Error payloads are NEVER truncated even with `max_tokens: 32`!
+        let err_untouched = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "chain_ego",
+                    "arguments": {"program_id": "hackerone:mcp-demo", "direction": "sideways", "max_tokens": 32}
+                }
+            }))
+            .await
+            .expect("err untouched");
+        assert_eq!(err_untouched["result"]["isError"], true);
+        let err_text = err_untouched["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(err_text.contains("invalid `direction` `sideways`"));
+        assert!(err_untouched["result"].get("structuredContent").is_none());
+
+        // 3. `chain_ego` works in JSON & compact mode and enforces program isolation.
+        let ego = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "chain_ego",
+                    "arguments": {"program_id": "hackerone:mcp-demo", "hops": 2, "format": "compact"}
+                }
+            }))
+            .await
+            .expect("chain_ego");
+        assert_eq!(ego["result"]["isError"], false);
+        assert!(!ego["result"]["structuredContent"]["nodes"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(ego["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("in hackerone:mcp-demo/"));
+
+        // 4. `mcp_batch` runs read-only core tools and fails closed on mutating/steering/nested/oversized calls!
+        let batch_ok = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "mcp_batch",
+                    "arguments": {
+                        "calls": [
+                            {"name": "state_search", "arguments": {"query": "graphql", "limit": 3, "format": "compact"}},
+                            {"name": "chain_ego", "arguments": {"program_id": "hackerone:mcp-demo", "hops": 1}},
+                            {"name": "scorecard", "arguments": {}}
+                        ]
+                    }
+                }
+            }))
+            .await
+            .expect("batch ok");
+        assert_eq!(batch_ok["result"]["isError"], false);
+        assert_eq!(batch_ok["result"]["structuredContent"]["count"], 3);
+        assert!(batch_ok["result"]["structuredContent"]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["ok"] == true));
+
+        // Reject mutating/steering/nested/oversized calls even under Full profile!
+        let mut full_srv =
+            McpServer::new(daemon.clone(), McpProfile::Full, dir.path().to_path_buf());
+        let _ = full_srv
+            .handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+            .await;
+        for forbidden in [
+            "steer_program",
+            "scope_sync",
+            "chaos_sync",
+            "export_policy",
+            "prepare_cvd_draft",
+            "mcp_batch",
+        ] {
+            let denied = full_srv
+                .handle_message(json!({
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mcp_batch",
+                        "arguments": {
+                            "calls": [
+                                {"name": "scorecard", "arguments": {}},
+                                {"name": forbidden, "arguments": {}}
+                            ]
+                        }
+                    }
+                }))
+                .await
+                .expect("batch reject");
+            assert_eq!(
+                denied["result"]["isError"], true,
+                "mcp_batch MUST fail closed on `{forbidden}`"
+            );
+        }
+
+        let too_many: Vec<Value> = (0..9)
+            .map(|_| json!({"name": "scorecard", "arguments": {}}))
+            .collect();
+        let over_cap = full_srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {"name": "mcp_batch", "arguments": {"calls": too_many}}
+            }))
+            .await
+            .expect("over cap");
+        assert_eq!(over_cap["result"]["isError"], true);
+
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn mcp_wave3b_token_budget_tier2_exact_and_tier3_fits_min_32() {
+        let hits: Vec<Value> = (0..30)
+            .map(|i| {
+                json!({
+                    "entity_kind": "finding",
+                    "program_id": "hackerone:acme-fintech",
+                    "entity_id": format!("fk_{i:03}"),
+                    "title": format!("GraphQL Authorization Bypass Endpoint {i}"),
+                    "snippet": format!("https://api.acme-fintech.example/graphql/v{i}"),
+                    "bm25_score": -1.5 + (i as f64) * 0.01,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "query": "graphql",
+            "count": hits.len(),
+            "hits": hits,
+        });
+
+        // 1. Tier 2 (`shrunk_lists`): zero-drift `estimated_tokens` matches wire text exactly & fits <= budget!
+        for (fmt, budget) in [
+            (McpOutputFormat::Json, 220_usize),
+            (McpOutputFormat::Compact, 120_usize),
+        ] {
+            let (val, text) = apply_token_budget(
+                "state_search",
+                payload.clone(),
+                fmt,
+                Some(budget),
+                Some("graphql"),
+            );
+            let actual = estimate_mcp_tokens(&text);
+            assert!(
+                actual <= budget,
+                "Tier 2 ({fmt:?}) actual={actual} must fit budget={budget}"
+            );
+            assert_eq!(val["_token_budget"]["tier"], "shrunk_lists");
+            assert_eq!(
+                val["_token_budget"]["estimated_tokens"].as_u64(),
+                Some(actual as u64),
+                "Tier 2 ({fmt:?}) estimated_tokens must equal exact wire token count (0 drift)"
+            );
+        }
+
+        // 2. Tier 3 (`bounded_summary`) at `MIN_MCP_MAX_TOKENS` (32): MUST fit <= 32 tokens for BOTH
+        // JSON and compact LEANE, even on long tool names like `chain_shapley_cluster`!
+        let non_array_heavy = json!({
+            "program_id": "hackerone:acme-fintech",
+            "field_01": "extended diagnostic scalar field alpha with substantial token footprint",
+            "field_02": "extended diagnostic scalar field beta with substantial token footprint",
+            "field_03": "extended diagnostic scalar field gamma with substantial token footprint",
+            "field_04": "extended diagnostic scalar field delta with substantial token footprint",
+            "field_05": "extended diagnostic scalar field epsilon with substantial token footprint",
+            "field_06": "extended diagnostic scalar field zeta with substantial token footprint",
+            "field_07": "extended diagnostic scalar field eta with substantial token footprint",
+            "field_08": "extended diagnostic scalar field theta with substantial token footprint",
+            "metadata": {
+                "platform": "hackerone",
+                "scope_blake3": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }
+        });
+        for tool in ["state_search", "findings_list", "chain_shapley_cluster"] {
+            for fmt in [McpOutputFormat::Json, McpOutputFormat::Compact] {
+                // Standard list payload must always fit <= 32 tokens (never 33..36!).
+                let (val, text) = apply_token_budget(
+                    tool,
+                    payload.clone(),
+                    fmt,
+                    Some(MIN_MCP_MAX_TOKENS),
+                    Some("graphql"),
+                );
+                let actual = estimate_mcp_tokens(&text);
+                assert!(
+                    actual <= MIN_MCP_MAX_TOKENS,
+                    "budget=32 ({tool}, {fmt:?}) actual={actual} ({} B) must fit <= {} tokens: {text}",
+                    text.len(),
+                    MIN_MCP_MAX_TOKENS
+                );
+                if matches!(fmt, McpOutputFormat::Json) {
+                    assert_eq!(val["_token_budget"]["tier"], "bounded_summary");
+                }
+            }
+        }
+        // Non-array heavy object forces Tier 3 (`bounded_summary`) in BOTH JSON & compact LEANE
+        // and must STILL fit strictly <= 32 tokens even on long tool names!
+        for tool in ["chain_shapley_cluster", "scorecard"] {
+            for fmt in [McpOutputFormat::Json, McpOutputFormat::Compact] {
+                let (hval, htext) = apply_token_budget(
+                    tool,
+                    non_array_heavy.clone(),
+                    fmt,
+                    Some(MIN_MCP_MAX_TOKENS),
+                    None,
+                );
+                let hactual = estimate_mcp_tokens(&htext);
+                assert!(
+                    hactual <= MIN_MCP_MAX_TOKENS,
+                    "Tier 3 heavy ({tool}, {fmt:?}) actual={hactual} ({} B) must fit <= {} tokens: {htext}",
+                    htext.len(),
+                    MIN_MCP_MAX_TOKENS
+                );
+                assert_eq!(hval["_token_budget"]["tier"], "bounded_summary");
             }
         }
     }

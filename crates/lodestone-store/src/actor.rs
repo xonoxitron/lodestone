@@ -20,7 +20,7 @@
 //! - **Profile-Scaled Read Pool**: `2` (`2gb`/`4gb`) or `4` (`8gb`) `SQLITE_OPEN_READ_ONLY`
 //!   connections dispatched strictly via async semaphore + `tokio::task::spawn_blocking`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -40,14 +40,14 @@ use tokio::sync::{oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::migrations::{open_reader_connection, open_writer_connection};
+use crate::migrations::{open_reader_connection, open_writer_connection, upsert_fts_document};
 use crate::models::{
     clamp_query_limit, decode_seen_hashes_zblob, encode_seen_hashes_zblob, ArtifactSnapshot,
     AssetRecord, AssetSnapshot, AuditLogEntry, BanditShardContribution, BanditShardDelta,
     BanditStateRecord, CalibrationSample, ChaosProgramState, ChaosProgramSummary, HypothesisEdge,
     JepaCheckpointRecord, LatentPrototype, LeaseReclaimStats, ScopeSnapshotRecord, ScopeSwapResult,
-    StackCwePrior, StageWatermark, StoreConfig, StoreMetrics, SyncCursorRecord, WalCheckpointMode,
-    WalCheckpointStats,
+    SearchHit, StackCwePrior, StageWatermark, StoreConfig, StoreMetrics, SyncCursorRecord,
+    WalCheckpointMode, WalCheckpointStats,
 };
 use crate::sync::{DeltaImportReport, SyncDeltaRecord};
 
@@ -1187,6 +1187,89 @@ impl LodestoneStore {
         .await
     }
 
+    /// Lists bounded [`AssetRecord`]s across ALL programs in a single indexed SQLite query
+    /// (`idx_assets_sync_seq`, `0 TEMP B-TREE`), avoiding `O(N)` per-program read round-trips
+    /// on 1,000+ program catalogs (`#384 #2`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on query failure.
+    pub async fn list_all_assets_bounded(
+        &self,
+        active_only: bool,
+        limit: usize,
+    ) -> Result<Vec<AssetRecord>, StoreError> {
+        let lim = clamp_query_limit(limit);
+        if lim == 0 {
+            return Ok(Vec::new());
+        }
+        self.read(move |conn| {
+            let sql = if active_only {
+                "SELECT asset_id, program_id, canonical_value, asset_kind, scope_distance, \
+                        hop_depth, active, first_seen_at, last_seen_at, metadata_json, updated_at \
+                 FROM assets WHERE sync_seq >= 0 AND active = 1 \
+                 ORDER BY sync_seq DESC LIMIT ?1"
+            } else {
+                "SELECT asset_id, program_id, canonical_value, asset_kind, scope_distance, \
+                        hop_depth, active, first_seen_at, last_seen_at, metadata_json, updated_at \
+                 FROM assets WHERE sync_seq >= 0 \
+                 ORDER BY sync_seq DESC LIMIT ?1"
+            };
+            query_all(conn, sql, params![lim], read_asset_row)
+        })
+        .await
+    }
+
+    /// Lists bounded [`AssetRecord`]s for `program_ids` in a SINGLE pooled reader checkout
+    /// using cached indexed queries (`idx_assets_program_active_seen` / `idx_assets_program_seen`),
+    /// enforcing both `per_program_limit` and `total_limit` caps (`#384 #2`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on query failure.
+    pub async fn list_assets_for_programs_bounded(
+        &self,
+        program_ids: &[String],
+        active_only: bool,
+        per_program_limit: usize,
+        total_limit: usize,
+    ) -> Result<BTreeMap<String, Vec<AssetRecord>>, StoreError> {
+        let per_lim = clamp_query_limit(per_program_limit);
+        let tot_lim = usize::try_from(clamp_query_limit(total_limit)).unwrap_or(0);
+        if program_ids.is_empty() || per_lim == 0 || tot_lim == 0 {
+            return Ok(BTreeMap::new());
+        }
+        let pids = program_ids.to_vec();
+        self.read(move |conn| {
+            let sql = if active_only {
+                "SELECT asset_id, program_id, canonical_value, asset_kind, scope_distance, \
+                        hop_depth, active, first_seen_at, last_seen_at, metadata_json, updated_at \
+                 FROM assets WHERE program_id = ?1 AND active = 1 \
+                 ORDER BY last_seen_at DESC, canonical_value ASC LIMIT ?2"
+            } else {
+                "SELECT asset_id, program_id, canonical_value, asset_kind, scope_distance, \
+                        hop_depth, active, first_seen_at, last_seen_at, metadata_json, updated_at \
+                 FROM assets WHERE program_id = ?1 \
+                 ORDER BY last_seen_at DESC, canonical_value ASC LIMIT ?2"
+            };
+            let mut stmt = conn.prepare_cached(sql).map_err(map_sql_err)?;
+            let mut out = BTreeMap::new();
+            let mut remaining = tot_lim;
+            for pid in pids {
+                if remaining == 0 {
+                    break;
+                }
+                let take = per_lim.min(i64::try_from(remaining).unwrap_or(i64::MAX));
+                let rows = collect_rows(
+                    stmt.query_map(params![pid.as_str(), take], read_asset_row)
+                        .map_err(map_sql_err)?,
+                )?;
+                remaining = remaining.saturating_sub(rows.len());
+                out.insert(pid, rows);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Enqueues an [`AssetSnapshot`] onto the batched write queue.
     ///
     /// # Errors
@@ -1476,6 +1559,141 @@ impl LodestoneStore {
         .await
     }
 
+    /// Counts persisted [`Finding`] rows matching `status` using covering index
+    /// `idx_findings_status_seen` (`0 SCAN`, `0 TEMP B-TREE`, `#384 #2`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on query failure.
+    pub async fn count_findings_by_status(&self, status: FindingStatus) -> Result<u64, StoreError> {
+        let st = finding_status_to_str(status).to_owned();
+        self.read(move |conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT COUNT(*) FROM findings WHERE status = ?1")
+                .map_err(map_sql_err)?;
+            let count: i64 = stmt
+                .query_row(params![st], |r| r.get(0))
+                .map_err(map_sql_err)?;
+            Ok(u64::try_from(count).unwrap_or(0))
+        })
+        .await
+    }
+
+    /// Counts persisted [`Finding`] rows awaiting human review
+    /// ([`FindingStatus::PendingHumanReview`]) via covering index `idx_findings_status_seen`
+    /// without deserializing `evidence_json` payloads (`#384 #2`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on query failure.
+    pub async fn count_findings_pending_review(&self) -> Result<u64, StoreError> {
+        self.count_findings_by_status(FindingStatus::PendingHumanReview)
+            .await
+    }
+
+    /// Executes a zero-dependency SQLite FTS5 BM25 full-text search across secret-scrubbed
+    /// programs, assets, findings, and hypotheses (`#400` §4 Rank 4).
+    ///
+    /// Safely sanitizes arbitrary user queries (escaping quotes, operators `AND`/`OR`/`NOT`/`NEAR`,
+    /// wildcards, and punctuation) so malformed syntax never triggers a SQLite error. Returns an
+    /// empty `Vec` when `query` contains no searchable tokens or `limit == 0`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub async fn search_fts(
+        &self,
+        query: &str,
+        entity_kind: Option<&str>,
+        program_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, StoreError> {
+        let lim = clamp_query_limit(limit);
+        if lim == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(sanitized) = sanitize_fts5_query(query) else {
+            return Ok(Vec::new());
+        };
+        let kind_opt = entity_kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let pid_opt = program_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        self.read(move |conn| {
+            let map_hit = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SearchHit> {
+                let raw_bm25: f64 = row.get(5)?;
+                let bm25_score = if raw_bm25.is_finite() {
+                    (-raw_bm25).max(0.0)
+                } else {
+                    0.0
+                };
+                Ok(SearchHit {
+                    entity_kind: row.get(0)?,
+                    entity_id: row.get(1)?,
+                    program_id: row.get(2)?,
+                    title: row.get(3)?,
+                    snippet: row.get(4)?,
+                    bm25_score,
+                })
+            };
+
+            match (kind_opt, pid_opt) {
+                (Some(k), Some(p)) => query_all(
+                    conn,
+                    "SELECT entity_kind, entity_id, program_id, title, \
+                            snippet(lodestone_search_fts, -1, '[', ']', '...', 18), \
+                            bm25(lodestone_search_fts, 0.0, 0.0, 0.0, 4.0, 1.0) \
+                     FROM lodestone_search_fts \
+                     WHERE lodestone_search_fts MATCH ?1 \
+                       AND entity_kind = ?2 AND program_id = ?3 \
+                     ORDER BY bm25(lodestone_search_fts, 0.0, 0.0, 0.0, 4.0, 1.0) ASC \
+                     LIMIT ?4",
+                    params![sanitized, k, p, lim],
+                    map_hit,
+                ),
+                (Some(k), None) => query_all(
+                    conn,
+                    "SELECT entity_kind, entity_id, program_id, title, \
+                            snippet(lodestone_search_fts, -1, '[', ']', '...', 18), \
+                            bm25(lodestone_search_fts, 0.0, 0.0, 0.0, 4.0, 1.0) \
+                     FROM lodestone_search_fts \
+                     WHERE lodestone_search_fts MATCH ?1 AND entity_kind = ?2 \
+                     ORDER BY bm25(lodestone_search_fts, 0.0, 0.0, 0.0, 4.0, 1.0) ASC \
+                     LIMIT ?3",
+                    params![sanitized, k, lim],
+                    map_hit,
+                ),
+                (None, Some(p)) => query_all(
+                    conn,
+                    "SELECT entity_kind, entity_id, program_id, title, \
+                            snippet(lodestone_search_fts, -1, '[', ']', '...', 18), \
+                            bm25(lodestone_search_fts, 0.0, 0.0, 0.0, 4.0, 1.0) \
+                     FROM lodestone_search_fts \
+                     WHERE lodestone_search_fts MATCH ?1 AND program_id = ?2 \
+                     ORDER BY bm25(lodestone_search_fts, 0.0, 0.0, 0.0, 4.0, 1.0) ASC \
+                     LIMIT ?3",
+                    params![sanitized, p, lim],
+                    map_hit,
+                ),
+                (None, None) => query_all(
+                    conn,
+                    "SELECT entity_kind, entity_id, program_id, title, \
+                            snippet(lodestone_search_fts, -1, '[', ']', '...', 18), \
+                            bm25(lodestone_search_fts, 0.0, 0.0, 0.0, 4.0, 1.0) \
+                     FROM lodestone_search_fts \
+                     WHERE lodestone_search_fts MATCH ?1 \
+                     ORDER BY bm25(lodestone_search_fts, 0.0, 0.0, 0.0, 4.0, 1.0) ASC \
+                     LIMIT ?2",
+                    params![sanitized, lim],
+                    map_hit,
+                ),
+            }
+        })
+        .await
+    }
+
     // -------------------------------------------------------------------------
     // Hypotheses & Hypothesis Edges
     // -------------------------------------------------------------------------
@@ -1538,6 +1756,53 @@ impl LodestoneStore {
                      WHERE program_id = ?1 \
                      ORDER BY log_odds DESC, updated_at_unix DESC LIMIT ?2",
                     params![pid, lim],
+                    |r| r.get(0),
+                )?
+            };
+            jsons
+                .into_iter()
+                .map(|j| {
+                    serde_json::from_str::<Hypothesis>(&j)
+                        .map_err(|e| StoreError::Serialization(e.to_string()))
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// Lists bounded [`Hypothesis`] rows across ALL programs in a single indexed SQLite query
+    /// (`idx_hypotheses_sync_seq`, `0 TEMP B-TREE`), optionally filtered by [`HypothesisState`],
+    /// eliminating `O(N)` per-program queries in high-scale control-plane snapshots (`#384 #2`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on query or JSON deserialization failure.
+    pub async fn list_all_hypotheses_bounded(
+        &self,
+        state: Option<HypothesisState>,
+        limit: usize,
+    ) -> Result<Vec<Hypothesis>, StoreError> {
+        let st = state.map(|s| s.as_str().to_owned());
+        let lim = clamp_query_limit(limit);
+        if lim == 0 {
+            return Ok(Vec::new());
+        }
+        self.read(move |conn| {
+            let jsons: Vec<String> = if let Some(s) = st {
+                query_all(
+                    conn,
+                    "SELECT hypothesis_json FROM hypotheses \
+                     WHERE sync_seq >= 0 AND state = ?1 \
+                     ORDER BY sync_seq DESC LIMIT ?2",
+                    params![s, lim],
+                    |r| r.get(0),
+                )?
+            } else {
+                query_all(
+                    conn,
+                    "SELECT hypothesis_json FROM hypotheses \
+                     WHERE sync_seq >= 0 \
+                     ORDER BY sync_seq DESC LIMIT ?1",
+                    params![lim],
                     |r| r.get(0),
                 )?
             };
@@ -1735,6 +2000,37 @@ impl LodestoneStore {
                  ORDER BY e.src_node_id ASC, e.dst_node_id ASC, e.relation ASC",
                 params![pid],
                 read_graph_edge_row,
+            )
+        })
+        .await
+    }
+
+    /// Lists all [`GraphEdge`]s whose source node belongs to `program_id` paired with their
+    /// persisted `updated_at` UNIX timestamp (`#424` P2: enables accurate `as_of_unix` temporal
+    /// filtering in `ChainGraph::ego_neighborhood` on persisted SQLite `graph_edges`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on query failure.
+    pub async fn list_graph_edges_with_timestamps(
+        &self,
+        program_id: &str,
+    ) -> Result<Vec<(GraphEdge, i64)>, StoreError> {
+        let pid = program_id.to_owned();
+        self.read(move |conn| {
+            query_all(
+                conn,
+                "SELECT e.src_node_id, e.dst_node_id, e.relation, e.weight_millis, e.updated_at \
+                 FROM graph_edges e \
+                 WHERE e.src_node_id IN ( \
+                     SELECT n.node_id FROM graph_nodes n WHERE n.program_id = ?1 \
+                 ) \
+                 ORDER BY e.src_node_id ASC, e.dst_node_id ASC, e.relation ASC",
+                params![pid],
+                |row| {
+                    let edge = read_graph_edge_row(row)?;
+                    let updated_at: i64 = row.get(4)?;
+                    Ok((edge, updated_at))
+                },
             )
         })
         .await
@@ -3150,8 +3446,12 @@ fn apply_single_batched_op(
         BatchedOp::AssetSnapshot(snap) => tx_upsert_asset_snapshot(tx, seq_gen, snap),
         BatchedOp::ArtifactSnapshot(snap) => tx_upsert_artifact_snapshot(tx, seq_gen, snap),
         BatchedOp::StageWatermark(wm) => tx_upsert_stage_watermark(tx, seq_gen, wm),
-        BatchedOp::GraphNodeUpsert(node) => tx_upsert_graph_node(tx, seq_gen, node, now_unix_secs()),
-        BatchedOp::GraphEdgeUpsert(edge) => tx_upsert_graph_edge(tx, seq_gen, edge, now_unix_secs()),
+        BatchedOp::GraphNodeUpsert(node) => {
+            tx_upsert_graph_node(tx, seq_gen, node, now_unix_secs())
+        }
+        BatchedOp::GraphEdgeUpsert(edge) => {
+            tx_upsert_graph_edge(tx, seq_gen, edge, now_unix_secs())
+        }
         BatchedOp::CalibrationSample(sample) => tx_upsert_calibration_sample(tx, seq_gen, sample),
         BatchedOp::BanditUpdate(delta) => {
             tx_apply_local_bandit_delta_shard_only(tx, seq_gen, shard_id, delta)?;
@@ -3526,19 +3826,50 @@ fn tx_scope_snapshot_swap(
 ) -> Result<ScopeSwapResult, StoreError> {
     let now = now_unix_secs();
 
-    // Load previous includes (if any) so removed/narrowed include rules are detected atomically.
-    let prev_includes_json: Option<String> = {
+    struct PrevProgramRow {
+        platform: String,
+        name: String,
+        url: String,
+        active: bool,
+        offers_bounty: bool,
+        managed: bool,
+        policy_json: String,
+        payout_table_json: String,
+        includes_json: String,
+        excludes_json: String,
+        scope_blake3: String,
+        policy_blake3: String,
+    }
+
+    // Load previous row (if any) to detect both no-op re-syncs (`#383 #6`) and removed/narrowed
+    // include rules atomically inside the same `BEGIN IMMEDIATE` transaction.
+    let prev_row: Option<PrevProgramRow> = {
         let mut stmt = tx
-            .prepare_cached("SELECT includes_json FROM programs WHERE program_id = ?1")
+            .prepare_cached(
+                "SELECT platform, name, url, active, offers_bounty, managed, \
+                        policy_json, payout_table_json, includes_json, excludes_json, \
+                        scope_blake3, policy_blake3 \
+                 FROM programs WHERE program_id = ?1",
+            )
             .map_err(map_sql_err)?;
-        stmt.query_row(params![program.program_id], |r| r.get(0))
-            .optional()
-            .map_err(map_sql_err)?
-    };
-    let prev_includes: Vec<ScopeRule> = match prev_includes_json {
-        Some(raw) => serde_json::from_str(&raw)
-            .map_err(|e| StoreError::Serialization(format!("invalid stored includes_json: {e}")))?,
-        None => Vec::new(),
+        stmt.query_row(params![program.program_id], |r| {
+            Ok(PrevProgramRow {
+                platform: r.get(0)?,
+                name: r.get(1)?,
+                url: r.get(2)?,
+                active: r.get::<_, i64>(3)? != 0,
+                offers_bounty: r.get::<_, i64>(4)? != 0,
+                managed: r.get::<_, i64>(5)? != 0,
+                policy_json: r.get(6)?,
+                payout_table_json: r.get(7)?,
+                includes_json: r.get(8)?,
+                excludes_json: r.get(9)?,
+                scope_blake3: r.get(10)?,
+                policy_blake3: r.get(11)?,
+            })
+        })
+        .optional()
+        .map_err(map_sql_err)?
     };
 
     let policy_json = serde_json::to_string(&program.policy)
@@ -3550,8 +3881,29 @@ fn tx_scope_snapshot_swap(
     let excludes_json = serde_json::to_string(&program.excludes)
         .map_err(|e| StoreError::Serialization(e.to_string()))?;
 
-    let prog_seq = seq_gen.next();
-    {
+    let is_unchanged = prev_row.as_ref().is_some_and(|prev| {
+        prev.platform == program.platform.slug()
+            && prev.name == program.name
+            && prev.url == program.url
+            && prev.active == program.active
+            && prev.offers_bounty == program.offers_bounty
+            && prev.managed == program.managed
+            && prev.scope_blake3 == program.scope_blake3
+            && prev.policy_blake3 == program.policy_blake3
+            && prev.policy_json == policy_json
+            && prev.payout_table_json == payout_table_json
+            && prev.includes_json == includes_json
+            && prev.excludes_json == excludes_json
+    });
+
+    let prev_includes: Vec<ScopeRule> = match &prev_row {
+        Some(prev) => serde_json::from_str(&prev.includes_json)
+            .map_err(|e| StoreError::Serialization(format!("invalid stored includes_json: {e}")))?,
+        None => Vec::new(),
+    };
+
+    if !is_unchanged {
+        let prog_seq = seq_gen.next();
         let mut stmt = tx
             .prepare_cached(
                 "INSERT INTO programs (
@@ -3596,11 +3948,31 @@ fn tx_scope_snapshot_swap(
             prog_seq,
         ])
         .map_err(map_sql_err)?;
+        fts_index_program(tx, program)?;
     }
 
-    let snapshot_id = format!("ss_{}", Uuid::now_v7().simple());
-    let snap_seq = seq_gen.next();
-    {
+    // Skip `INSERT INTO scope_snapshots` (and skip bumping `sync_seq`) on no-op re-syncs
+    // whenever an identical program row and prior snapshot already exist (`#383 #6`).
+    let existing_snapshot_id: Option<String> = if is_unchanged {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT snapshot_id FROM scope_snapshots \
+                 WHERE program_id = ?1 \
+                 ORDER BY captured_at DESC, snapshot_id DESC LIMIT 1",
+            )
+            .map_err(map_sql_err)?;
+        stmt.query_row(params![program.program_id], |r| r.get(0))
+            .optional()
+            .map_err(map_sql_err)?
+    } else {
+        None
+    };
+
+    let snapshot_id = if let Some(existing_id) = existing_snapshot_id {
+        existing_id
+    } else {
+        let new_snapshot_id = format!("ss_{}", Uuid::now_v7().simple());
+        let snap_seq = seq_gen.next();
         let mut stmt = tx
             .prepare_cached(
                 "INSERT INTO scope_snapshots (
@@ -3610,7 +3982,7 @@ fn tx_scope_snapshot_swap(
             )
             .map_err(map_sql_err)?;
         stmt.execute(params![
-            snapshot_id,
+            new_snapshot_id,
             program.program_id,
             program.scope_blake3,
             program.policy_blake3,
@@ -3621,7 +3993,8 @@ fn tx_scope_snapshot_swap(
             snap_seq,
         ])
         .map_err(map_sql_err)?;
-    }
+        new_snapshot_id
+    };
 
     let mut explicit_revoked_keys: Vec<String> = extra_excluded_keys.to_vec();
     for delta in deltas {
@@ -4349,6 +4722,7 @@ fn tx_update_finding_row(
         merged.finding_key,
     ])
     .map_err(map_sql_err)?;
+    fts_index_finding(tx, merged)?;
     Ok(())
 }
 
@@ -4404,6 +4778,7 @@ fn tx_insert_finding_dedupe(
                 seq,
             ])
             .map_err(map_sql_err)?;
+            fts_index_finding(tx, &clean)?;
             Ok(true)
         }
         Some((existing_json, ex_ts)) => {
@@ -4472,6 +4847,7 @@ fn tx_upsert_hypothesis(
         };
         tx_upsert_hypothesis_edge(tx, seq_gen, &edge)?;
     }
+    fts_index_hypothesis(tx, hypothesis)?;
     Ok(())
 }
 
@@ -4567,7 +4943,10 @@ fn tx_upsert_asset(
         seq,
     ]);
     match exec_res {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            fts_index_asset(tx, &initial_id, asset)?;
+            Ok(())
+        }
         Err(rusqlite::Error::SqliteFailure(ffi, _))
             if ffi.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
@@ -4589,6 +4968,7 @@ fn tx_upsert_asset(
                 seq,
             ])
             .map_err(map_sql_err)?;
+            fts_index_asset(tx, &det_id, asset)?;
             Ok(())
         }
         Err(e) => Err(map_sql_err(e)),
@@ -4609,7 +4989,7 @@ fn tx_upsert_assets(
         } else {
             asset.asset_id.clone()
         };
-        match stmt.execute(params![
+        let indexed_id = match stmt.execute(params![
             initial_id,
             asset.program_id,
             asset.canonical_value,
@@ -4623,7 +5003,7 @@ fn tx_upsert_assets(
             asset.updated_at,
             seq,
         ]) {
-            Ok(_) => {}
+            Ok(_) => initial_id,
             Err(rusqlite::Error::SqliteFailure(ffi, _))
                 if ffi.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
@@ -4644,9 +5024,11 @@ fn tx_upsert_assets(
                     seq,
                 ])
                 .map_err(map_sql_err)?;
+                det_id
             }
             Err(e) => return Err(map_sql_err(e)),
-        }
+        };
+        fts_index_asset(tx, &indexed_id, asset)?;
         count += 1;
     }
     Ok(count)
@@ -6012,6 +6394,7 @@ fn crdt_merge_program(
     // Safety-critical fleet compliance: applying a peer's newer Program snapshot (new exclusions,
     // narrowed includes, or `active = false`) MUST immediately cancel local matching work units,
     // deactivate local assets, and block local hypotheses in the exact same transaction.
+    fts_index_program(tx, program)?;
     let _ = tx_apply_scope_revocations(tx, seq_gen, program, &prev_includes, &[], incoming_ts)?;
     Ok(true)
 }
@@ -6131,6 +6514,10 @@ fn crdt_merge_asset(
         incoming.canonical_value,
     ])
     .map_err(map_sql_err)?;
+    if chosen_asset_id != ex.asset_id {
+        fts_delete_document(tx, "asset", &ex.asset_id)?;
+    }
+    fts_index_asset(tx, chosen_asset_id, chosen)?;
     Ok(true)
 }
 
@@ -6744,7 +7131,9 @@ fn crdt_merge_chaos_state(
             (changed, len, zblob)
         };
 
-    let merged_count = merged_hashes_len.max(ex.last_count).max(incoming.last_count);
+    let merged_count = merged_hashes_len
+        .max(ex.last_count)
+        .max(incoming.last_count);
     let count_changed = merged_count != ex.last_count;
 
     if !hashes_changed && !meta_changed && !count_changed && !ts_changed {
@@ -6946,6 +7335,180 @@ fn crdt_merge_bandit_shard(
     ])
     .map_err(map_sql_err)?;
     Ok(true)
+}
+
+/// Sanitizes an arbitrary user search string into a safe SQLite FTS5 `MATCH` query.
+///
+/// Extracts bounded alphanumeric/underscore tokens (up to 16 terms), quotes every token so
+/// FTS5 reserved keywords (`AND`, `OR`, `NOT`, `NEAR`) and punctuation (`"`, `*`, `^`, `:`,
+/// `(`, `)`) can NEVER cause a SQLite syntax error, and enables safe prefix matching (`"tok"*`)
+/// on tokens of length `>= 2`.
+fn sanitize_fts5_query(raw: &str) -> Option<String> {
+    const MAX_QUERY_BYTES: usize = 256;
+    const MAX_TOKENS: usize = 16;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut end = trimmed.len().min(MAX_QUERY_BYTES);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let bounded = &trimmed[..end];
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in bounded.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+            if tokens.len() >= MAX_TOKENS {
+                break;
+            }
+        }
+    }
+    if !cur.is_empty() && tokens.len() < MAX_TOKENS {
+        tokens.push(cur);
+    }
+
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push('"');
+        out.push_str(tok);
+        out.push('"');
+        if tok.chars().count() >= 2 {
+            out.push('*');
+        }
+    }
+    Some(out)
+}
+
+fn fts_delete_document(
+    conn: &Connection,
+    entity_kind: &str,
+    entity_id: &str,
+) -> Result<(), StoreError> {
+    let prev_rowid: Option<i64> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT fts_rowid FROM lodestone_search_fts_map \
+                 WHERE entity_kind = ?1 AND entity_id = ?2",
+            )
+            .map_err(map_sql_err)?;
+        stmt.query_row(params![entity_kind, entity_id], |r| r.get(0))
+            .optional()
+            .map_err(map_sql_err)?
+    };
+    if let Some(old_rowid) = prev_rowid {
+        let mut del_fts = conn
+            .prepare_cached("DELETE FROM lodestone_search_fts WHERE rowid = ?1")
+            .map_err(map_sql_err)?;
+        del_fts.execute(params![old_rowid]).map_err(map_sql_err)?;
+        let mut del_map = conn
+            .prepare_cached(
+                "DELETE FROM lodestone_search_fts_map \
+                 WHERE entity_kind = ?1 AND entity_id = ?2",
+            )
+            .map_err(map_sql_err)?;
+        del_map
+            .execute(params![entity_kind, entity_id])
+            .map_err(map_sql_err)?;
+    }
+    Ok(())
+}
+
+fn fts_index_program(conn: &Connection, program: &ProgramRecord) -> Result<(), StoreError> {
+    let title = format!("{} ({})", program.name, program.program_id);
+    let mut body = format!(
+        "{} {} {} {}",
+        program.platform.slug(),
+        program.program_id,
+        program.name,
+        program.url
+    );
+    for rule in program.includes.iter().take(64) {
+        body.push(' ');
+        body.push_str(&rule.canonical);
+    }
+    upsert_fts_document(
+        conn,
+        "program",
+        &program.program_id,
+        &program.program_id,
+        &title,
+        &body,
+    )
+}
+
+fn fts_index_asset(
+    conn: &Connection,
+    asset_id: &str,
+    asset: &AssetRecord,
+) -> Result<(), StoreError> {
+    let body = format!(
+        "{} {} {}",
+        asset.asset_kind, asset.canonical_value, asset.metadata_json
+    );
+    upsert_fts_document(
+        conn,
+        "asset",
+        asset_id,
+        &asset.program_id,
+        &asset.canonical_value,
+        &body,
+    )
+}
+
+fn fts_index_finding(conn: &Connection, finding: &Finding) -> Result<(), StoreError> {
+    let cwe = finding.cwe_id.as_deref().unwrap_or("");
+    let cve = finding.cve_id.as_deref().unwrap_or("");
+    let body = format!(
+        "{} {} {} {} {} {} {} {}",
+        finding.severity.as_str(),
+        finding_status_to_str(finding.status),
+        finding.target_url,
+        finding.rule_id,
+        finding.matcher_name,
+        cwe,
+        cve,
+        finding.redacted_evidence
+    );
+    upsert_fts_document(
+        conn,
+        "finding",
+        &finding.finding_key,
+        &finding.program_id,
+        &finding.title,
+        &body,
+    )
+}
+
+fn fts_index_hypothesis(conn: &Connection, hypothesis: &Hypothesis) -> Result<(), StoreError> {
+    let title = format!("{} {}", hypothesis.vuln_class, hypothesis.target);
+    let body = format!(
+        "{} {} {} {}",
+        hypothesis.state.as_str(),
+        hypothesis.vuln_class,
+        hypothesis.target,
+        hypothesis.id
+    );
+    upsert_fts_document(
+        conn,
+        "hypothesis",
+        &hypothesis.id,
+        &hypothesis.program_id,
+        &title,
+        &body,
+    )
 }
 
 fn crdt_merge_jepa_checkpoint(
@@ -7741,14 +8304,15 @@ impl CompiledRevocationRule {
             AssetKind::WildcardDomain {
                 base_domain,
                 include_apex,
-            } => normalize_revocation_host(base_domain).map_or(
-                CompiledRuleKind::Unmatched,
-                |base| CompiledRuleKind::WildcardDomain {
-                    suffix: format!(".{base}"),
-                    base,
-                    include_apex: *include_apex,
-                },
-            ),
+            } => {
+                normalize_revocation_host(base_domain).map_or(CompiledRuleKind::Unmatched, |base| {
+                    CompiledRuleKind::WildcardDomain {
+                        suffix: format!(".{base}"),
+                        base,
+                        include_apex: *include_apex,
+                    }
+                })
+            }
             AssetKind::UrlPrefix {
                 scheme,
                 host,
@@ -7769,9 +8333,7 @@ impl CompiledRevocationRule {
                     is_exclusion,
                 }
             }),
-            AssetKind::IpAddr { ip } => {
-                CompiledRuleKind::IpAddr(canonicalize_ip(*ip).to_string())
-            }
+            AssetKind::IpAddr { ip } => CompiledRuleKind::IpAddr(canonicalize_ip(*ip).to_string()),
             AssetKind::Cidr { network } => CompiledRuleKind::Cidr {
                 raw_network: network.clone(),
                 parsed: ParsedCidr::parse(network),
@@ -9162,10 +9724,7 @@ mod tests {
             "https://sub.example.com/ok",
             &wild_url
         ));
-        assert!(!target_matches_rule(
-            "https://example.com/admin",
-            &wild_url
-        ));
+        assert!(!target_matches_rule("https://example.com/admin", &wild_url));
 
         let host_glob = mk_manual_excl("staging-*.example.com");
         assert!(target_matches_rule("staging-eu.example.com", &host_glob));
@@ -9177,7 +9736,10 @@ mod tests {
 
         let psl_wild = mk_manual_excl("*.github.io");
         assert!(target_matches_rule("acme.github.io", &psl_wild));
-        assert!(target_matches_rule("https://acme.github.io/docs", &psl_wild));
+        assert!(target_matches_rule(
+            "https://acme.github.io/docs",
+            &psl_wild
+        ));
         assert!(!target_matches_rule("github.io", &psl_wild));
 
         // Key matching parity for `cancel_scope_work`.
@@ -9217,18 +9779,12 @@ mod tests {
             "https://[::ffff:203.0.113.10]/v1",
             "203.0.113.10"
         ));
-        assert!(target_matches_key(
-            "203.0.113.10",
-            "[::ffff:203.0.113.10]"
-        ));
+        assert!(target_matches_key("203.0.113.10", "[::ffff:203.0.113.10]"));
         assert!(target_matches_key(
             "https://[2001:0db8::0001]:443/api",
             "2001:db8::1"
         ));
-        assert!(target_matches_key(
-            "203.0.113.42",
-            "::ffff:203.0.113.0/120"
-        ));
+        assert!(target_matches_key("203.0.113.42", "::ffff:203.0.113.0/120"));
         assert!(target_matches_key(
             "[::ffff:203.0.113.42]",
             "::ffff:203.0.113.0/120"
@@ -9468,7 +10024,10 @@ mod tests {
         assert_eq!(store.upsert_graph_edges(&[]).await.expect("empty e"), 0);
         assert_eq!(store.upsert_graph_nodes(&nodes).await.expect("bulk n"), 2);
         assert_eq!(store.upsert_graph_edges(&edges).await.expect("bulk e"), 1);
-        assert_eq!(store.list_graph_nodes(pid, None).await.expect("ln").len(), 2);
+        assert_eq!(
+            store.list_graph_nodes(pid, None).await.expect("ln").len(),
+            2
+        );
         assert_eq!(store.list_graph_edges(pid).await.expect("le").len(), 1);
 
         // Blob-less Chaos summary query must return exact metadata without loading zblob.
@@ -9566,7 +10125,10 @@ mod tests {
             })
             .await
             .expect("graph node pk collision fallback");
-        assert_eq!(store.list_graph_nodes(pid, None).await.expect("ln3").len(), 3);
+        assert_eq!(
+            store.list_graph_nodes(pid, None).await.expect("ln3").len(),
+            3
+        );
 
         // StateStore trait `lease_next_work_unit` & `renew_work_lease`.
         store
@@ -9880,7 +10442,10 @@ mod tests {
         );
         assert!(target_matches_rule("https://api.acme.test/v1/ok", &inc_url));
         assert!(!target_matches_rule("http://api.acme.test/v1/ok", &inc_url));
-        assert!(!target_matches_rule("https://api.acme.test/V1/ok", &inc_url));
+        assert!(!target_matches_rule(
+            "https://api.acme.test/V1/ok",
+            &inc_url
+        ));
 
         // WildcardUrl bare-host root & invalid patterns.
         assert!(target_matches_key(
@@ -9911,7 +10476,10 @@ mod tests {
 
         #[derive(Debug, Clone)]
         enum TransitionOp {
-            Lease { worker_idx: u8, ttl: i64 },
+            Lease {
+                worker_idx: u8,
+                ttl: i64,
+            },
             Renew {
                 worker_idx: u8,
                 ttl: i64,
@@ -9923,25 +10491,27 @@ mod tests {
                 target_kind: u8,
                 resume_offset: i64,
             },
-            Preempt { resume_offset: i64 },
+            Preempt {
+                resume_offset: i64,
+            },
             Reclaim,
             RequeueBackoff,
-            AdvanceClock { delta: i64 },
+            AdvanceClock {
+                delta: i64,
+            },
         }
 
         fn op_strategy() -> impl Strategy<Value = TransitionOp> {
             prop_oneof![
-                (0_u8..3, 1_i64..60).prop_map(|(worker_idx, ttl)| TransitionOp::Lease {
-                    worker_idx,
-                    ttl,
-                }),
-                (0_u8..3, 1_i64..60, any::<bool>()).prop_map(
-                    |(worker_idx, ttl, with_ckpt)| TransitionOp::Renew {
+                (0_u8..3, 1_i64..60)
+                    .prop_map(|(worker_idx, ttl)| TransitionOp::Lease { worker_idx, ttl }),
+                (0_u8..3, 1_i64..60, any::<bool>()).prop_map(|(worker_idx, ttl, with_ckpt)| {
+                    TransitionOp::Renew {
                         worker_idx,
                         ttl,
                         with_ckpt,
                     }
-                ),
+                }),
                 (0_u8..3, -1_i8..=1, 0_u8..5, 0_i64..30).prop_map(
                     |(worker_idx, attempt_delta, target_kind, resume_offset)| {
                         TransitionOp::FinishFenced {
@@ -10171,5 +10741,83 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[tokio::test]
+    async fn list_graph_edges_with_timestamps_returns_persisted_updated_at_ordered() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("graph_ts.db");
+        let store = LodestoneStore::open(StoreConfig::new(
+            db_path.clone(),
+            lodestone_core::PodProfile::Small2Gb,
+        ))
+        .expect("open");
+
+        let pid = "hackerone:ego_ts";
+        for nid in ["gn_a0", "gn_a1", "gn_a2"] {
+            store
+                .upsert_graph_node(GraphNode {
+                    node_id: nid.into(),
+                    program_id: pid.into(),
+                    kind: "url_endpoint".into(),
+                    canonical_key: format!("https://app.example/{nid}"),
+                    scope_distance: 0,
+                    hop_depth: 0,
+                    metadata_json: "{}".into(),
+                })
+                .await
+                .expect("node");
+        }
+        store
+            .upsert_graph_edge(GraphEdge {
+                src_node_id: "gn_a0".into(),
+                dst_node_id: "gn_a1".into(),
+                relation: "calls_api".into(),
+                weight_millis: 800,
+            })
+            .await
+            .expect("edge 1");
+        store
+            .upsert_graph_edge(GraphEdge {
+                src_node_id: "gn_a1".into(),
+                dst_node_id: "gn_a2".into(),
+                relation: "calls_api".into(),
+                weight_millis: 900,
+            })
+            .await
+            .expect("edge 2");
+        store.shutdown().await.expect("shutdown 1");
+
+        // Stamp distinct persisted timestamps directly to verify exact `e.updated_at` return.
+        let raw = Connection::open(&db_path).expect("raw open");
+        raw.execute(
+            "UPDATE graph_edges SET updated_at = 1700000005 WHERE src_node_id = 'gn_a0'",
+            [],
+        )
+        .expect("ts 1");
+        raw.execute(
+            "UPDATE graph_edges SET updated_at = 1750000000 WHERE src_node_id = 'gn_a1'",
+            [],
+        )
+        .expect("ts 2");
+        drop(raw);
+
+        let store2 = LodestoneStore::open(StoreConfig::new(
+            db_path,
+            lodestone_core::PodProfile::Small2Gb,
+        ))
+        .expect("reopen");
+        let edges_plain = store2.list_graph_edges(pid).await.expect("plain");
+        let edges_ts = store2
+            .list_graph_edges_with_timestamps(pid)
+            .await
+            .expect("with ts");
+        assert_eq!(edges_plain.len(), 2);
+        assert_eq!(edges_ts.len(), 2);
+        assert_eq!(edges_ts[0].0, edges_plain[0]);
+        assert_eq!(edges_ts[0].1, 1_700_000_005);
+        assert_eq!(edges_ts[1].0, edges_plain[1]);
+        assert_eq!(edges_ts[1].1, 1_750_000_000);
+        store2.shutdown().await.expect("shutdown 2");
     }
 }

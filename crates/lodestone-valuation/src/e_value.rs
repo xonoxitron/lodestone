@@ -288,7 +288,8 @@ impl From<RawHypothesisEProcess> for HypothesisEProcess {
         ep.log_e_value = sanitize_range(raw.log_e_value, -MAX_ABS_LOG_E, MAX_ABS_LOG_E, 0.0);
         ep.max_log_e_value = sanitize_range(raw.max_log_e_value, 0.0, MAX_ABS_LOG_E, 0.0)
             .max(ep.log_e_value.max(0.0));
-        ep.next_bet_lambda = sanitize_range(raw.next_bet_lambda, 0.0, ep.cached_max_bet_lambda, 0.0);
+        ep.next_bet_lambda =
+            sanitize_range(raw.next_bet_lambda, 0.0, ep.cached_max_bet_lambda, 0.0);
         ep.ons_grad_sq_sum = sanitize_range(raw.ons_grad_sq_sum, 1.0, 1e12, 1.0);
         ep.futility_log_e_value =
             sanitize_range(raw.futility_log_e_value, -MAX_ABS_LOG_E, MAX_ABS_LOG_E, 0.0);
@@ -521,7 +522,8 @@ impl HypothesisEProcess {
             };
         }
 
-        let progress = (self.max_log_e_value / self.cached_log_ville_threshold).clamp(0.0, 0.999_999);
+        let progress =
+            (self.max_log_e_value / self.cached_log_ville_threshold).clamp(0.0, 0.999_999);
         EProcessDecision::ContinueProbing {
             e_value: e_val,
             next_bet_lambda: self.next_bet_lambda,
@@ -963,7 +965,12 @@ impl From<RawComplianceStressMartingale> for ComplianceStressMartingale {
         let mut entries: Vec<(String, OriginStressState)> = raw
             .origins
             .into_iter()
-            .map(|(k, st)| (normalize_origin_key(&k).to_owned(), st.sanitized(lambda_max)))
+            .map(|(k, st)| {
+                (
+                    normalize_origin_key(&k).to_owned(),
+                    st.sanitized(lambda_max),
+                )
+            })
             .collect();
         // Retain the most recently updated origins if deserialized payload exceeds cap.
         entries.sort_by(|(ka, sa), (kb, sb)| {
@@ -981,7 +988,9 @@ impl From<RawComplianceStressMartingale> for ComplianceStressMartingale {
         let mut max_seq = raw.update_seq;
         for (k, st) in entries {
             max_seq = max_seq.max(st.last_updated_seq);
-            tracker.lru_queue.push_back((st.last_updated_seq, k.clone()));
+            tracker
+                .lru_queue
+                .push_back((st.last_updated_seq, k.clone()));
             tracker.origins.insert(k, st);
         }
         tracker.update_seq = max_seq;
@@ -1047,8 +1056,9 @@ impl ComplianceStressMartingale {
         let base_ms = sanitize_pos(sample.baseline_latency_ms, 100.0).clamp(1.0, 600_000.0);
         let obs_ms = sanitize_nonneg(sample.latency_ms, base_ms).min(600_000.0);
         let ratio = obs_ms / base_ms;
-        let latency_stress =
-            ((ratio - self.config.latency_warn_ratio) * self.cached_inv_latency_span).clamp(0.0, 0.75);
+        let latency_stress = ((ratio - self.config.latency_warn_ratio)
+            * self.cached_inv_latency_span)
+            .clamp(0.0, 0.75);
 
         status_stress.max(latency_stress).clamp(0.0, 1.0)
     }
@@ -1218,7 +1228,9 @@ impl ComplianceStressMartingale {
 
     /// Resets the compliance martingale for `origin_key` after an operator-confirmed cooldown.
     pub fn reset_after_cooldown(&mut self, origin_key: &str) -> bool {
-        self.origins.remove(normalize_origin_key(origin_key)).is_some()
+        self.origins
+            .remove(normalize_origin_key(origin_key))
+            .is_some()
     }
 
     /// Returns all currently elevated or throttle-required advisories sorted descending by e-value.
@@ -1789,7 +1801,9 @@ mod tests {
         assert!(matches!(adv.reason, Cow::Borrowed(_)));
         assert_eq!(guard.tracked_origin_count(), 1);
 
-        let looked_up = guard.advisory("").expect("blank key resolves to unknown_origin");
+        let looked_up = guard
+            .advisory("")
+            .expect("blank key resolves to unknown_origin");
         assert_eq!(looked_up.origin_key, "unknown_origin");
         assert_eq!(looked_up.observations, 1);
         assert!(guard.reset_after_cooldown("   "));
@@ -1860,8 +1874,8 @@ mod tests {
             },
             "update_seq": 1
         }"#;
-        let mut cm: ComplianceStressMartingale =
-            serde_json::from_str(corrupt_cm_json).expect("deser sanitized ComplianceStressMartingale");
+        let mut cm: ComplianceStressMartingale = serde_json::from_str(corrupt_cm_json)
+            .expect("deser sanitized ComplianceStressMartingale");
         assert!(cm.config().healthy_stress_mean >= 0.02);
         assert!(cm.config().latency_severe_ratio > cm.config().latency_warn_ratio);
         assert!(cm.advisory("").is_some());
@@ -1880,7 +1894,10 @@ mod tests {
 
         // Stress level labels & cmp_e_value_desc coverage.
         assert_eq!(ComplianceStressLevel::Healthy.as_str(), "healthy");
-        assert_eq!(ComplianceStressLevel::ElevatedWarn.as_str(), "elevated_warn");
+        assert_eq!(
+            ComplianceStressLevel::ElevatedWarn.as_str(),
+            "elevated_warn"
+        );
         assert_eq!(
             ComplianceStressLevel::ThrottleRequired.as_str(),
             "throttle_required"
@@ -2035,11 +2052,15 @@ mod tests {
             .filter(|(_, k)| cm3.origins.contains_key(k))
             .map(|(_, k)| k.as_str())
             .collect();
-        let expected_order: Vec<String> =
-            (0..15_usize).map(|i| format!("https://o{i}.example")).collect();
+        let expected_order: Vec<String> = (0..15_usize)
+            .map(|i| format!("https://o{i}.example"))
+            .collect();
         assert_eq!(
             live_order,
-            expected_order.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected_order
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
             "compaction must preserve all 15 updated live origins in exact ascending LRU order"
         );
 

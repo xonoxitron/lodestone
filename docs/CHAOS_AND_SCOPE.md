@@ -21,7 +21,7 @@ To avoid linear `O(R)` scans on large multi-program catalogs, `CompiledScopeAst`
 ### 1.2 Mandatory Rejection & Compliance Invariants
 
 1. **Exclusions Always Win:** Every candidate is tested against exclusion rules *before* include rules across domain, wildcard, URL prefix, IP, and bidirectional CIDR overlaps.
-2. **Public Suffix Rejection (`psl`):** Broad wildcards covering public suffixes (e.g. `*.com`, `*.co.uk`, `*.github.io`, `*.amazonaws.com`) are rejected fail-closed into `AssetKind::UnsupportedManual`.
+2. **Public Suffix & Non-Web Store Filtering (`psl`):** Broad wildcards covering public suffixes (e.g. `*.com`, `*.co.uk`, `*.github.io`, `*.amazonaws.com`) are rejected fail-closed into `AssetKind::UnsupportedManual`, and mobile app stores, browser extension stores (`chromewebstore.google.com`, `addons.mozilla.org`), and blockchain explorers (`etherscan.io`, `bscscan.com`, `polygonscan.com`) are safely classified away from active web targets.
 3. **Unconditional SSRF / IMDS / Transition-IPv6 Hard-Blocks:** `cidr_overlaps_hard_blocked` and `lodestone-core::net_guard` block RFC 1918, CGNAT (`100.64.0.0/10`), loopback (`127.0.0.0/8`, `::1`, unless `allow_loopback_sim` inside `demo`/tests), link-local & cloud IMDS (`169.254.0.0/16`, `100.100.100.200`, `fd00:ec2::254`, `metadata.packet.net`), 6to4 relay (`192.88.99.0/24`, `2002::/16`), IPv4-mapped/translated IPv6 (`::ffff:0:0/96`, `::ffff:0:0:0/96`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), Teredo (`2001::/32`), site-local (`fec0::/10`), and ambiguous decimal/octal/hex/shorthand IPv4 literals (`parse_ambiguous_ipv4_literal`).
 4. **Action & Automation Enforcement:** Programs marked `AutomationPolicy::PassiveOnly` or `ManualOnly` reject `ScopeAction::ActiveSafe` and `ScopeAction::AuthorizedAuthDiff`; rules with `eligible_for_submission == false` are excluded from active targeting and trigger revocation when flipped.
 5. **Pre-Drain Scope Revocation:** When `scope diff` detects removed includes, new exclusions, deleted programs, or `eligible_for_submission: true -> false` flips, `lodestone-store` drains pending batched writes and atomically transitions matching `work_units` into immutable `CancelledScopeRevoked`.
@@ -34,7 +34,7 @@ LODESTONE includes **`9` `ScopeConnector` implementations** plus `SecurityTxtFet
 
 | Connector | Auth Required | Notes |
 | :--- | :---: | :--- |
-| `BountyTargetsData` | Zero-key | Ingests public JSON snapshots for HackerOne, Bugcrowd, Intigriti, YesWeHack, and Federacy |
+| `BountyTargetsData` | Zero-key | Ingests public JSON snapshots for 4 active default platforms (`hackerone`, `bugcrowd`, `intigriti`, `yeswehack`; optional custom-mirror `federacy` via `with_platforms`) with persistent `0o600` `feed-cache.json` `ETag` `304` caching and per-platform error isolation |
 | `DiscloseIo` | Zero-key | Hydrates Gold Standard Safe Harbor (`SafeHarborTier`) & policy metadata |
 | `LocalFixture` | Offline | Deterministic JSON/TOML private or CI engagement definitions (`scope sync --offline-only`) |
 | `HackerOne`, `Bugcrowd`, `Intigriti`, `YesWeHack`, `Immunefi`, `HackenProof` | Read-only optional | Strictly read-only scope & payout metadata sync; ZERO submission endpoints or credentials |
@@ -48,7 +48,7 @@ ProjectDiscovery's public Chaos dataset (`https://chaos-data.projectdiscovery.io
 
 ### 3.1 Streaming Pipeline & Anti-Bomb Defenses
 
-1. **Conditional Polling:** Issues `If-None-Match` / `If-Modified-Since` requests via `FeedHttpClient` (`304 Not Modified` short-circuit). ETag/watermark commit occurs strictly *after* successful parse and persistence.
+1. **Conditional Polling:** Issues `If-None-Match` / `If-Modified-Since` requests via `FeedHttpClient` (`304 Not Modified` short-circuit) persisted in `0o600` `feed-cache.json` strictly *after* a full unfiltered non-dry-run pass completes without archive-limit truncation or safety rejections (never caching on `--dry-run`, `--program`, or partial `--limit` batches).
 2. **Pinned Archive URL:** `validate_chaos_zip_url` strictly accepts `^https://chaos-data\.projectdiscovery\.io/[A-Za-z0-9._-]+\.zip$` (preventing SSRF via poisoned index entries).
 3. **Pure-Rust Streaming Decompression (`zip 6.0` + `flate2/rust_backend`):**
    - Enforces profile-scaled compressed caps (`25 MiB` on `2gb`, `50 MiB` on `4gb`/`8gb`), max `512` archive entries, `32 MiB`/entry, `64 MiB`/total decompressed cap, and `100x` archive-wide compression-ratio bomb guard (`ChaosError::ZipBombRejected`).
@@ -95,11 +95,21 @@ Before spending pod worker cycles on `401 Unauthorized` or `302 /login` walls, `
 - Determines exact test-account requirements (`0`, `1`, or `2` roles for dual-role BOLA/IDOR auditing) and extracts program test-account email rules (`+wearehackerone.com`, `+bugcrowdninja.com`, `+intigriti.me`, `+yeswehack`, or `test_account_policy`).
 - `BatchLanePartitioner` partitions target batches within `PodProfile::budget().max_external_procs` and `ShardConfig::owns_asset` into 4 starvation-free lanes—dispatching pure-unauth AND the public fast-slice of `OptionalAuthHybrid` targets immediately (`ImmediateUnauth`), routing provisioned targets to `ImmediateCredentialed` (`dual_role_ready` when `>= 2` profiles), and ranking `SelfServiceAccountQueue` and `ProvisionedAccountWaitQueue` by `estimated_auth_ev_uplift_usd DESC` while tracking `wasted_auth_wall_probes_avoided`.
 
+## 7. Optional Read-Only SPA Engine & Offline HAR 1.2 Ingestion (`crates/lodestone-runner/src/browser_surface.rs`)
+
+For modern JavaScript-heavy targets, LODESTONE supports both offline browser-archive ingestion (`lodestone ingest-har --program <ID> --file <PATH>`, bounded to `<= 16 MiB`) and optional read-only `blood-browser` SPA surface rendering (auto-detected by `lodestone doctor` as `Optional SPA Engine: blood-browser`):
+- Enforces `CompiledScopeAst` + SSRF/IMDS hard-blocks on every HAR entry, reporting exact `dropped_out_of_scope` counts while persisting **zero** out-of-scope URLs and **zero** raw cookies, Authorization headers, or form/query secrets.
+- Extracts in-scope assets, forms, and passive 6-axis security posture snapshots directly into SQLite WAL v5 and `ChainGraph`.
+
 ### Quick CLI Verification Commands
 
 ```bash
 # Dry-run live Chaos public index (zero API keys, zero disk writes)
 lodestone --config deploy/pod-4gb.toml chaos sync --dry-run --json
+
+# Stream a bounded Chaos batch or single program without poisoning global ETag cache
+lodestone --config deploy/pod-4gb.toml chaos sync --limit 5 --json
+lodestone --config deploy/pod-4gb.toml chaos sync --program hackerone:shopify --json
 
 # Cold-start seed watermarks offline from sibling boresight archives
 lodestone --config deploy/pod-4gb.toml chaos seed-boresight --json
@@ -109,4 +119,7 @@ lodestone --config deploy/pod-4gb.toml scope eval https://api.example.com/v2/hea
 
 # Export verified sibling policies
 lodestone --config deploy/pod-4gb.toml scope export --program hackerone:acme --out-dir ./policies
+
+# Ingest an offline HAR 1.2 archive fail-closed (0 OOS / 0 raw secrets persisted)
+lodestone --config deploy/pod-4gb.toml ingest-har --program hackerone:acme --file ./capture.har --json
 ```

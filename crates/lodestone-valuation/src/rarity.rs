@@ -31,9 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use lodestone_core::{
-    AssetKind, AssetObservables, ProgramMetrics, ValuationBreakdown,
-};
+use lodestone_core::{AssetKind, AssetObservables, ProgramMetrics, ValuationBreakdown};
 
 use crate::ev::{sanitize_nonneg, sanitize_pos, sanitize_range};
 use crate::transfer::PriorArtSummary;

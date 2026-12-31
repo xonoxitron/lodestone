@@ -1016,11 +1016,9 @@ mod tests {
     fn oracle_proof_receipt_scrub_repro_recipe_with_preserves_receipt_id() {
         let mut proof = valid_proof(3, true);
         proof.repro_recipe = "curl -sS 'https://api.example.com/v1?x=custom_token'".into();
-        let mut receipt = OracleProofReceipt::from_verified_triplet(
-            OracleKind::HttpDifferentialReplay,
-            &proof,
-        )
-        .expect("receipt");
+        let mut receipt =
+            OracleProofReceipt::from_verified_triplet(OracleKind::HttpDifferentialReplay, &proof)
+                .expect("receipt");
         let id_before = receipt.receipt_id().to_owned();
         receipt.scrub_repro_recipe_with(|s| s.replace("custom_token", "<REDACTED>"));
         assert_eq!(receipt.receipt_id(), id_before);

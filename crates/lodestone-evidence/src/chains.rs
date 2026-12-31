@@ -22,15 +22,19 @@
 //! - **OWASP OAM Export (`export_oam_json`)**: Validates nodes and directed edges against
 //!   [`lodestone_core::OamEntityKind`], [`lodestone_core::OamRelation`], and
 //!   [`lodestone_core::is_valid_oam_relation`].
+//! - **Bounded Temporal Ego-Graph Querying (`ChainGraph::ego_neighborhood`)**: Strict per-program
+//!   1–2 hop BFS neighborhood extraction with `as_of_unix` temporal slicing, deterministic 24-hex
+//!   BLAKE3 edge IDs (`lg1\0`), Bayesian + Dinic choke-point risk enrichment, `SecretRedactor`
+//!   label/key scrubbing, and explicit [`EgoNotShown`] omission accounting.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 
 use lodestone_core::{
-    blake3_hex, deterministic_graph_node_id, is_valid_oam_relation, ChainFinding, ChainScore,
-    EvidenceError, Finding, FindingSeverity, FindingStatus, GraphEdge, GraphNode, OamEntityKind,
-    OamRelation,
+    blake3_hex, deterministic_graph_node_id, is_valid_oam_relation, sanitize_ansi_cwe150,
+    ChainFinding, ChainScore, EvidenceError, Finding, FindingSeverity, FindingStatus, GraphEdge,
+    GraphNode, OamEntityKind, OamRelation, SecretRedactor,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -39,6 +43,30 @@ use crate::dedup::canonical_host_key;
 
 /// Schema version tag emitted in OWASP OAM attack-surface graph JSON exports.
 pub const OAM_EXPORT_SCHEMA: &str = "lodestone.oam-graph/v1";
+
+/// Default BFS hop depth for [`EgoQuery`] (`1..=2`).
+pub const DEFAULT_EGO_HOPS: u8 = 1;
+
+/// Minimum allowed BFS hop depth for [`EgoQuery`].
+pub const MIN_EGO_HOPS: u8 = 1;
+
+/// Maximum allowed BFS hop depth for [`EgoQuery`].
+pub const MAX_EGO_HOPS: u8 = 2;
+
+/// Default maximum node count returned by [`ChainGraph::ego_neighborhood`].
+pub const DEFAULT_EGO_LIMIT_NODES: usize = 48;
+
+/// Maximum allowed `limit_nodes` cap for [`ChainGraph::ego_neighborhood`].
+pub const MAX_EGO_LIMIT_NODES: usize = 128;
+
+/// Default maximum edge count returned by [`ChainGraph::ego_neighborhood`].
+pub const DEFAULT_EGO_LIMIT_EDGES: usize = 96;
+
+/// Maximum allowed `limit_edges` cap for [`ChainGraph::ego_neighborhood`].
+pub const MAX_EGO_LIMIT_EDGES: usize = 256;
+
+/// Maximum number of auto-selected seed nodes when [`EgoQuery::seeds`] is empty.
+pub const DEFAULT_EGO_AUTO_SEEDS: usize = 4;
 
 /// Unbreakable structural capacity used inside the Dinic vertex-split flow network.
 const FLOW_INF: u64 = u64::MAX / 4;
@@ -455,22 +483,23 @@ impl BayesianRiskPropagator {
         }
         let is_acyclic = visited_count == n;
 
-        let (probs, iterations, converged) =
-            if let Some(compact) = CompactNoisyOrGraph::from_chain_graph(graph, program_id, &self.config) {
-                let mut scratch = compact.new_scratch();
-                scratch.excluded.copy_from_slice(&excluded_local);
-                let (max_scc_iters, all_converged) = compact.eval_all_probs_with_stats(&mut scratch);
-                let iters = if n == 0 {
-                    0
-                } else if is_acyclic {
-                    1
-                } else {
-                    max_scc_iters.max(1)
-                };
-                (scratch.probs, iters, is_acyclic || all_converged)
+        let (probs, iterations, converged) = if let Some(compact) =
+            CompactNoisyOrGraph::from_chain_graph(graph, program_id, &self.config)
+        {
+            let mut scratch = compact.new_scratch();
+            scratch.excluded.copy_from_slice(&excluded_local);
+            let (max_scc_iters, all_converged) = compact.eval_all_probs_with_stats(&mut scratch);
+            let iters = if n == 0 {
+                0
+            } else if is_acyclic {
+                1
             } else {
-                (vec![0.0_f64; n], 0, true)
+                max_scc_iters.max(1)
             };
+            (scratch.probs, iters, is_acyclic || all_converged)
+        } else {
+            (vec![0.0_f64; n], 0, true)
+        };
 
         let mut node_marginals = BTreeMap::new();
         let mut high_impact_sinks = Vec::new();
@@ -883,8 +912,8 @@ impl CompactNoisyOrGraph {
                 // Detect a simple directed cycle (every member has exact internal in-degree 1
                 // inside this SCC -> by strong connectivity it is a single directed cycle of
                 // length `m` solvable in exact `O(m)` closed form with zero fixed-point sweeps!).
-                let is_simple_cycle = (0..m)
-                    .all(|j| int_pred_offsets[j + 1] - int_pred_offsets[j] == 1);
+                let is_simple_cycle =
+                    (0..m).all(|j| int_pred_offsets[j + 1] - int_pred_offsets[j] == 1);
 
                 if is_simple_cycle {
                     // Walk forward `0 -> succ -> ...` to order cycle vertices in exact edge order.
@@ -1091,9 +1120,8 @@ impl CompactNoisyOrGraph {
                 let mut prev_p = p0;
                 for i in 1..m {
                     let s = scratch.scc_ext_surv[i];
-                    let p = (1.0
-                        - s * (1.0 - prev_p * cycle.in_edge_probs[i]).clamp(0.0, 1.0))
-                    .clamp(0.0, 1.0);
+                    let p = (1.0 - s * (1.0 - prev_p * cycle.in_edge_probs[i]).clamp(0.0, 1.0))
+                        .clamp(0.0, 1.0);
                     scratch.probs[cycle.members[i]] = p;
                     prev_p = p;
                 }
@@ -2088,6 +2116,181 @@ pub fn export_oam_json(graph: &ChainGraph, program_id: &str) -> Result<String, E
     graph.export_oam_json(program_id)
 }
 
+/// Traversal direction for bounded temporal ego-graph queries via [`ChainGraph::ego_neighborhood`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgoDirection {
+    /// Follow only outgoing directed edges (`source -> target`).
+    Out,
+    /// Follow only incoming directed edges (`source <- target`).
+    In,
+    /// Follow both outgoing and incoming directed edges.
+    #[default]
+    Both,
+}
+
+const fn default_ego_hops() -> u8 {
+    DEFAULT_EGO_HOPS
+}
+
+const fn default_ego_limit_nodes() -> usize {
+    DEFAULT_EGO_LIMIT_NODES
+}
+
+const fn default_ego_limit_edges() -> usize {
+    DEFAULT_EGO_LIMIT_EDGES
+}
+
+/// Bounded temporal ego-graph neighborhood query executed by [`ChainGraph::ego_neighborhood`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgoQuery {
+    /// Owning program identifier (strict program isolation enforced; never leaks across programs).
+    #[serde(default)]
+    pub program_id: String,
+    /// Seed `node_id`s to expand from; when empty, auto-selects up to 4 top high-risk /
+    /// choke-point / sink nodes of `program_id`.
+    #[serde(default)]
+    pub seeds: Vec<String>,
+    /// Maximum BFS expansion depth, clamped to `1..=2` (default `1`).
+    #[serde(default = "default_ego_hops")]
+    pub hops: u8,
+    /// Traversal direction (`out`, `in`, or `both`; default `both`).
+    #[serde(default)]
+    pub direction: EgoDirection,
+    /// Optional edge relation kind allowlist (empty = all edge kinds; matched ASCII case-insensitively).
+    #[serde(default)]
+    pub edge_kinds: Vec<String>,
+    /// Maximum nodes returned, clamped to `1..=128` (default `48`).
+    #[serde(default = "default_ego_limit_nodes")]
+    pub limit_nodes: usize,
+    /// Maximum edges returned, clamped to `1..=256` (default `96`).
+    #[serde(default = "default_ego_limit_edges")]
+    pub limit_edges: usize,
+    /// Optional UNIX timestamp (seconds) temporal slice; edges with `created_at_unix > as_of_unix`
+    /// are excluded and counted in [`EgoNotShown::temporal_filtered_edges`].
+    #[serde(default)]
+    pub as_of_unix: Option<i64>,
+}
+
+impl Default for EgoQuery {
+    fn default() -> Self {
+        Self {
+            program_id: String::new(),
+            seeds: Vec::new(),
+            hops: DEFAULT_EGO_HOPS,
+            direction: EgoDirection::Both,
+            edge_kinds: Vec::new(),
+            limit_nodes: DEFAULT_EGO_LIMIT_NODES,
+            limit_edges: DEFAULT_EGO_LIMIT_EDGES,
+            as_of_unix: None,
+        }
+    }
+}
+
+/// Risk-enriched node emitted inside [`EgoGraphResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EgoNode {
+    /// Deterministic graph `node_id`.
+    pub node_id: String,
+    /// Secret-scrubbed canonical asset/finding key.
+    pub canonical_key: String,
+    /// Secret-scrubbed human-readable display label.
+    pub label: String,
+    /// Entity kind (`"fqdn"`, `"url"`, `"finding"`, `"sast_sink"`, `"cve_prior"`, etc.).
+    pub kind: String,
+    /// BFS hop distance from the nearest seed (`0` for seeds, `1..=hops` for neighbors).
+    pub hop: u8,
+    /// True if this node served as a query seed (explicit or auto-selected).
+    pub is_seed: bool,
+    /// True if this node carries at least one high-impact sink capability.
+    pub is_sink: bool,
+    /// True if this node belongs to the Dinic minimum-effort choke-point cut for `program_id`.
+    pub is_choke_point: bool,
+    /// Noisy-OR Bayesian marginal compromise probability $P(v) \in [0.0, 1.0]$.
+    pub marginal_risk: f64,
+    /// Normalized marginal risk / counterfactual contribution share in `[0.0, 1.0]`.
+    pub shapley_share: f64,
+}
+
+/// Directed edge emitted inside [`EgoGraphResponse`] with a deterministic 24-hex BLAKE3 `edge_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EgoEdge {
+    /// Deterministic 24-hex BLAKE3 edge identifier (`blake3("lg1\0" || program_id || "\0" || source_id || "\0" || target_id || "\0" || kind)[..24]`).
+    pub edge_id: String,
+    /// Source `node_id` (guaranteed present in [`EgoGraphResponse::nodes`]).
+    pub source_id: String,
+    /// Target `node_id` (guaranteed present in [`EgoGraphResponse::nodes`]).
+    pub target_id: String,
+    /// Secret-scrubbed edge relation kind (`"SERVES"`, `"HAS_FINDING"`, `"MAPS_TO_REPO"`, etc.).
+    pub kind: String,
+    /// Effective intrinsic exploit/transition probability $p_{uv} \in (0.0, 1.0)$.
+    pub probability: f64,
+    /// UNIX timestamp (seconds) when this edge was first recorded in the graph (`0` if unspecified).
+    pub created_at_unix: i64,
+}
+
+/// Explicit omission accounting for bounded temporal ego-graph queries (`NEVER_MOCK` honesty).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EgoNotShown {
+    /// Candidate edges among returned nodes omitted because `limit_edges` was reached.
+    pub edges_clipped: usize,
+    /// Reachable frontier neighbor nodes (or excess seeds) omitted because `limit_nodes` was reached.
+    pub frontier_clipped: usize,
+    /// Requested seeds that were unknown, synthetic, out-of-scope, or belonged to another program.
+    pub dangling_nodes: usize,
+    /// Unique reachable/induced edges excluded solely because `created_at_unix > as_of_unix`.
+    pub temporal_filtered_edges: usize,
+}
+
+/// Bounded temporal ego-graph neighborhood response emitted by [`ChainGraph::ego_neighborhood`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EgoGraphResponse {
+    /// Owning program identifier.
+    pub program_id: String,
+    /// Effective clamped BFS hop depth (`1..=2`).
+    pub hops: u8,
+    /// Temporal cutoff applied to edges (`None` = live latest graph).
+    pub as_of_unix: Option<i64>,
+    /// Bounded risk-enriched nodes with secret-scrubbed labels/keys.
+    pub nodes: Vec<EgoNode>,
+    /// Bounded directed edges among returned nodes with deterministic `edge_id`s.
+    pub edges: Vec<EgoEdge>,
+    /// Exact counts of clipped nodes/edges, dangling seeds, and temporally filtered edges.
+    pub not_shown: EgoNotShown,
+    /// Total non-synthetic, in-scope nodes belonging to `program_id`.
+    pub total_program_nodes: usize,
+    /// Total directed edges between non-synthetic, in-scope nodes belonging to `program_id`.
+    pub total_program_edges: usize,
+}
+
+/// Computes a deterministic 24-hex BLAKE3 edge identifier for [`EgoEdge`].
+///
+/// Uses domain-separated null-delimited preimage:
+/// `blake3("lg1\0" || program_id || "\0" || source_id || "\0" || target_id || "\0" || kind)[..24]`.
+#[must_use]
+pub fn deterministic_edge_id(
+    program_id: &str,
+    source_id: &str,
+    target_id: &str,
+    kind: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"lg1\0");
+    hasher.update(program_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(source_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(target_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(kind.as_bytes());
+    let hex_full = hasher.finalize().to_hex();
+    hex_full
+        .as_str()
+        .get(..24)
+        .unwrap_or(hex_full.as_str())
+        .to_owned()
+}
+
 #[derive(Debug, Clone)]
 struct IndexedNode {
     node: GraphNode,
@@ -2107,12 +2310,17 @@ struct AdjEdge {
     relation: String,
     weight_millis: u32,
     explicit_prob: Option<f64>,
+    created_at_unix: Option<i64>,
 }
 
 impl AdjEdge {
     fn effective_prob(&self) -> f64 {
         self.explicit_prob
             .unwrap_or_else(|| prob_from_weight_millis(self.weight_millis))
+    }
+
+    fn effective_created_at_unix(&self) -> i64 {
+        self.created_at_unix.unwrap_or(0)
     }
 }
 
@@ -2369,7 +2577,10 @@ impl ChainGraph {
     }
 
     /// Returns `(node_id, canonical_key)` for every non-synthetic node belonging to `program_id`.
-    pub(crate) fn non_synthetic_program_node_keys(&self, program_id: &str) -> Vec<(String, String)> {
+    pub(crate) fn non_synthetic_program_node_keys(
+        &self,
+        program_id: &str,
+    ) -> Vec<(String, String)> {
         let Some(prog_indices) = self.program_nodes.get(program_id) else {
             return Vec::new();
         };
@@ -2553,7 +2764,15 @@ impl ChainGraph {
     ///
     /// Returns `false` if either endpoint is absent, identical, or belongs to a different program.
     pub fn add_edge(&mut self, edge: GraphEdge) -> bool {
-        self.add_edge_internal(edge, None)
+        self.add_edge_internal(edge, None, None)
+    }
+
+    /// Adds a directed [`GraphEdge`] with an explicit UNIX creation timestamp (seconds) used for
+    /// `as_of_unix` temporal slicing in [`ChainGraph::ego_neighborhood`].
+    ///
+    /// Returns `false` if either endpoint is absent, identical, or belongs to a different program.
+    pub fn add_edge_at(&mut self, edge: GraphEdge, created_at_unix: i64) -> bool {
+        self.add_edge_internal(edge, None, Some(created_at_unix))
     }
 
     /// Adds a directed [`GraphEdge`] with an explicit intrinsic success probability
@@ -2566,10 +2785,33 @@ impl ChainGraph {
         } else {
             None
         };
-        self.add_edge_internal(edge, sanitized)
+        self.add_edge_internal(edge, sanitized, None)
     }
 
-    fn add_edge_internal(&mut self, edge: GraphEdge, explicit_prob: Option<f64>) -> bool {
+    /// Adds a directed [`GraphEdge`] with both an explicit intrinsic success probability
+    /// $p_{uv} \in (0, 1)$ and an explicit UNIX creation timestamp (seconds).
+    ///
+    /// Non-finite probabilities (`NaN`, `±Inf`) fall back safely to the normalized cost prior.
+    pub fn add_edge_with_probability_at(
+        &mut self,
+        edge: GraphEdge,
+        success_prob: f64,
+        created_at_unix: i64,
+    ) -> bool {
+        let sanitized = if success_prob.is_finite() {
+            Some(success_prob.clamp(1e-6, 1.0 - 1e-6))
+        } else {
+            None
+        };
+        self.add_edge_internal(edge, sanitized, Some(created_at_unix))
+    }
+
+    fn add_edge_internal(
+        &mut self,
+        edge: GraphEdge,
+        explicit_prob: Option<f64>,
+        created_at_unix: Option<i64>,
+    ) -> bool {
         let (Some(&src), Some(&dst)) = (
             self.id_to_idx.get(&edge.src_node_id),
             self.id_to_idx.get(&edge.dst_node_id),
@@ -2587,6 +2829,10 @@ impl ChainGraph {
             if let Some(p) = explicit_prob {
                 existing.explicit_prob = Some(existing.explicit_prob.map_or(p, |cur| cur.max(p)));
             }
+            if let Some(ts) = created_at_unix {
+                existing.created_at_unix =
+                    Some(existing.created_at_unix.map_or(ts, |cur| cur.min(ts)));
+            }
         } else {
             let pos = self.adj[src].len();
             self.adj[src].push(AdjEdge {
@@ -2594,6 +2840,7 @@ impl ChainGraph {
                 relation: edge.relation,
                 weight_millis: weight,
                 explicit_prob,
+                created_at_unix,
             });
             self.edge_index.insert(dedup_key, pos);
         }
@@ -2669,13 +2916,17 @@ impl ChainGraph {
                 .push(idx);
         }
 
-        let _ = self.add_edge(GraphEdge {
-            src_node_id: host_node_id.clone(),
-            dst_node_id: url_node_id.clone(),
-            relation: "SERVES".into(),
-            weight_millis: 50,
-        });
-        let _ = self.add_edge_with_probability(
+        let created_ts = finding.first_seen_unix;
+        let _ = self.add_edge_at(
+            GraphEdge {
+                src_node_id: host_node_id.clone(),
+                dst_node_id: url_node_id.clone(),
+                relation: "SERVES".into(),
+                weight_millis: 50,
+            },
+            created_ts,
+        );
+        let _ = self.add_edge_with_probability_at(
             GraphEdge {
                 src_node_id: url_node_id,
                 dst_node_id: finding_node_id.clone(),
@@ -2683,15 +2934,24 @@ impl ChainGraph {
                 weight_millis: 50,
             },
             finding_prob,
+            created_ts,
         );
-        let _ = self.add_edge(GraphEdge {
-            src_node_id: finding_node_id.clone(),
-            dst_node_id: host_node_id,
-            relation: "AFFECTS_HOST".into(),
-            weight_millis: 100,
-        });
+        let _ = self.add_edge_at(
+            GraphEdge {
+                src_node_id: finding_node_id.clone(),
+                dst_node_id: host_node_id,
+                relation: "AFFECTS_HOST".into(),
+                weight_millis: 100,
+            },
+            created_ts,
+        );
 
-        self.link_same_org_boundary_findings(&finding.program_id, &finding_node_id, &host);
+        self.link_same_org_boundary_findings(
+            &finding.program_id,
+            &finding_node_id,
+            &host,
+            Some(created_ts),
+        );
     }
 
     /// Correlates a white-box `ironforge` SAST sink signal with live ASM routes/URLs in the same
@@ -3529,6 +3789,513 @@ impl ChainGraph {
         Ok(rendered)
     }
 
+    /// Executes a strictly program-isolated, bounded 1–2 hop temporal ego-graph query.
+    ///
+    /// Guarantees:
+    /// - Strict `program_id` isolation: unknown, out-of-scope, synthetic, or cross-program seeds
+    ///   are counted in [`EgoNotShown::dangling_nodes`] and never leak data across programs.
+    /// - Empty `query.seeds` auto-selects up to 4 top choke-point / high-impact sink / high-risk
+    ///   nodes of `program_id` so UI & MCP callers open a meaningful attack-chain view immediately.
+    /// - Enforces `hops.clamp(1, 2)`, `limit_nodes.clamp(1, 128)`, `limit_edges.clamp(1, 256)`,
+    ///   optional `edge_kinds` filtering, and `as_of_unix` temporal slicing (`created_at_unix >
+    ///   as_of_unix` excluded and recorded in [`EgoNotShown::temporal_filtered_edges`]).
+    /// - Enriches returned nodes with [`BayesianRiskPropagator`] marginal compromise probability,
+    ///   [`ChokePointMinCutAnalyzer`] min-cut choke-point status (when sinks exist), and normalized
+    ///   counterfactual marginal contribution share (`shapley_share`).
+    /// - Assigns deterministic 24-hex BLAKE3 edge IDs via [`deterministic_edge_id`] and scrubs
+    ///   every returned `canonical_key`, `label`, and `kind` through [`SecretRedactor`].
+    #[must_use]
+    pub fn ego_neighborhood(&self, query: &EgoQuery) -> EgoGraphResponse {
+        let hops = query.hops.clamp(MIN_EGO_HOPS, MAX_EGO_HOPS);
+        let limit_nodes = query.limit_nodes.clamp(1, MAX_EGO_LIMIT_NODES);
+        let limit_edges = query.limit_edges.clamp(1, MAX_EGO_LIMIT_EDGES);
+
+        let Some(prog_indices) = self.program_nodes.get(&query.program_id) else {
+            let mut seen_seeds: HashSet<&str> = HashSet::with_capacity(query.seeds.len());
+            let mut dangling_nodes = 0_usize;
+            for seed in &query.seeds {
+                if seen_seeds.insert(seed.as_str()) {
+                    dangling_nodes += 1;
+                }
+            }
+            return EgoGraphResponse {
+                program_id: query.program_id.clone(),
+                hops,
+                as_of_unix: query.as_of_unix,
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                not_shown: EgoNotShown {
+                    dangling_nodes,
+                    ..EgoNotShown::default()
+                },
+                total_program_nodes: 0,
+                total_program_edges: 0,
+            };
+        };
+
+        // 1. Collect real, non-synthetic, in-scope nodes belonging strictly to `query.program_id`.
+        let mut real_nodes: Vec<usize> = Vec::with_capacity(prog_indices.len());
+        let mut real_node_set: HashSet<usize> = HashSet::with_capacity(prog_indices.len());
+        for &idx in prog_indices {
+            let Some(idx_node) = self.nodes.get(idx) else {
+                continue;
+            };
+            if idx_node.is_synthetic_hub
+                || idx_node.node.program_id != query.program_id
+                || idx_node.node.scope_distance > self.config.max_scope_distance
+            {
+                continue;
+            }
+            real_nodes.push(idx);
+            real_node_set.insert(idx);
+        }
+        let total_program_nodes = real_nodes.len();
+
+        // Build program-local reverse adjacency over real edges and count total program edges.
+        let mut rev_adj: HashMap<usize, Vec<(usize, usize)>> =
+            HashMap::with_capacity(total_program_nodes);
+        let mut real_degree: HashMap<usize, usize> = HashMap::with_capacity(total_program_nodes);
+        let mut total_program_edges = 0_usize;
+        for &u in &real_nodes {
+            if let Some(edges) = self.adj.get(u) {
+                for (edge_pos, edge) in edges.iter().enumerate() {
+                    if real_node_set.contains(&edge.dst) {
+                        total_program_edges += 1;
+                        rev_adj.entry(edge.dst).or_default().push((u, edge_pos));
+                        *real_degree.entry(u).or_insert(0) += 1;
+                        *real_degree.entry(edge.dst).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Real Bayesian marginal risk + Dinic min-cut choke points (when sinks exist)
+        //    + normalized counterfactual marginal contribution share.
+        let bayesian = BayesianRiskPropagator::new().propagate(self, &query.program_id);
+        let has_sinks = !bayesian.high_impact_sinks.is_empty();
+        let mut min_cut_set: HashSet<String> = HashSet::new();
+        let mut shapley_shares: HashMap<String, f64> = HashMap::new();
+
+        if has_sinks {
+            let cut_plan = ChokePointMinCutAnalyzer::new().analyze(self, &query.program_id);
+            for nid in &cut_plan.min_cut_nodes {
+                min_cut_set.insert(nid.clone());
+            }
+            let total_drop: f64 = cut_plan
+                .choke_point_rankings
+                .iter()
+                .map(|r| sanitize_prob_f64(r.counterfactual_risk_drop, 0.0, 0.0, f64::MAX))
+                .sum();
+            if total_drop > 1e-12 {
+                for r in &cut_plan.choke_point_rankings {
+                    let drop_val =
+                        sanitize_prob_f64(r.counterfactual_risk_drop, 0.0, 0.0, f64::MAX);
+                    let share = (drop_val / total_drop).clamp(0.0, 1.0);
+                    shapley_shares.insert(r.node_id.clone(), share);
+                }
+            } else if !cut_plan.min_cut_nodes.is_empty() && cut_plan.baseline_sink_risk > 1e-12 {
+                let equal_share = (1.0 / (cut_plan.min_cut_nodes.len() as f64)).clamp(0.0, 1.0);
+                for nid in &cut_plan.min_cut_nodes {
+                    shapley_shares.insert(nid.clone(), equal_share);
+                }
+            }
+        }
+
+        let risk_of = |idx: usize| -> f64 {
+            self.nodes
+                .get(idx)
+                .and_then(|n| bayesian.node_marginals.get(&n.node.node_id).copied())
+                .map_or(0.0, |p| sanitize_prob_f64(p, 0.0, 0.0, 1.0))
+        };
+        let share_of = |idx: usize| -> f64 {
+            self.nodes
+                .get(idx)
+                .and_then(|n| shapley_shares.get(&n.node.node_id).copied())
+                .map_or(0.0, |s| sanitize_prob_f64(s, 0.0, 0.0, 1.0))
+        };
+        let is_choke_of = |idx: usize| -> bool {
+            self.nodes
+                .get(idx)
+                .is_some_and(|n| min_cut_set.contains(&n.node.node_id))
+        };
+        let is_sink_of = |idx: usize| -> bool {
+            self.nodes
+                .get(idx)
+                .is_some_and(|n| n.capabilities.iter().any(|c| c.is_high_impact_sink()))
+        };
+        let is_entry_of = |idx: usize| -> bool {
+            self.nodes
+                .get(idx)
+                .is_some_and(|n| n.capabilities.iter().any(|c| c.is_entry_capability()))
+        };
+
+        // 3. Resolve explicit seeds (strictly isolated to `query.program_id`) or auto-select up to 4.
+        let mut dangling_nodes = 0_usize;
+        let mut seed_indices: Vec<usize> = Vec::new();
+        if query.seeds.is_empty() {
+            let mut ranked = real_nodes.clone();
+            ranked.sort_by(|&a, &b| {
+                is_choke_of(b)
+                    .cmp(&is_choke_of(a))
+                    .then_with(|| is_sink_of(b).cmp(&is_sink_of(a)))
+                    .then_with(|| risk_of(b).total_cmp(&risk_of(a)))
+                    .then_with(|| share_of(b).total_cmp(&share_of(a)))
+                    .then_with(|| is_entry_of(b).cmp(&is_entry_of(a)))
+                    .then_with(|| {
+                        real_degree
+                            .get(&b)
+                            .copied()
+                            .unwrap_or(0)
+                            .cmp(&real_degree.get(&a).copied().unwrap_or(0))
+                    })
+                    .then_with(|| {
+                        let ka = self
+                            .nodes
+                            .get(a)
+                            .map_or("", |n| n.node.canonical_key.as_str());
+                        let kb = self
+                            .nodes
+                            .get(b)
+                            .map_or("", |n| n.node.canonical_key.as_str());
+                        ka.cmp(kb)
+                    })
+                    .then_with(|| {
+                        let ia = self.nodes.get(a).map_or("", |n| n.node.node_id.as_str());
+                        let ib = self.nodes.get(b).map_or("", |n| n.node.node_id.as_str());
+                        ia.cmp(ib)
+                    })
+            });
+            seed_indices.extend(
+                ranked
+                    .into_iter()
+                    .take(DEFAULT_EGO_AUTO_SEEDS.min(limit_nodes)),
+            );
+        } else {
+            let mut seen_inputs: HashSet<&str> = HashSet::with_capacity(query.seeds.len());
+            let mut seen_idx: HashSet<usize> = HashSet::with_capacity(query.seeds.len());
+            for raw_seed in &query.seeds {
+                if !seen_inputs.insert(raw_seed.as_str()) {
+                    continue;
+                }
+                match self.id_to_idx.get(raw_seed).copied() {
+                    Some(idx) if real_node_set.contains(&idx) => {
+                        if seen_idx.insert(idx) {
+                            seed_indices.push(idx);
+                        }
+                    }
+                    _ => {
+                        dangling_nodes += 1;
+                    }
+                }
+            }
+        }
+
+        if seed_indices.is_empty() {
+            return EgoGraphResponse {
+                program_id: query.program_id.clone(),
+                hops,
+                as_of_unix: query.as_of_unix,
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                not_shown: EgoNotShown {
+                    dangling_nodes,
+                    ..EgoNotShown::default()
+                },
+                total_program_nodes,
+                total_program_edges,
+            };
+        }
+
+        // Prepare optional case-insensitive `edge_kinds` allowlist.
+        let allowed_edge_kinds: Option<HashSet<String>> = if query.edge_kinds.is_empty() {
+            None
+        } else {
+            Some(
+                query
+                    .edge_kinds
+                    .iter()
+                    .map(|k| k.trim().to_ascii_lowercase())
+                    .collect(),
+            )
+        };
+        let edge_kind_matches = |rel: &str| -> bool {
+            allowed_edge_kinds
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&rel.to_ascii_lowercase()))
+        };
+
+        // 4. Level-by-level bounded BFS up to `hops` with deterministic risk/probability ordering.
+        let mut node_hop: HashMap<usize, u8> = HashMap::with_capacity(limit_nodes);
+        let mut included_order: Vec<usize> = Vec::with_capacity(limit_nodes);
+        let mut seed_set: HashSet<usize> = HashSet::with_capacity(seed_indices.len());
+        let mut clipped_frontier: HashSet<usize> = HashSet::new();
+        let mut temporal_filtered_set: HashSet<(usize, usize)> = HashSet::new();
+
+        for &s in &seed_indices {
+            if included_order.len() < limit_nodes {
+                if let std::collections::hash_map::Entry::Vacant(slot) = node_hop.entry(s) {
+                    slot.insert(0);
+                    seed_set.insert(s);
+                    included_order.push(s);
+                }
+            } else if !node_hop.contains_key(&s) {
+                clipped_frontier.insert(s);
+            }
+        }
+
+        let mut current_level: Vec<usize> = included_order.clone();
+        for depth in 1..=hops {
+            if current_level.is_empty() {
+                break;
+            }
+            let mut candidate_best_prob: HashMap<usize, f64> = HashMap::new();
+
+            for &u in &current_level {
+                // Outgoing edges u -> v
+                if matches!(query.direction, EgoDirection::Out | EgoDirection::Both) {
+                    if let Some(edges) = self.adj.get(u) {
+                        for (edge_pos, edge) in edges.iter().enumerate() {
+                            if !real_node_set.contains(&edge.dst) {
+                                continue;
+                            }
+                            if !edge_kind_matches(&edge.relation) {
+                                continue;
+                            }
+                            if let Some(cutoff) = query.as_of_unix {
+                                if edge.effective_created_at_unix() > cutoff {
+                                    temporal_filtered_set.insert((u, edge_pos));
+                                    continue;
+                                }
+                            }
+                            let v = edge.dst;
+                            if node_hop.contains_key(&v) {
+                                continue;
+                            }
+                            let p = edge.effective_prob();
+                            candidate_best_prob
+                                .entry(v)
+                                .and_modify(|cur| {
+                                    if p > *cur {
+                                        *cur = p;
+                                    }
+                                })
+                                .or_insert(p);
+                        }
+                    }
+                }
+
+                // Incoming edges src -> u
+                if matches!(query.direction, EgoDirection::In | EgoDirection::Both) {
+                    if let Some(in_edges) = rev_adj.get(&u) {
+                        for &(src, edge_pos) in in_edges {
+                            let Some(edge) = self.adj.get(src).and_then(|v| v.get(edge_pos)) else {
+                                continue;
+                            };
+                            if !edge_kind_matches(&edge.relation) {
+                                continue;
+                            }
+                            if let Some(cutoff) = query.as_of_unix {
+                                if edge.effective_created_at_unix() > cutoff {
+                                    temporal_filtered_set.insert((src, edge_pos));
+                                    continue;
+                                }
+                            }
+                            if node_hop.contains_key(&src) {
+                                continue;
+                            }
+                            let p = edge.effective_prob();
+                            candidate_best_prob
+                                .entry(src)
+                                .and_modify(|cur| {
+                                    if p > *cur {
+                                        *cur = p;
+                                    }
+                                })
+                                .or_insert(p);
+                        }
+                    }
+                }
+            }
+
+            let mut candidates: Vec<(usize, f64)> = candidate_best_prob.into_iter().collect();
+            candidates.sort_by(|&(va, pa), &(vb, pb)| {
+                risk_of(vb)
+                    .total_cmp(&risk_of(va))
+                    .then_with(|| pb.total_cmp(&pa))
+                    .then_with(|| is_choke_of(vb).cmp(&is_choke_of(va)))
+                    .then_with(|| is_sink_of(vb).cmp(&is_sink_of(va)))
+                    .then_with(|| {
+                        let ka = self
+                            .nodes
+                            .get(va)
+                            .map_or("", |n| n.node.canonical_key.as_str());
+                        let kb = self
+                            .nodes
+                            .get(vb)
+                            .map_or("", |n| n.node.canonical_key.as_str());
+                        ka.cmp(kb)
+                    })
+                    .then_with(|| {
+                        let ia = self.nodes.get(va).map_or("", |n| n.node.node_id.as_str());
+                        let ib = self.nodes.get(vb).map_or("", |n| n.node.node_id.as_str());
+                        ia.cmp(ib)
+                    })
+            });
+
+            let mut next_level: Vec<usize> = Vec::new();
+            for (v, _) in candidates {
+                if included_order.len() < limit_nodes {
+                    node_hop.insert(v, depth);
+                    included_order.push(v);
+                    next_level.push(v);
+                } else {
+                    clipped_frontier.insert(v);
+                }
+            }
+            current_level = next_level;
+        }
+
+        // 5. Collect directed edges among included nodes respecting direction, edge_kinds, & as_of.
+        let redactor = SecretRedactor::new();
+        struct RankedEgoEdge {
+            edge: EgoEdge,
+            endpoint_risk_sum: f64,
+            min_hop: u8,
+            src_key: String,
+            dst_key: String,
+        }
+
+        let mut candidate_edges: Vec<RankedEgoEdge> = Vec::new();
+        for &u in &included_order {
+            let Some(&hop_u) = node_hop.get(&u) else {
+                continue;
+            };
+            let Some(u_node) = self.nodes.get(u) else {
+                continue;
+            };
+            let Some(edges) = self.adj.get(u) else {
+                continue;
+            };
+            for (edge_pos, edge) in edges.iter().enumerate() {
+                let v = edge.dst;
+                let Some(&hop_v) = node_hop.get(&v) else {
+                    continue;
+                };
+                let direction_ok = match query.direction {
+                    EgoDirection::Both => true,
+                    EgoDirection::Out => hop_u < hops,
+                    EgoDirection::In => hop_v < hops,
+                };
+                if !direction_ok {
+                    continue;
+                }
+                if !edge_kind_matches(&edge.relation) {
+                    continue;
+                }
+                let created_ts = edge.effective_created_at_unix();
+                if let Some(cutoff) = query.as_of_unix {
+                    if created_ts > cutoff {
+                        temporal_filtered_set.insert((u, edge_pos));
+                        continue;
+                    }
+                }
+                let Some(v_node) = self.nodes.get(v) else {
+                    continue;
+                };
+                let scrubbed_kind = sanitize_ansi_cwe150(&redactor.scrub(&edge.relation));
+                let edge_id = deterministic_edge_id(
+                    &query.program_id,
+                    &u_node.node.node_id,
+                    &v_node.node.node_id,
+                    &scrubbed_kind,
+                );
+                let prob = sanitize_prob_f64(edge.effective_prob(), 0.5, 0.0, 1.0);
+                candidate_edges.push(RankedEgoEdge {
+                    edge: EgoEdge {
+                        edge_id,
+                        source_id: u_node.node.node_id.clone(),
+                        target_id: v_node.node.node_id.clone(),
+                        kind: scrubbed_kind,
+                        probability: prob,
+                        created_at_unix: created_ts,
+                    },
+                    endpoint_risk_sum: risk_of(u) + risk_of(v),
+                    min_hop: hop_u.min(hop_v),
+                    src_key: u_node.node.canonical_key.clone(),
+                    dst_key: v_node.node.canonical_key.clone(),
+                });
+            }
+        }
+
+        candidate_edges.sort_by(|a, b| {
+            b.edge
+                .probability
+                .total_cmp(&a.edge.probability)
+                .then_with(|| b.endpoint_risk_sum.total_cmp(&a.endpoint_risk_sum))
+                .then_with(|| a.min_hop.cmp(&b.min_hop))
+                .then_with(|| a.src_key.cmp(&b.src_key))
+                .then_with(|| a.dst_key.cmp(&b.dst_key))
+                .then_with(|| a.edge.kind.cmp(&b.edge.kind))
+                .then_with(|| a.edge.edge_id.cmp(&b.edge.edge_id))
+        });
+
+        let edges_clipped = candidate_edges.len().saturating_sub(limit_edges);
+        let edges: Vec<EgoEdge> = candidate_edges
+            .into_iter()
+            .take(limit_edges)
+            .map(|r| r.edge)
+            .collect();
+
+        // 6. Materialize secret-scrubbed, deterministically sorted `EgoNode`s.
+        let mut nodes: Vec<EgoNode> = Vec::with_capacity(included_order.len());
+        for &idx in &included_order {
+            let Some(idx_node) = self.nodes.get(idx) else {
+                continue;
+            };
+            let scrubbed_key = sanitize_ansi_cwe150(&redactor.scrub(&idx_node.node.canonical_key));
+            let scrubbed_label = derive_ego_node_label(&idx_node.node, &redactor);
+            let scrubbed_kind = sanitize_ansi_cwe150(&redactor.scrub(&idx_node.node.kind));
+            nodes.push(EgoNode {
+                node_id: idx_node.node.node_id.clone(),
+                canonical_key: scrubbed_key,
+                label: scrubbed_label,
+                kind: scrubbed_kind,
+                hop: node_hop.get(&idx).copied().unwrap_or(0),
+                is_seed: seed_set.contains(&idx),
+                is_sink: is_sink_of(idx),
+                is_choke_point: is_choke_of(idx),
+                marginal_risk: risk_of(idx),
+                shapley_share: share_of(idx),
+            });
+        }
+
+        nodes.sort_by(|a, b| {
+            a.hop
+                .cmp(&b.hop)
+                .then_with(|| b.is_choke_point.cmp(&a.is_choke_point))
+                .then_with(|| b.marginal_risk.total_cmp(&a.marginal_risk))
+                .then_with(|| b.shapley_share.total_cmp(&a.shapley_share))
+                .then_with(|| a.canonical_key.cmp(&b.canonical_key))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+
+        EgoGraphResponse {
+            program_id: query.program_id.clone(),
+            hops,
+            as_of_unix: query.as_of_unix,
+            nodes,
+            edges,
+            not_shown: EgoNotShown {
+                edges_clipped,
+                frontier_clipped: clipped_frontier.len(),
+                dangling_nodes,
+                temporal_filtered_edges: temporal_filtered_set.len(),
+            },
+            total_program_nodes,
+            total_program_edges,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_chain_finding(
         &self,
@@ -3601,6 +4368,7 @@ impl ChainGraph {
         program_id: &str,
         new_node_id: &str,
         new_host: &str,
+        created_at_unix: Option<i64>,
     ) {
         let Some(boundary_key) = org_boundary_key(new_host) else {
             return;
@@ -3640,23 +4408,65 @@ impl ChainGraph {
                 true,
             );
             if has_a {
-                let _ = self.add_edge(GraphEdge {
-                    src_node_id: new_node_id.to_owned(),
-                    dst_node_id: hub_id.clone(),
-                    relation: "SAME_ORG_BOUNDARY".into(),
-                    weight_millis: 50,
-                });
+                let _ = self.add_edge_internal(
+                    GraphEdge {
+                        src_node_id: new_node_id.to_owned(),
+                        dst_node_id: hub_id.clone(),
+                        relation: "SAME_ORG_BOUNDARY".into(),
+                        weight_millis: 50,
+                    },
+                    None,
+                    created_at_unix,
+                );
             }
             if has_b {
-                let _ = self.add_edge(GraphEdge {
-                    src_node_id: hub_id,
-                    dst_node_id: new_node_id.to_owned(),
-                    relation: "SAME_ORG_BOUNDARY".into(),
-                    weight_millis: 50,
-                });
+                let _ = self.add_edge_internal(
+                    GraphEdge {
+                        src_node_id: hub_id,
+                        dst_node_id: new_node_id.to_owned(),
+                        relation: "SAME_ORG_BOUNDARY".into(),
+                        weight_millis: 50,
+                    },
+                    None,
+                    created_at_unix,
+                );
             }
         }
     }
+}
+
+fn derive_ego_node_label(node: &GraphNode, redactor: &SecretRedactor) -> String {
+    let raw = if let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_str::<serde_json::Value>(&node.metadata_json)
+    {
+        map.get("label")
+            .or_else(|| map.get("title"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let sink_kind = map
+                    .get("sink_kind")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let route = map
+                    .get("route_pattern")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match (sink_kind, route) {
+                    (Some(sk), Some(rt)) => Some(format!("{sk} ({rt})")),
+                    (Some(sk), None) => Some(sk.to_owned()),
+                    _ => None,
+                }
+            })
+            .unwrap_or_else(|| node.canonical_key.clone())
+    } else {
+        node.canonical_key.clone()
+    };
+    sanitize_ansi_cwe150(&redactor.scrub(&raw))
 }
 
 /// Reusable epoch-stamped Pareto `(node, hops)` flat-`Vec` Dijkstra scratch buffer
@@ -6045,7 +6855,8 @@ mod tests {
 
         let prog = "h1:wildcard-star";
         let mut g = ChainGraph::new();
-        let url_id = deterministic_node_id(prog, "url", "https://api.acme.test/api/v2/admin/export");
+        let url_id =
+            deterministic_node_id(prog, "url", "https://api.acme.test/api/v2/admin/export");
         assert!(g.add_node_with_capabilities(
             GraphNode {
                 node_id: url_id.clone(),
@@ -6402,7 +7213,12 @@ mod tests {
         for (id, key, kind, caps) in [
             (&c1, "cyc1", "finding", vec![]),
             (&c2, "cyc2", "finding", vec![]),
-            (&e, "entry", "finding", vec![CapabilityTag::ExposedSourcemap]),
+            (
+                &e,
+                "entry",
+                "finding",
+                vec![CapabilityTag::ExposedSourcemap],
+            ),
             (&m1, "m1", "url", vec![]),
             (&m2, "m2", "url", vec![]),
             (&s, "sink", "sast_sink", vec![CapabilityTag::AuthzDriftSink]),
@@ -6619,8 +7435,7 @@ mod tests {
         };
         g_sc.ingest_finding(&f_entry);
         g_sc.ingest_finding(&f_sink);
-        let compact_sc =
-            CompactNoisyOrGraph::from_chain_graph(&g_sc, prog_sc, &cfg).expect("sc");
+        let compact_sc = CompactNoisyOrGraph::from_chain_graph(&g_sc, prog_sc, &cfg).expect("sc");
         assert!(
             compact_sc
                 .sccs
@@ -6645,8 +7460,8 @@ mod tests {
                     let end = compact_sc.pred_offsets[v + 1];
                     for k in start..end {
                         let u = compact_sc.pred_nodes[k];
-                        surv *= (1.0 - scratch_sc.probs[u] * compact_sc.pred_probs[k])
-                            .clamp(0.0, 1.0);
+                        surv *=
+                            (1.0 - scratch_sc.probs[u] * compact_sc.pred_probs[k]).clamp(0.0, 1.0);
                     }
                     (1.0 - surv).clamp(0.0, 1.0)
                 };
@@ -6679,9 +7494,7 @@ mod tests {
         assert!(ref_one.is_acyclic);
         for nid in &all_ids {
             let loc = compact_one.local_index(nid).expect("loc");
-            assert!(
-                (scratch_one.probs[loc] - ref_one.node_marginals[nid.as_str()]).abs() < 1e-12
-            );
+            assert!((scratch_one.probs[loc] - ref_one.node_marginals[nid.as_str()]).abs() < 1e-12);
         }
 
         // 3. Zero-sink graph returns 0.0 immediately and deep chain is stack-safe for Tarjan SCC.
@@ -6866,5 +7679,962 @@ mod tests {
             selected_ids, plan_ids,
             "select_remediable_players must match analyze() candidate set exactly"
         );
+    }
+
+    fn ego_node_spec(
+        program: &str,
+        kind: &str,
+        key: &str,
+        metadata_json: &str,
+    ) -> (String, GraphNode) {
+        let id = deterministic_node_id(program, kind, key);
+        let node = GraphNode {
+            node_id: id.clone(),
+            program_id: program.into(),
+            kind: kind.into(),
+            canonical_key: key.into(),
+            scope_distance: 0,
+            hop_depth: 0,
+            metadata_json: metadata_json.into(),
+        };
+        (id, node)
+    }
+
+    #[test]
+    fn ego_neighborhood_empty_seeds_auto_selects_top_choke_sink_and_high_risk_nodes() {
+        let prog = "h1:ego-autoseed";
+        let mut g = ChainGraph::new();
+
+        // Unknown program returns empty cleanly.
+        let missing = g.ego_neighborhood(&EgoQuery {
+            program_id: "h1:nonexistent".into(),
+            ..EgoQuery::default()
+        });
+        assert!(missing.nodes.is_empty());
+        assert!(missing.edges.is_empty());
+        assert_eq!(missing.total_program_nodes, 0);
+        assert_eq!(missing.total_program_edges, 0);
+        assert_eq!(missing.not_shown, EgoNotShown::default());
+
+        // Build funnel: 3 entries -> single choke point -> 2 sinks + 4 neutral low-risk nodes.
+        let (choke_id, choke_node) = ego_node_spec(prog, "finding", "choke_gateway", "{}");
+        assert!(g.add_node_with_capabilities(
+            choke_node,
+            GraphLayer::ExternalAsm,
+            &[CapabilityTag::UndocumentedRoute],
+        ));
+        assert!(g.set_node_remediation_effort(&choke_id, 5));
+
+        let mut sink_ids = Vec::new();
+        for i in 0..2 {
+            let (sid, snode) = ego_node_spec(prog, "sast_sink", &format!("sink_{i}"), "{}");
+            assert!(g.add_node_with_capabilities(
+                snode,
+                GraphLayer::IronforgeSast,
+                &[CapabilityTag::AuthzDriftSink],
+            ));
+            assert!(g.set_node_remediation_effort(&sid, 40));
+            assert!(g.add_edge_with_probability(
+                GraphEdge {
+                    src_node_id: choke_id.clone(),
+                    dst_node_id: sid.clone(),
+                    relation: "MAPS_TO_REPO".into(),
+                    weight_millis: 40,
+                },
+                0.85,
+            ));
+            sink_ids.push(sid);
+        }
+
+        for i in 0..3 {
+            let (eid, enode) = ego_node_spec(prog, "finding", &format!("entry_{i}"), "{}");
+            assert!(g.add_node_with_capabilities(
+                enode,
+                GraphLayer::ExternalAsm,
+                &[CapabilityTag::ExposedSourcemap],
+            ));
+            assert!(g.set_node_remediation_effort(&eid, 30));
+            assert!(g.add_edge_with_probability(
+                GraphEdge {
+                    src_node_id: eid,
+                    dst_node_id: choke_id.clone(),
+                    relation: "EMITS_JS".into(),
+                    weight_millis: 40,
+                },
+                0.75,
+            ));
+        }
+
+        for i in 0..4 {
+            let (_nid, nnode) = ego_node_spec(prog, "fqdn", &format!("idle{i}.acme.test"), "{}");
+            assert!(g.add_node_with_capabilities(nnode, GraphLayer::ExternalAsm, &[]));
+        }
+
+        let resp = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            ..EgoQuery::default()
+        });
+        assert_eq!(resp.total_program_nodes, 10);
+        assert_eq!(resp.total_program_edges, 5);
+        assert_eq!(resp.hops, 1);
+
+        let seeds: Vec<&EgoNode> = resp.nodes.iter().filter(|n| n.is_seed).collect();
+        assert_eq!(
+            seeds.len(),
+            DEFAULT_EGO_AUTO_SEEDS,
+            "empty seeds must auto-select up to 4 top nodes"
+        );
+        assert!(seeds.iter().all(|n| n.hop == 0));
+        assert!(
+            seeds
+                .iter()
+                .any(|n| n.node_id == choke_id && n.is_choke_point),
+            "choke point must be auto-selected as seed"
+        );
+        for sid in &sink_ids {
+            assert!(
+                seeds.iter().any(|n| &n.node_id == sid && n.is_sink),
+                "high-impact sink {sid} must be auto-selected as seed"
+            );
+        }
+        // Unconnected idle nodes must not displace connected high-risk neighborhood.
+        assert!(
+            !resp
+                .nodes
+                .iter()
+                .any(|n| n.canonical_key.starts_with("idle")),
+            "disconnected zero-risk idle nodes should not be pulled into auto-selected ego graph"
+        );
+
+        // Zero-risk plain graph (no entries/sinks) still auto-selects deterministically by degree.
+        let mut plain = ChainGraph::new();
+        let p2 = "h1:ego-plain";
+        let (hub, hub_n) = ego_node_spec(p2, "fqdn", "hub.acme.test", "{}");
+        assert!(plain.add_node(hub_n));
+        for i in 0..5 {
+            let (leaf, leaf_n) =
+                ego_node_spec(p2, "url", &format!("https://hub.acme.test/{i}"), "{}");
+            assert!(plain.add_node(leaf_n));
+            assert!(plain.add_edge(GraphEdge {
+                src_node_id: hub.clone(),
+                dst_node_id: leaf,
+                relation: "SERVES".into(),
+                weight_millis: 50,
+            }));
+        }
+        let plain_resp = plain.ego_neighborhood(&EgoQuery {
+            program_id: p2.into(),
+            ..EgoQuery::default()
+        });
+        assert_eq!(plain_resp.nodes.len(), 6);
+        assert!(plain_resp
+            .nodes
+            .iter()
+            .any(|n| n.node_id == hub && n.is_seed && n.hop == 0));
+        assert!(plain_resp
+            .nodes
+            .iter()
+            .all(|n| !n.is_choke_point && n.shapley_share == 0.0));
+    }
+
+    #[test]
+    fn ego_neighborhood_hops_one_vs_two_and_clamping() {
+        let prog = "h1:ego-hops";
+        let mut g = ChainGraph::new();
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let (id, node) =
+                ego_node_spec(prog, "url", &format!("https://app.acme.test/n{i}"), "{}");
+            assert!(g.add_node(node));
+            ids.push(id);
+        }
+        for i in 0..3 {
+            assert!(g.add_edge(GraphEdge {
+                src_node_id: ids[i].clone(),
+                dst_node_id: ids[i + 1].clone(),
+                relation: "LINKS_TO".into(),
+                weight_millis: 50,
+            }));
+        }
+
+        // hops=0 clamps to 1 -> includes n0 (hop 0) and n1 (hop 1) only.
+        let r_clamp_lo = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![ids[0].clone()],
+            hops: 0,
+            direction: EgoDirection::Out,
+            ..EgoQuery::default()
+        });
+        assert_eq!(r_clamp_lo.hops, 1);
+        let lo_ids: BTreeSet<&str> = r_clamp_lo
+            .nodes
+            .iter()
+            .map(|n| n.node_id.as_str())
+            .collect();
+        assert_eq!(lo_ids, BTreeSet::from([ids[0].as_str(), ids[1].as_str()]));
+        assert_eq!(r_clamp_lo.edges.len(), 1);
+        assert_eq!(r_clamp_lo.not_shown.frontier_clipped, 0);
+
+        // hops=9 clamps to 2 -> includes n0 (0), n1 (1), n2 (2), and excludes n3 (hop 3).
+        let r_clamp_hi = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![ids[0].clone()],
+            hops: 9,
+            direction: EgoDirection::Out,
+            ..EgoQuery::default()
+        });
+        assert_eq!(r_clamp_hi.hops, 2);
+        let hi_map: BTreeMap<&str, u8> = r_clamp_hi
+            .nodes
+            .iter()
+            .map(|n| (n.node_id.as_str(), n.hop))
+            .collect();
+        assert_eq!(hi_map.len(), 3);
+        assert_eq!(hi_map.get(ids[0].as_str()), Some(&0));
+        assert_eq!(hi_map.get(ids[1].as_str()), Some(&1));
+        assert_eq!(hi_map.get(ids[2].as_str()), Some(&2));
+        assert!(!hi_map.contains_key(ids[3].as_str()));
+        assert_eq!(r_clamp_hi.edges.len(), 2);
+    }
+
+    #[test]
+    fn ego_neighborhood_directions_out_in_both_and_cycle_edges() {
+        let prog = "h1:ego-dir";
+        let mut g = ChainGraph::new();
+        let (in2, in2_n) = ego_node_spec(prog, "fqdn", "in2.acme.test", "{}");
+        let (in1, in1_n) = ego_node_spec(prog, "fqdn", "in1.acme.test", "{}");
+        let (center, center_n) = ego_node_spec(prog, "url", "https://center.acme.test/", "{}");
+        let (out1, out1_n) = ego_node_spec(prog, "url", "https://out1.acme.test/", "{}");
+        let (out2, out2_n) = ego_node_spec(prog, "url", "https://out2.acme.test/", "{}");
+        for n in [in2_n, in1_n, center_n, out1_n, out2_n] {
+            assert!(g.add_node(n));
+        }
+
+        // Directional chain: in2 -> in1 -> center -> out1 -> out2
+        // plus reverse cycle edge out1 -> center to verify 1-hop Out excludes reverse edge!
+        for (src, dst, rel) in [
+            (&in2, &in1, "CNAME_TO"),
+            (&in1, &center, "SERVES"),
+            (&center, &out1, "EMITS_JS"),
+            (&out1, &out2, "LINKS_TO"),
+            (&out1, &center, "AFFECTS_HOST"),
+        ] {
+            assert!(g.add_edge(GraphEdge {
+                src_node_id: src.clone(),
+                dst_node_id: dst.clone(),
+                relation: rel.into(),
+                weight_millis: 50,
+            }));
+        }
+
+        // Out (1 hop): center -> out1 ONLY (excludes in1 and excludes back-edge out1 -> center).
+        let r_out1 = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![center.clone()],
+            hops: 1,
+            direction: EgoDirection::Out,
+            ..EgoQuery::default()
+        });
+        let out1_nodes: BTreeSet<&str> = r_out1.nodes.iter().map(|n| n.node_id.as_str()).collect();
+        assert_eq!(out1_nodes, BTreeSet::from([center.as_str(), out1.as_str()]));
+        assert_eq!(r_out1.edges.len(), 1);
+        assert_eq!(r_out1.edges[0].source_id, center);
+        assert_eq!(r_out1.edges[0].target_id, out1);
+
+        // In (2 hops): in2 -> in1 -> center AND out1 -> center (since out1 has an edge into center),
+        // excluding center -> out1 (hop(out1)=1 < 2? wait: out1 is hop 1 so in1->center, out1->center, in2->in1).
+        let r_in1 = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![center.clone()],
+            hops: 1,
+            direction: EgoDirection::In,
+            ..EgoQuery::default()
+        });
+        let in1_nodes: BTreeSet<&str> = r_in1.nodes.iter().map(|n| n.node_id.as_str()).collect();
+        assert_eq!(
+            in1_nodes,
+            BTreeSet::from([center.as_str(), in1.as_str(), out1.as_str()])
+        );
+        assert!(
+            r_in1.edges.iter().all(|e| e.target_id == center),
+            "1-hop In must only return edges entering center, got {:?}",
+            r_in1.edges
+        );
+        assert_eq!(r_in1.edges.len(), 2);
+
+        // Both (2 hops): reaches all 5 nodes and all 5 edges.
+        let r_both2 = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![center],
+            hops: 2,
+            direction: EgoDirection::Both,
+            ..EgoQuery::default()
+        });
+        assert_eq!(r_both2.nodes.len(), 5);
+        assert_eq!(r_both2.edges.len(), 5);
+    }
+
+    #[test]
+    fn ego_neighborhood_edge_kinds_filtering_and_case_insensitivity() {
+        let prog = "h1:ego-kinds";
+        let mut g = ChainGraph::new();
+        let (seed, seed_n) = ego_node_spec(prog, "fqdn", "api.acme.test", "{}");
+        let (n_serves, n_serves_node) =
+            ego_node_spec(prog, "url", "https://api.acme.test/v1", "{}");
+        let (n_cname, n_cname_node) = ego_node_spec(prog, "fqdn", "edge.acme.test", "{}");
+        let (n_cve, n_cve_node) = ego_node_spec(prog, "cve_prior", "CVE-2025-11111", "{}");
+        for n in [seed_n, n_serves_node, n_cname_node, n_cve_node] {
+            assert!(g.add_node(n));
+        }
+        assert!(g.add_edge(GraphEdge {
+            src_node_id: seed.clone(),
+            dst_node_id: n_serves.clone(),
+            relation: "SERVES".into(),
+            weight_millis: 50,
+        }));
+        assert!(g.add_edge(GraphEdge {
+            src_node_id: seed.clone(),
+            dst_node_id: n_cname.clone(),
+            relation: "CNAME_TO".into(),
+            weight_millis: 50,
+        }));
+        assert!(g.add_edge(GraphEdge {
+            src_node_id: seed.clone(),
+            dst_node_id: n_cve.clone(),
+            relation: "EXPOSES_CVE".into(),
+            weight_millis: 50,
+        }));
+
+        // Empty edge_kinds -> all 3 edges.
+        let r_all = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![seed.clone()],
+            hops: 1,
+            direction: EgoDirection::Out,
+            edge_kinds: Vec::new(),
+            ..EgoQuery::default()
+        });
+        assert_eq!(r_all.nodes.len(), 4);
+        assert_eq!(r_all.edges.len(), 3);
+
+        // Case-insensitive subset filter ("serves", "EXPOSES_CVE").
+        let r_filtered = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![seed.clone()],
+            hops: 1,
+            direction: EgoDirection::Out,
+            edge_kinds: vec!["serves".into(), "EXPOSES_CVE".into()],
+            ..EgoQuery::default()
+        });
+        let filtered_nodes: BTreeSet<&str> = r_filtered
+            .nodes
+            .iter()
+            .map(|n| n.node_id.as_str())
+            .collect();
+        assert_eq!(
+            filtered_nodes,
+            BTreeSet::from([seed.as_str(), n_serves.as_str(), n_cve.as_str()])
+        );
+        assert!(!filtered_nodes.contains(n_cname.as_str()));
+        assert_eq!(r_filtered.edges.len(), 2);
+
+        // Non-matching edge kind returns only the seed with 0 edges.
+        let r_none = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![seed.clone()],
+            hops: 2,
+            direction: EgoDirection::Both,
+            edge_kinds: vec!["MAPS_TO_IAC".into()],
+            ..EgoQuery::default()
+        });
+        assert_eq!(r_none.nodes.len(), 1);
+        assert_eq!(r_none.nodes[0].node_id, seed);
+        assert!(r_none.edges.is_empty());
+    }
+
+    #[test]
+    fn ego_neighborhood_as_of_unix_temporal_slicing_and_finding_timestamps() {
+        let prog = "h1:ego-temporal";
+        let mut g = ChainGraph::new();
+        let (a, a_n) = ego_node_spec(prog, "fqdn", "t0.acme.test", "{}");
+        let (b, b_n) = ego_node_spec(prog, "url", "https://t0.acme.test/old", "{}");
+        let (c, c_n) = ego_node_spec(prog, "url", "https://t0.acme.test/mid", "{}");
+        let (d, d_n) = ego_node_spec(prog, "url", "https://t0.acme.test/new", "{}");
+        for n in [a_n, b_n, c_n, d_n] {
+            assert!(g.add_node(n));
+        }
+
+        assert!(g.add_edge_with_probability_at(
+            GraphEdge {
+                src_node_id: a.clone(),
+                dst_node_id: b.clone(),
+                relation: "SERVES".into(),
+                weight_millis: 50,
+            },
+            0.8,
+            1_700_000_100,
+        ));
+        assert!(g.add_edge_at(
+            GraphEdge {
+                src_node_id: b.clone(),
+                dst_node_id: c.clone(),
+                relation: "LINKS_TO".into(),
+                weight_millis: 50,
+            },
+            1_700_000_200,
+        ));
+        assert!(g.add_edge_at(
+            GraphEdge {
+                src_node_id: a.clone(),
+                dst_node_id: d.clone(),
+                relation: "SERVES".into(),
+                weight_millis: 50,
+            },
+            1_700_000_500,
+        ));
+        // Future edge between included nodes (b -> a) at t=600.
+        assert!(g.add_edge_at(
+            GraphEdge {
+                src_node_id: b.clone(),
+                dst_node_id: a.clone(),
+                relation: "AFFECTS_HOST".into(),
+                weight_millis: 50,
+            },
+            1_700_000_600,
+        ));
+
+        // Slice at t=150 (Both, hops=2): only a->b (100) survives; b->c (200), a->d (500), b->a (600) filtered = 3!
+        let r_150 = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![a.clone()],
+            hops: 2,
+            direction: EgoDirection::Both,
+            as_of_unix: Some(1_700_000_150),
+            ..EgoQuery::default()
+        });
+        assert_eq!(r_150.as_of_unix, Some(1_700_000_150));
+        assert_eq!(r_150.nodes.len(), 2);
+        assert_eq!(r_150.edges.len(), 1);
+        assert_eq!(r_150.edges[0].created_at_unix, 1_700_000_100);
+        assert_eq!(r_150.not_shown.temporal_filtered_edges, 3);
+        assert_eq!(r_150.not_shown.frontier_clipped, 0);
+
+        // With edge_kinds=["SERVES"] at t=150: only a->d (500) matches SERVES and fails as_of -> 1!
+        let r_150_serves = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![a.clone()],
+            hops: 2,
+            direction: EgoDirection::Both,
+            edge_kinds: vec!["SERVES".into()],
+            as_of_unix: Some(1_700_000_150),
+            ..EgoQuery::default()
+        });
+        assert_eq!(r_150_serves.edges.len(), 1);
+        assert_eq!(r_150_serves.not_shown.temporal_filtered_edges, 1);
+
+        // Slice at t=250: a->b (100) and b->c (200) survive; a->d (500) and b->a (600) filtered = 2!
+        let r_250 = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![a.clone()],
+            hops: 2,
+            direction: EgoDirection::Both,
+            as_of_unix: Some(1_700_000_250),
+            ..EgoQuery::default()
+        });
+        assert_eq!(r_250.nodes.len(), 3);
+        assert_eq!(r_250.edges.len(), 2);
+        assert_eq!(r_250.not_shown.temporal_filtered_edges, 2);
+
+        // Verify `ingest_finding` automatically records `first_seen_unix` on created edges.
+        let p_find = "h1:ego-finding-ts";
+        let mut gf = ChainGraph::new();
+        let mut f_old = finding(
+            p_find,
+            "fk_old",
+            "https://shop.acme.test/early",
+            "info_leak_rule",
+            "Early leak",
+            "CWE-200",
+        );
+        f_old.first_seen_unix = 1_700_001_000;
+        let mut f_new = finding(
+            p_find,
+            "fk_new",
+            "https://shop.acme.test/late",
+            "bola_rule",
+            "Late BOLA",
+            "CWE-639",
+        );
+        f_new.first_seen_unix = 1_700_002_000;
+        gf.ingest_finding(&f_old);
+        gf.ingest_finding(&f_new);
+
+        let host_id = deterministic_node_id(p_find, "host", "shop.acme.test");
+        let r_early = gf.ego_neighborhood(&EgoQuery {
+            program_id: p_find.into(),
+            seeds: vec![host_id],
+            hops: 2,
+            direction: EgoDirection::Out,
+            as_of_unix: Some(1_700_001_500),
+            ..EgoQuery::default()
+        });
+        assert!(r_early.nodes.iter().any(|n| n.canonical_key == "fk_old"));
+        assert!(!r_early.nodes.iter().any(|n| n.canonical_key == "fk_new"));
+        assert!(r_early.not_shown.temporal_filtered_edges >= 1);
+    }
+
+    #[test]
+    fn ego_neighborhood_limits_clamping_and_exact_not_shown_accounting() {
+        let prog = "h1:ego-limits";
+        let mut g = ChainGraph::new();
+        let (center, center_n) = ego_node_spec(prog, "finding", "seed_center", "{}");
+        assert!(g.add_node_with_capabilities(
+            center_n,
+            GraphLayer::ExternalAsm,
+            &[CapabilityTag::ExposedSourcemap],
+        ));
+
+        // Attach 8 outgoing neighbors with varying probabilities + tie cases on canonical_key.
+        let specs = [
+            ("n_alpha", 0.90),
+            ("n_beta", 0.90),
+            ("n_gamma", 0.80),
+            ("n_delta", 0.70),
+            ("n_epsilon", 0.60),
+            ("n_zeta", 0.50),
+            ("n_eta", 0.40),
+            ("n_theta", 0.30),
+        ];
+        let mut neighbor_ids = Vec::new();
+        for (name, prob) in specs {
+            let (nid, node) = ego_node_spec(prog, "url", name, "{}");
+            assert!(g.add_node(node));
+            assert!(g.add_edge_with_probability(
+                GraphEdge {
+                    src_node_id: center.clone(),
+                    dst_node_id: nid.clone(),
+                    relation: "LINKS_TO".into(),
+                    weight_millis: 50,
+                },
+                prob,
+            ));
+            // Second distinct edge kind between center and each neighbor -> 16 total outgoing edges!
+            assert!(g.add_edge_with_probability(
+                GraphEdge {
+                    src_node_id: center.clone(),
+                    dst_node_id: nid.clone(),
+                    relation: "SERVES".into(),
+                    weight_millis: 80,
+                },
+                prob * 0.5,
+            ));
+            neighbor_ids.push(nid);
+        }
+
+        // Case 1: limit_nodes=4 (seed + top 3 neighbors: n_alpha, n_beta, n_gamma), limit_edges=4 (6 induced -> 2 clipped).
+        let r1 = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![center.clone()],
+            hops: 1,
+            direction: EgoDirection::Out,
+            limit_nodes: 4,
+            limit_edges: 4,
+            ..EgoQuery::default()
+        });
+        assert_eq!(r1.nodes.len(), 4);
+        assert_eq!(r1.not_shown.frontier_clipped, 5);
+        assert_eq!(r1.edges.len(), 4);
+        assert_eq!(r1.not_shown.edges_clipped, 2);
+        let returned_keys: Vec<&str> = r1.nodes.iter().map(|n| n.canonical_key.as_str()).collect();
+        assert_eq!(
+            returned_keys,
+            vec!["seed_center", "n_alpha", "n_beta", "n_gamma"]
+        );
+
+        // Every returned edge must point exclusively to returned nodes (zero dangling edges).
+        let returned_node_ids: HashSet<&str> =
+            r1.nodes.iter().map(|n| n.node_id.as_str()).collect();
+        for e in &r1.edges {
+            assert!(returned_node_ids.contains(e.source_id.as_str()));
+            assert!(returned_node_ids.contains(e.target_id.as_str()));
+        }
+
+        // Case 2: limit_nodes=0 clamps to 1 (only seed fits, all 8 neighbors clipped).
+        let r_min = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![center.clone()],
+            hops: 1,
+            direction: EgoDirection::Out,
+            limit_nodes: 0,
+            limit_edges: 0,
+            ..EgoQuery::default()
+        });
+        assert_eq!(r_min.nodes.len(), 1);
+        assert_eq!(r_min.nodes[0].node_id, center);
+        assert_eq!(r_min.not_shown.frontier_clipped, 8);
+        assert!(r_min.edges.is_empty());
+
+        // Case 3: upper clamp (128 nodes, 256 edges) verified on large star graph.
+        let p_big = "h1:ego-upper-clamp";
+        let mut g_big = ChainGraph::new();
+        let (big_seed, big_seed_n) = ego_node_spec(p_big, "fqdn", "big.acme.test", "{}");
+        assert!(g_big.add_node(big_seed_n));
+        for i in 0..140 {
+            let (nid, node) =
+                ego_node_spec(p_big, "url", &format!("https://big.acme.test/{i:03}"), "{}");
+            assert!(g_big.add_node(node));
+            for rel in ["SERVES", "LINKS_TO", "EMITS_JS"] {
+                assert!(g_big.add_edge(GraphEdge {
+                    src_node_id: big_seed.clone(),
+                    dst_node_id: nid.clone(),
+                    relation: rel.into(),
+                    weight_millis: 50,
+                }));
+            }
+        }
+        let r_big = g_big.ego_neighborhood(&EgoQuery {
+            program_id: p_big.into(),
+            seeds: vec![big_seed],
+            hops: 1,
+            direction: EgoDirection::Out,
+            limit_nodes: 999,
+            limit_edges: 999,
+            ..EgoQuery::default()
+        });
+        assert_eq!(r_big.nodes.len(), MAX_EGO_LIMIT_NODES);
+        assert_eq!(r_big.not_shown.frontier_clipped, 141 - MAX_EGO_LIMIT_NODES);
+        assert_eq!(r_big.edges.len(), MAX_EGO_LIMIT_EDGES);
+        // 127 included neighbors * 3 edges each = 381 induced edges; 381 - 256 = 125 clipped.
+        assert_eq!(
+            r_big.not_shown.edges_clipped,
+            (MAX_EGO_LIMIT_NODES - 1) * 3 - MAX_EGO_LIMIT_EDGES
+        );
+    }
+
+    #[test]
+    fn ego_neighborhood_strict_cross_program_isolation_and_dangling_nodes() {
+        let prog_a = "h1:program-alpha";
+        let prog_b = "h1:program-beta";
+        let mut g = ChainGraph::new();
+
+        let (a1, a1_n) = ego_node_spec(prog_a, "fqdn", "alpha.test", "{}");
+        let (a2, a2_n) = ego_node_spec(prog_a, "url", "https://alpha.test/api", "{}");
+        let (b1, b1_n) = ego_node_spec(prog_b, "fqdn", "secret-beta.test", "{}");
+        let (b2, b2_n) = ego_node_spec(prog_b, "url", "https://secret-beta.test/internal", "{}");
+        for n in [a1_n, a2_n, b1_n, b2_n] {
+            assert!(g.add_node(n));
+        }
+        assert!(g.add_edge(GraphEdge {
+            src_node_id: a1.clone(),
+            dst_node_id: a2.clone(),
+            relation: "SERVES".into(),
+            weight_millis: 50,
+        }));
+        assert!(g.add_edge(GraphEdge {
+            src_node_id: b1.clone(),
+            dst_node_id: b2,
+            relation: "SERVES".into(),
+            weight_millis: 50,
+        }));
+
+        // Querying program A with ONLY program B's seed + an unknown seed must NOT leak B
+        // and must NOT fall back to auto-selecting A's nodes!
+        let r_cross = g.ego_neighborhood(&EgoQuery {
+            program_id: prog_a.into(),
+            seeds: vec![b1.clone(), "unknown_seed_id".into()],
+            hops: 2,
+            direction: EgoDirection::Both,
+            ..EgoQuery::default()
+        });
+        assert!(r_cross.nodes.is_empty());
+        assert!(r_cross.edges.is_empty());
+        assert_eq!(r_cross.not_shown.dangling_nodes, 2);
+        assert_eq!(r_cross.total_program_nodes, 2);
+        assert_eq!(r_cross.total_program_edges, 1);
+
+        // Mixed valid A seed + cross-program B seed: returns A's ego graph only + dangling=1.
+        let r_mixed = g.ego_neighborhood(&EgoQuery {
+            program_id: prog_a.into(),
+            seeds: vec![a1.clone(), b1.clone()],
+            hops: 1,
+            direction: EgoDirection::Out,
+            ..EgoQuery::default()
+        });
+        assert_eq!(r_mixed.nodes.len(), 2);
+        assert!(r_mixed
+            .nodes
+            .iter()
+            .all(|n| n.node_id == a1 || n.node_id == a2));
+        assert!(r_mixed
+            .nodes
+            .iter()
+            .all(|n| !n.canonical_key.contains("beta")));
+        assert_eq!(r_mixed.edges.len(), 1);
+        assert_eq!(r_mixed.not_shown.dangling_nodes, 1);
+    }
+
+    #[test]
+    fn ego_neighborhood_choke_point_highlighting_bayesian_risk_and_shapley_share() {
+        let prog = "h1:ego-choke";
+        let mut g = ChainGraph::new();
+
+        let (e1, e1_n) = ego_node_spec(prog, "finding", "entry_sourcemap_1", "{}");
+        let (e2, e2_n) = ego_node_spec(prog, "finding", "entry_sourcemap_2", "{}");
+        let (choke, choke_n) = ego_node_spec(prog, "finding", "choke_admin_route", "{}");
+        let (sink, sink_n) = ego_node_spec(prog, "sast_sink", "sink_authz_drift", "{}");
+
+        assert!(g.add_node_with_capabilities(
+            e1_n,
+            GraphLayer::ExternalAsm,
+            &[CapabilityTag::ExposedSourcemap],
+        ));
+        assert!(g.add_node_with_capabilities(
+            e2_n,
+            GraphLayer::ExternalAsm,
+            &[CapabilityTag::ExposedSourcemap],
+        ));
+        assert!(g.add_node_with_capabilities(
+            choke_n,
+            GraphLayer::ExternalAsm,
+            &[CapabilityTag::UndocumentedRoute],
+        ));
+        assert!(g.add_node_with_capabilities(
+            sink_n,
+            GraphLayer::IronforgeSast,
+            &[CapabilityTag::AuthzDriftSink],
+        ));
+        assert!(g.set_node_remediation_effort(&e1, 20));
+        assert!(g.set_node_remediation_effort(&e2, 20));
+        assert!(g.set_node_remediation_effort(&choke, 5));
+        assert!(g.set_node_remediation_effort(&sink, 30));
+
+        assert!(g.add_edge_with_probability(
+            GraphEdge {
+                src_node_id: e1.clone(),
+                dst_node_id: choke.clone(),
+                relation: "EMITS_JS".into(),
+                weight_millis: 50,
+            },
+            0.70,
+        ));
+        assert!(g.add_edge_with_probability(
+            GraphEdge {
+                src_node_id: e2.clone(),
+                dst_node_id: choke.clone(),
+                relation: "EMITS_JS".into(),
+                weight_millis: 50,
+            },
+            0.70,
+        ));
+        assert!(g.add_edge_with_probability(
+            GraphEdge {
+                src_node_id: choke.clone(),
+                dst_node_id: sink.clone(),
+                relation: "MAPS_TO_REPO".into(),
+                weight_millis: 50,
+            },
+            0.90,
+        ));
+
+        let ref_bayes = BayesianRiskPropagator::new().propagate(&g, prog);
+        let resp = g.ego_neighborhood(&EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![choke.clone()],
+            hops: 1,
+            direction: EgoDirection::Both,
+            ..EgoQuery::default()
+        });
+        assert_eq!(resp.nodes.len(), 4);
+
+        let choke_ego = resp
+            .nodes
+            .iter()
+            .find(|n| n.node_id == choke)
+            .expect("choke node present");
+        let sink_ego = resp
+            .nodes
+            .iter()
+            .find(|n| n.node_id == sink)
+            .expect("sink node present");
+        let e1_ego = resp
+            .nodes
+            .iter()
+            .find(|n| n.node_id == e1)
+            .expect("e1 node present");
+
+        assert!(choke_ego.is_choke_point);
+        assert!(!sink_ego.is_choke_point);
+        assert!(sink_ego.is_sink);
+        assert!(!e1_ego.is_choke_point);
+
+        // Exact Bayesian marginal risk parity with BayesianRiskPropagator.
+        for node in &resp.nodes {
+            let expected = ref_bayes.node_marginals[node.node_id.as_str()];
+            assert!(
+                (node.marginal_risk - expected).abs() < 1e-12,
+                "node {} marginal_risk {} != {}",
+                node.node_id,
+                node.marginal_risk,
+                expected
+            );
+        }
+
+        // Choke point & sink cut 100% of risk while each parallel entry cuts less -> choke > entry share!
+        assert!(choke_ego.shapley_share > e1_ego.shapley_share);
+        let share_sum: f64 = resp.nodes.iter().map(|n| n.shapley_share).sum();
+        assert!(
+            (share_sum - 1.0).abs() < 1e-9,
+            "normalized marginal shares across full S->T graph must sum to 1.0, got {share_sum}"
+        );
+    }
+
+    #[test]
+    fn ego_neighborhood_deterministic_edge_id_secret_redaction_and_serde_roundtrip() {
+        let prog = "h1:ego-determinism";
+        let (n1, _) = ego_node_spec(
+            prog,
+            "url",
+            "https://api.acme.test/cb?access_token=synthetic_secret_val_12345",
+            "{}",
+        );
+        let (n2, _) = ego_node_spec(prog, "finding", "fk_auth_header_leak", "{}");
+
+        // Verify deterministic_edge_id matches exact blake3("lg1\0" || prog || "\0" || src || "\0" || dst || "\0" || kind)[..24].
+        let expected_id = {
+            let mut h = blake3::Hasher::new();
+            h.update(b"lg1\0");
+            h.update(prog.as_bytes());
+            h.update(b"\0");
+            h.update(n1.as_bytes());
+            h.update(b"\0");
+            h.update(n2.as_bytes());
+            h.update(b"\0");
+            h.update(b"HAS_FINDING");
+            h.finalize().to_hex().as_str()[..24].to_owned()
+        };
+        let actual_id = deterministic_edge_id(prog, &n1, &n2, "HAS_FINDING");
+        assert_eq!(actual_id, expected_id);
+        assert_eq!(actual_id.len(), 24);
+        assert!(actual_id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(
+            actual_id,
+            deterministic_edge_id(prog, &n2, &n1, "HAS_FINDING")
+        );
+        assert_ne!(actual_id, deterministic_edge_id(prog, &n1, &n2, "SERVES"));
+        assert_ne!(
+            actual_id,
+            deterministic_edge_id("h1:other-prog", &n1, &n2, "HAS_FINDING")
+        );
+
+        // Build two graphs inserting nodes in opposite order and verify identical ego output + secret scrubbing.
+        let build_graph = |reverse_order: bool| {
+            let mut g = ChainGraph::new();
+            let node_a = GraphNode {
+                node_id: n1.clone(),
+                program_id: prog.into(),
+                kind: "url".into(),
+                canonical_key: "https://api.acme.test/cb?access_token=synthetic_secret_val_12345"
+                    .into(),
+                scope_distance: 0,
+                hop_depth: 0,
+                metadata_json: "{}".into(),
+            };
+            let node_b = GraphNode {
+                node_id: n2.clone(),
+                program_id: prog.into(),
+                kind: "finding".into(),
+                canonical_key: "fk_auth_header_leak".into(),
+                scope_distance: 0,
+                hop_depth: 0,
+                metadata_json: serde_json::json!({
+                    "title": "\x1b[31mLeaked Authorization: Bearer synthetic_bearer_val_98765\x1b[0m"
+                })
+                .to_string(),
+            };
+            if reverse_order {
+                assert!(g.add_node(node_b));
+                assert!(g.add_node(node_a));
+            } else {
+                assert!(g.add_node(node_a));
+                assert!(g.add_node(node_b));
+            }
+            assert!(g.add_edge_with_probability_at(
+                GraphEdge {
+                    src_node_id: n1.clone(),
+                    dst_node_id: n2.clone(),
+                    relation: "HAS_FINDING".into(),
+                    weight_millis: 50,
+                },
+                0.88,
+                1_700_005_000,
+            ));
+            g
+        };
+
+        let q = EgoQuery {
+            program_id: prog.into(),
+            seeds: vec![n1.clone()],
+            hops: 1,
+            direction: EgoDirection::Out,
+            ..EgoQuery::default()
+        };
+        let r_fwd = build_graph(false).ego_neighborhood(&q);
+        let r_rev = build_graph(true).ego_neighborhood(&q);
+        assert_eq!(
+            r_fwd, r_rev,
+            "ego output must be 100% insertion-order independent"
+        );
+        assert_eq!(r_fwd.edges.len(), 1);
+        assert_eq!(r_fwd.edges[0].edge_id, expected_id);
+
+        // Verify SecretRedactor + ANSI sanitization scrubbed both canonical_key and label.
+        let url_node = r_fwd
+            .nodes
+            .iter()
+            .find(|n| n.node_id == n1)
+            .expect("url node");
+        assert!(!url_node
+            .canonical_key
+            .contains("synthetic_secret_val_12345"));
+        assert!(url_node.canonical_key.contains("<REDACTED_SECRET>"));
+        assert!(!url_node.label.contains("synthetic_secret_val_12345"));
+
+        let finding_node = r_fwd
+            .nodes
+            .iter()
+            .find(|n| n.node_id == n2)
+            .expect("finding node");
+        assert!(!finding_node.label.contains("synthetic_bearer_val_98765"));
+        assert!(!finding_node.label.contains('\x1b'));
+        assert!(finding_node.label.contains("[REDACTED]"));
+
+        // Serde checks: snake_case EgoDirection, partial JSON EgoQuery defaults, full response round-trip.
+        assert_eq!(
+            serde_json::to_string(&EgoDirection::Out).expect("ser"),
+            "\"out\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EgoDirection::In).expect("ser"),
+            "\"in\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EgoDirection::Both).expect("ser"),
+            "\"both\""
+        );
+
+        let partial_q: EgoQuery =
+            serde_json::from_str(r#"{"program_id":"h1:demo"}"#).expect("partial query");
+        assert_eq!(partial_q.program_id, "h1:demo");
+        assert_eq!(partial_q.hops, DEFAULT_EGO_HOPS);
+        assert_eq!(partial_q.direction, EgoDirection::Both);
+        assert_eq!(partial_q.limit_nodes, DEFAULT_EGO_LIMIT_NODES);
+        assert_eq!(partial_q.limit_edges, DEFAULT_EGO_LIMIT_EDGES);
+        assert!(partial_q.seeds.is_empty());
+        assert!(partial_q.edge_kinds.is_empty());
+        assert_eq!(partial_q.as_of_unix, None);
+
+        let encoded = serde_json::to_string(&r_fwd).expect("encode response");
+        let decoded: EgoGraphResponse = serde_json::from_str(&encoded).expect("decode response");
+        assert_eq!(decoded, r_fwd);
     }
 }

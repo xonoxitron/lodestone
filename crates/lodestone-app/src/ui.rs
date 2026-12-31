@@ -26,7 +26,7 @@ use anyhow::{bail, Context, Result};
 use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -34,6 +34,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream;
 use lodestone_core::{SecretRedactor, StateStore};
+use lodestone_evidence::{EgoDirection, EgoQuery};
 use rand::RngCore;
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
@@ -61,992 +62,364 @@ pub const MAX_SSE_CONNECTIONS: usize = 16;
 /// Maximum accepted JSON payload size for `POST /api/steer` (`64 KiB`).
 const MAX_STEER_BODY_BYTES: usize = 64 * 1024;
 
-/// Embedded dark cyber-precision 6-tab control console (`< 60 KB`, zero CDN, zero `innerHTML`).
-const DASHBOARD_HTML_TEMPLATE: &str = r#"<!DOCTYPE html>
+/// Embedded dark cyber-precision 6-tab live ops console (`< 60 KB`, zero CDN, zero `innerHTML`).
+const DASHBOARD_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LODESTONE — Control Deck</title>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>LODESTONE — Live Ops</title>
 <style nonce="__LODESTONE_CSP_NONCE__">
-:root{--bg:#070b12;--bg2:#0c1320;--panel:#101929;--panel2:#152136;--bd:#1f304a;--bd2:#2c4469;--fg:#e5eef9;--muted:#889fc0;--acc:#38bdf8;--ok:#34d399;--warn:#fbbf24;--err:#f87171;--vio:#a78bfa}
-*{box-sizing:border-box}
-body{margin:0;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--bg);color:var(--fg);font-variant-numeric:tabular-nums}
-.topbar{position:sticky;top:0;z-index:20;background:var(--bg2);border-bottom:1px solid var(--bd);padding:10px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
-.brand{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-h1{margin:0;font-size:14px;letter-spacing:.1em;color:var(--acc)}
-.pills,.actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.pill{padding:3px 8px;border-radius:4px;font-size:11px;border:1px solid var(--bd);background:var(--panel);color:var(--fg);white-space:nowrap}
-.pill.btn{cursor:pointer}
-.pill.btn:hover{border-color:var(--acc)}
-.pill.ok{border-color:#155e49;background:#0a221c;color:var(--ok)}
-.pill.warn{border-color:#6b4f13;background:#241c09;color:var(--warn)}
-.pill.err{border-color:#6f2328;background:#280d11;color:var(--err)}
-.pill.vio{border-color:#4c3682;background:#19122e;color:var(--vio)}
-.pill.acc{border-color:#195477;background:#0c2030;color:var(--acc)}
-button,select,input{font:inherit;font-size:12px;color:var(--fg);background:var(--panel);border:1px solid var(--bd2);border-radius:4px;padding:4px 8px}
-button{cursor:pointer}
-button:hover:not(:disabled){border-color:var(--acc);background:var(--panel2)}
-button:disabled,select:disabled,input:disabled{opacity:.45;cursor:not-allowed}
-button.sm{padding:2px 6px;font-size:11px}
-button.ok{border-color:#155e49;color:var(--ok)}
-button.warn{border-color:#6b4f13;color:var(--warn)}
-button.err{border-color:#6f2328;color:var(--err)}
-button.acc{border-color:#195477;color:var(--acc)}
-input.num{width:64px;padding:2px 5px;font-size:11px}
-input.txt{min-width:170px;padding:3px 6px;font-size:12px}
-.tabs{display:flex;gap:4px;padding:8px 16px 0;border-bottom:1px solid var(--bd);background:var(--bg2);overflow-x:auto}
-.tab{padding:7px 12px;border:1px solid transparent;border-bottom:none;border-radius:6px 6px 0 0;background:transparent;color:var(--muted);font-size:12px;white-space:nowrap}
-.tab:hover{color:var(--fg);background:var(--panel)}
-.tab.active{color:var(--acc);background:var(--bg);border-color:var(--bd);font-weight:700}
-.toast{margin:10px 16px 0;padding:8px 12px;border-radius:6px;border:1px solid var(--bd2);background:var(--panel);display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px}
-.toast.ok{border-color:#155e49;background:#0a221c;color:var(--ok)}
-.toast.err{border-color:#6f2328;background:#280d11;color:var(--err)}
-.toast.warn{border-color:#6b4f13;background:#241c09;color:var(--warn)}
-.hidden{display:none}
-main{padding:14px 16px 24px;max-width:1760px;margin:0 auto}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(460px,1fr));gap:12px}
-.stack{display:flex;flex-direction:column;gap:12px}
-section{background:var(--panel);border:1px solid var(--bd);border-radius:8px;padding:12px;min-width:0}
-.sec-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
-h2{margin:0;font-size:12px;text-transform:uppercase;letter-spacing:.09em;color:var(--muted)}
-.kv{display:grid;grid-template-columns:1fr auto;gap:5px 12px;font-size:12px}
-.kv .k{color:var(--muted)}
-.kv .v{text-align:right;word-break:break-all}
-.tbl-wrap{overflow-x:auto}
-table{width:100%;border-collapse:collapse;font-size:12px}
-th,td{text-align:left;padding:6px 6px;border-bottom:1px solid var(--bd);vertical-align:middle}
-th{color:var(--muted);font-weight:600;white-space:nowrap}
+:root{--0:#070b12;--1:#0c1320;--2:#101929;--3:#152136;--4:#1f304a;--5:#2c4469;--6:#e5eef9;--7:#889fc0;--8:#38bdf8;--9:#34d399;--a:#fbbf24;--b:#f87171;--c:#a78bfa}
+*{box-sizing:border-box}html,body{max-width:100%}
+body{margin:0;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;background:var(--0);color:var(--6);font-variant-numeric:tabular-nums}
+.topbar,.bn,.toast,.sh,.pg{display:flex;align-items:center;justify-content:space-between;gap:7px;flex-wrap:wrap}
+.topbar{position:sticky;top:0;z-index:20;background:var(--1);border-bottom:1px solid var(--4);padding:8px 12px}
+.hd,.ar,.br,.fl,.tb{display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0}
+.br{gap:7px;margin-bottom:7px}.tb{gap:7px;margin-top:8px;padding-top:8px;border-top:1px solid var(--4)}
+.p,.t,h1,th,td.nw,.ats,.tab{white-space:nowrap}
+h1{margin:0;font-size:14px;letter-spacing:.08em;color:var(--8)}
+h2{margin:0;font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--7)}
+.p,.t{display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;border:1px solid var(--4);background:var(--2);color:var(--6)}
+.t{padding:1px 5px;border-radius:3px;font-size:10px;border-color:var(--5);margin:1px 3px 1px 0;color:var(--c);background:#17122a}
+.t.m{border-color:var(--4);color:var(--7);background:var(--0)}
+.p.btn,button,.kc,.en{cursor:pointer}.p.btn:hover{border-color:var(--8)}
+.p.ok,.t.ok,.zb,.toast.ok{border-color:#155e49;background:#0a221c;color:var(--9)}
+.p.warn,.t.warn,.toast.warn,.bn{border-color:#6b4f13;background:#241c09;color:var(--a)}
+.p.err,.t.err,.toast.err{border-color:#6f2328;background:#280d11;color:var(--b)}
+.p.acc,.t.acc,.pb{border-color:#195477;background:#0c2030;color:var(--8)}
+button,select,input{font:inherit;font-size:12px;color:var(--6);background:var(--2);border:1px solid var(--5);border-radius:4px;padding:4px 7px;max-width:100%}
+button:hover:not(:disabled),.kc:hover{border-color:var(--8);background:var(--3)}
+:disabled{opacity:.45;cursor:not-allowed}button.sm{padding:2px 6px;font-size:11px}
+button.ok{border-color:#155e49;color:var(--9)}button.warn{border-color:#6b4f13;color:var(--a)}
+button.err{border-color:#6f2328;color:var(--b)}button.acc{border-color:#195477;color:var(--8)}
+button.err.cf{background:#52151a;border-color:var(--b);color:#fff;font-weight:700}
+input.num{width:56px;padding:2px 4px;font-size:11px}input.txt{min-width:0;flex:1 1 140px;padding:4px 6px}
+.tabs{display:flex;gap:4px;padding:7px 12px 0;border-bottom:1px solid var(--4);background:var(--1);overflow-x:auto}
+.tab{padding:6px 10px;border:1px solid transparent;border-bottom:0;border-radius:6px 6px 0 0;background:0 0;color:var(--7);flex:0 0 auto}
+.tab:hover{color:var(--6);background:var(--2)}.tab.active{color:var(--8);background:var(--0);border-color:var(--4);font-weight:700}
+.bn,.toast{margin:8px 12px 0;padding:8px 11px;border-radius:6px;border:1px solid var(--5);background:var(--2);font-size:12px}
+.bn{border-color:var(--a)}.zb,.pb{padding:7px 10px;border:1px solid #155e49;border-radius:6px;font-size:12px}.pb{border-color:#195477;margin-bottom:8px}
+main{padding:11px 12px 24px;max-width:1760px;margin:0 auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:10px}
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.stack{display:flex;flex-direction:column;gap:10px;min-width:0}
+section{background:var(--2);border:1px solid var(--4);border-radius:8px;padding:10px;min-width:0;max-width:100%}
+.sh{margin-bottom:7px}.pg{margin-top:7px;font-size:11px;color:var(--7)}
+.kv{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;font-size:12px}
+.kv .k,.m,.em,.ad,.sub,.ats,.kl,.ksb{color:var(--7)}.kv .k{min-width:0}.kv .v{text-align:right}
+.table-wrap{overflow-x:auto;max-width:100%}table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:5px;border-bottom:1px solid var(--4);vertical-align:middle}th{color:var(--7);font-weight:600}
+td,.kv .k,.kv .v,.asm,.at,.ad{word-break:break-word;overflow-wrap:anywhere}td.nw{word-break:normal;overflow-wrap:normal}
 tr:hover td{background:rgba(56,189,248,.04)}
-.act-row{display:flex;gap:4px;flex-wrap:wrap;align-items:center}
-.alert-item{padding:8px 10px;border:1px solid var(--bd);border-left-width:3px;border-radius:6px;background:var(--bg2);display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
-.alert-item.critical{border-left-color:var(--err)}
-.alert-item.warn{border-left-color:var(--warn)}
-.alert-item.info{border-left-color:var(--acc)}
-.alert-meta{display:flex;flex-direction:column;gap:3px;min-width:220px;flex:1}
-.alert-title{font-weight:700}
-.alert-detail{color:var(--muted);font-size:11px;word-break:break-word}
-.alert-cli{color:var(--acc);font-size:11px;word-break:break-all}
-.filters{display:flex;gap:4px;flex-wrap:wrap}
-.fbtn.active{border-color:var(--acc);color:var(--acc);background:var(--panel2)}
-#events{max-height:220px;overflow-y:auto;font-size:11px;display:flex;flex-direction:column;gap:3px}
-.ev-line{padding:3px 6px;border-radius:4px;background:var(--bg2);border:1px solid var(--bd);word-break:break-word}
-.muted{color:var(--muted)}
-.ok-t{color:var(--ok)}
-.warn-t{color:var(--warn)}
-.err-t{color:var(--err)}
-.vio-t{color:var(--vio)}
-.acc-t{color:var(--acc)}
-.zero-bar{padding:7px 12px;border:1px solid #155e49;border-radius:6px;background:#0a221c;color:var(--ok);font-size:12px}
-.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;padding-top:8px;border-top:1px solid var(--bd)}
-.empty{color:var(--muted);font-size:12px;padding:8px 2px}
-.tag{display:inline-block;padding:1px 5px;border-radius:3px;font-size:10px;border:1px solid var(--bd2);margin-right:3px;color:var(--vio);background:#17122a}
-.tag.ok{border-color:#155e49;color:var(--ok);background:#0a221c}
-.tag.warn{border-color:#6b4f13;color:var(--warn);background:#241c09}
-.tag.err{border-color:#6f2328;color:var(--err);background:#280d11}
-.tag.acc{border-color:#195477;color:var(--acc);background:#0c2030}
-.kpi-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:8px}
-.kpi-card{padding:8px 10px;border-radius:6px;border:1px solid var(--bd);background:var(--bg2);cursor:pointer;display:flex;flex-direction:column;gap:2px;text-align:left}
-.kpi-card:hover{border-color:var(--acc);background:var(--panel2)}
-.kpi-lbl{font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
-.kpi-val{font-size:14px;font-weight:700}
-.kpi-sub{font-size:10px;color:var(--muted);word-break:break-word}
+.ai,.eg{border:1px solid var(--4);border-radius:6px;background:var(--1)}
+.ai{padding:7px 9px;border-left-width:3px;display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap}
+.ai.critical{border-left-color:var(--b)}.ai.warn{border-left-color:var(--a)}.ai.info{border-left-color:var(--8)}
+.am,.as,.kc{display:flex;flex-direction:column;min-width:0}.am{gap:3px;flex:1 1 200px}.as{max-height:300px;overflow-y:auto;font-size:11px;gap:4px}
+.at{font-weight:700}.ad,.sub,.ac{font-size:11px}.ac{color:var(--8);word-break:break-all}
+.fb.active{border-color:var(--8);color:var(--8);background:var(--3)}
+.al{display:flex;align-items:baseline;gap:5px;flex-wrap:wrap;padding:4px 7px;border-radius:4px;background:var(--1);border:1px solid var(--4)}
+.ats{font-size:10px}.asm{flex:1 1 200px;min-width:0}
+.g{color:var(--9)}.w{color:var(--a)}.e{color:var(--b)}.v{color:var(--c)}.a{color:var(--8)}
+.em{font-size:12px;padding:7px 2px}.cw{display:flex;flex-wrap:wrap;gap:4px;margin-top:3px}
+.ch{display:inline-flex;align-items:center;padding:1px 6px;border-radius:10px;font-size:10px;border:1px solid #6b4f13;background:#241c09;color:var(--a);cursor:pointer;max-width:100%;word-break:break-all}
+.ch:hover:not(:disabled){border-color:var(--b);color:var(--b)}
+.ks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));gap:7px}
+.kc{padding:7px 9px;border-radius:6px;border:1px solid var(--4);background:var(--1);gap:2px;text-align:left}
+.kl{font-size:10px;text-transform:uppercase;letter-spacing:.05em}.kvv{font-size:14px;font-weight:700}.ksb{font-size:10px;word-break:break-word}
+.eg{width:100%;max-height:300px;display:block}
+.en:hover circle{filter:brightness(1.25)}.el,.ed{font-size:10px;fill:var(--6);pointer-events:none;text-anchor:middle}.ed{font-size:9px;fill:var(--7)}
+@media(max-width:1100px){.grid2{grid-template-columns:1fr}}
+@media(max-width:820px){.topbar{position:static;padding:7px 9px}.tabs{padding:6px 9px 0}main{padding:9px}th,td{padding:4px;font-size:11px}}
+.hidden{display:none!important}
+[hidden]{display:none!important}
 </style>
 </head>
 <body>
 <header class="topbar">
-<div class="brand">
-<h1>LODESTONE // CONTROL DECK</h1>
-<span id="p-meta" class="pill acc">LOADING</span>
-<span id="p-state" class="pill">INIT</span>
-<span id="p-ram" class="pill">RAM --%</span>
-<button id="p-crit" type="button" class="pill btn">CRIT 0</button>
-<button id="p-warn" type="button" class="pill btn">WARN 0</button>
-<button id="p-info" type="button" class="pill btn">INFO 0</button>
-<button id="p-rev" type="button" class="pill btn">REVIEW 0</button>
-<button id="p-gk" type="button" class="pill btn ok">GK CHAIN OK</button>
-<span id="p-ro" class="pill warn hidden">READ-ONLY</span>
-<span class="pill ok">ZERO AUTO-SUBMIT</span>
-</div>
-<div class="actions">
-<button id="btn-pause" type="button" class="warn">Pause</button>
-<button id="btn-resume" type="button" class="ok">Resume</button>
-<button id="btn-sync" type="button" class="acc">Sync Scopes</button>
-<button id="btn-refresh" type="button">Refresh</button>
-</div>
+<div class="hd"><h1>LODESTONE // LIVE OPS</h1><span id="p-meta" class="p acc"></span><span id="p-state"></span><span id="p-ram"></span><button id="p-crit"></button><button id="p-warn"></button><button id="p-rev"></button><button id="p-gk"></button><button id="p-sse" class="p btn acc">SSE</button><span id="p-ro" class="p warn hidden">READ-ONLY</span><span class="p ok">ZERO AUTO-SUBMIT</span></div>
+<div class="hd"><button id="btn-pause" class="warn">Pause</button><button id="btn-resume" class="ok">Resume</button><button id="btn-sync" class="acc" title="Online/offline sync">Sync Scopes</button><button id="btn-sync-off" title="Offline fixtures only">Offline Sync</button><button id="btn-refresh">Refresh</button></div>
 </header>
-<nav class="tabs" id="tab-bar">
-<button type="button" class="tab active" data-tab="1">1 Overview &amp; Alerts</button>
-<button type="button" class="tab" data-tab="2">2 Programs &amp; Steering</button>
-<button type="button" class="tab" data-tab="3">3 EV / Rarity / VoS</button>
-<button type="button" class="tab" data-tab="4">4 Auth Lanes &amp; Accounts</button>
-<button type="button" class="tab" data-tab="5">5 Hypotheses &amp; Findings</button>
-<button type="button" class="tab" data-tab="6">6 Gatekeeper &amp; Health</button>
-</nav>
-<div id="toast" class="toast hidden"><span id="toast-msg"></span><button id="toast-x" type="button" class="sm">Dismiss</button></div>
+<nav class="tabs" id="tab-bar"><button class="tab active" data-tab="1">1 Live Ops</button><button class="tab" data-tab="2">2 Targets &amp; Steer</button><button class="tab" data-tab="3">3 Findings &amp; Proof</button><button class="tab" data-tab="4">4 Scope &amp; Recon</button><button class="tab" data-tab="5">5 Intel &amp; Scoring</button><button class="tab" data-tab="6">6 System &amp; Tools</button></nav>
+<div id="boot-banner" class="bn hidden"><span id="boot-msg"></span><button id="btn-reload-session" class="sm warn">Reload Session</button></div>
+<div id="toast" class="toast hidden"><span id="toast-msg"></span><button id="toast-x" class="sm">Dismiss</button></div>
 <main>
 <div id="view-1" class="stack">
-<section>
-<div class="sec-head"><h2>SOTA Frontier Telemetry Summary (6 Engines)</h2><span class="pill ok">PASSIVE &bull; FIDES &bull; ZERO AUTO-SUBMIT</span></div>
-<div id="sota-kpi" class="kpi-strip"></div>
-</section>
-<section>
-<div class="sec-head"><h2>Live Actionable Alerts</h2><div class="filters" id="alert-filters"><button type="button" class="sm fbtn active" data-sev="all">All</button><button type="button" class="sm fbtn" data-sev="critical">Critical</button><button type="button" class="sm fbtn" data-sev="warn">Warn</button><button type="button" class="sm fbtn" data-sev="info">Info</button></div></div>
-<div id="alert-list" class="stack"></div>
-</section>
-<div class="grid">
-<section><div class="sec-head"><h2>Pod Watchdog &amp; Fleet Shard</h2></div><div id="pod-kv" class="kv"></div></section>
-<section><div class="sec-head"><h2>Work Queue Telemetry</h2></div><div id="wq-kv" class="kv"></div></section>
-<section><div class="sec-head"><h2>Programs, Chaos &amp; STADS</h2></div><div id="ov-kv" class="kv"></div></section>
+<section><div class="sh"><h2>Live Operations Strip</h2><span id="ops-ts" class="m"></span></div><div id="ops-kpi" class="ks"></div></section>
+<section><div class="sh"><h2>Live Activity Stream</h2><div class="ar"><span id="act-count" class="m"></span><button id="btn-act-pause" class="sm">Pause Scroll</button><span id="sse-pill" class="p acc">CONNECTING</span></div></div><div class="br fl" id="act-filters"></div><div id="activity-list" class="as"></div></section>
+<section><div class="sh"><h2>Actionable Alerts</h2><div class="fl" id="alert-filters"></div></div><div id="alert-list" class="stack"></div></section>
 </div>
-<section><div class="sec-head"><h2>Live Telemetry Stream (SSE)</h2><span id="sse-pill" class="pill acc">CONNECTING</span></div><div id="events"></div></section>
+<div id="view-2" class="stack hidden" hidden>
+<section><div class="sh"><h2>Programs &amp; Steering</h2><span class="m">Gatekeeper &bull; Hard policy caps</span></div><div class="br"><input id="prog-search" class="txt" placeholder="Search programs..."><select id="prog-plat"><option value="all">All Platforms</option></select><select id="prog-state" data-o="all:All States|active:Active|paused:Paused|halted:Halted|stuck:Stuck|boosted:Boosted"></select><select id="prog-bounty" data-o="all:Bounty & VDP|bounty:Paid Bounty|vdp:VDP Only"></select></div><table data-pg="prog" data-h="Program & Muted|State|Focus|Boost|RPS / Cap|Queue|Roles|EV|Controls"><tbody id="prog-body"></tbody></table><div class="tb"><span class="m">Mute:</span><select id="mute-prog"></select><input id="mute-asset" class="txt" placeholder="noisy.target.example"><button id="btn-mute" class="sm warn">Mute</button><button id="btn-unmute" class="sm ok">Unmute</button></div></section>
+<section><div class="sh"><h2>Priority Queue</h2><span id="rank-cap" class="m"></span></div><table data-pg="rank" data-h="Program|Asset|Stage|EV|Rarity|Steps/P|VoS|Slice|Collision"><tbody id="rank-body"></tbody></table></section>
 </div>
-<div id="view-2" class="stack hidden">
-<section>
-<div class="sec-head"><h2>Per-Bounty Live Steering (BehavioralGatekeeper Gated)</h2><span class="muted">Policy caps &amp; scope AST are non-overridable</span></div>
-<div class="tbl-wrap"><table><thead><tr><th>Program</th><th>State</th><th>Focus</th><th>Boost</th><th>RPS / Policy</th><th>Queue (Q/BO/DL)</th><th>Roles</th><th>Top EV</th><th>Controls</th></tr></thead><tbody id="prog-body"></tbody></table></div>
-<div class="toolbar"><span class="muted">Asset Mute Control:</span><select id="mute-prog"></select><input id="mute-asset" type="text" class="txt" placeholder="noisy.target.example"><button id="btn-mute" type="button" class="sm warn">Mute Asset</button><button id="btn-unmute" type="button" class="sm ok">Unmute Asset</button></div>
-</section>
-<section>
-<div class="sec-head"><h2>Competition First-Mover Half-Life &amp; Zombie-SLA Radar</h2><span id="race-pill" class="pill acc">RACE --</span></div>
-<div class="tbl-wrap"><table><thead><tr><th>Program</th><th>Half-Life (h)</th><th>1st-Mover P</th><th>Crowd &lambda; (Burst)</th><th>Urgency</th><th>SLA Verdict</th><th>Triage / Payout (h)</th><th>Throttle</th></tr></thead><tbody id="race-body"></tbody></table></div>
-</section>
+<div id="view-3" class="stack hidden" hidden>
+<div class="zb">ZERO-AUTO-SUBMISSION: Verified findings halt strictly at Pending Human Review.</div>
+<section><div class="sh"><h2>Findings &amp; Proof</h2><div class="ar"><span id="find-cap" class="m"></span><span id="cvd-pill"></span></div></div><div class="br"><input id="find-search" class="txt" placeholder="Filter findings..."><select id="find-sev" data-o="all:All Severities|critical:Critical|high:High|medium:Medium|low:Low|info:Info"></select></div><table data-pg="find" data-h="Severity|CWE|Program / Target|Oracle 3x+1|Collision|Chain Impact|Status"><tbody id="find-body"></tbody></table></section>
+<section><div class="sh"><h2>Attack-Chain Ego Graph</h2><div class="ar"><span id="ego-meta" class="m"></span><span id="ego-clip" class="hidden"></span></div></div><div class="br"><select id="ego-prog"></select><select id="ego-hops" data-o="1:1-hop|2:2-hop"></select><select id="ego-dir" data-o="both:Both|out:Out|in:In"></select><button id="btn-ego-reset" class="sm">Reset</button><span class="m">Click=center | Cyan=Seed Amber=Choke Red=Sink</span></div><div id="ego-empty" class="em"></div><svg id="ego-svg" class="eg hidden" viewBox="0 0 640 280"></svg></section>
+<div class="grid2"><section><div class="sh"><h2>Collision Pivots</h2><span id="piv-count" class="m"></span></div><table data-h="Source|Program|Collision|Top Pivot|Action"><tbody id="piv-body"></tbody></table></section><section><div class="sh"><h2>Chains &amp; Root-Cause</h2><span id="shapley-pill" class="p ok"></span></div><div id="chain-kv" class="kv"></div><table data-h="Program|Primary|Subsumed|Prev|Shapley/Syn"><tbody id="shapley-body"></tbody></table></section></div>
+<section><div class="sh"><h2>Active Hypotheses</h2><span id="hyp-cap" class="m"></span></div><table data-h="ID|Program|Target|Class|State|P(H)|Budget"><tbody id="hyp-body"></tbody></table></section>
 </div>
-<div id="view-3" class="stack hidden">
-<section>
-<div class="sec-head"><h2>EV / Rarity / Value-per-Step Queue</h2><span class="muted">Rarity 1.0–4.0x • Wald E[steps] &amp; P(reach) • Whittle • Knapsack</span></div>
-<div class="tbl-wrap"><table><thead><tr><th>Program</th><th>Asset</th><th>Stage</th><th>EV $/ps</th><th>Bandit</th><th>Rarity (1-4x)</th><th>E[steps]</th><th>P(reach)</th><th>VoS $/step</th><th>Whittle</th><th>Slice</th><th>Collision</th></tr></thead><tbody id="rank-body"></tbody></table></div>
-</section>
-<section>
-<div class="sec-head"><h2>Competition Urgency &amp; EIG-ROI Next Passive Actions</h2><span class="muted">Exact Shannon mutual information &bull; passive allowlisted probes only</span></div>
-<div class="tbl-wrap"><table><thead><tr><th>Target</th><th>Decision</th><th>Next Passive Action</th><th>EIG (bits)</th><th>EIG-ROI</th><th>Step / Risk</th><th>Race Urgency</th><th>Rationale</th></tr></thead><tbody id="eig-body"></tbody></table></div>
-</section>
+<div id="view-4" class="stack hidden" hidden>
+<div class="grid"><section><div class="sh"><h2>Scope &amp; Chaos</h2></div><div id="lane-kv" class="kv"></div></section><section><div class="sh"><h2>Sessions (Non-Secret)</h2><span id="sess-count" class="m"></span></div><table data-h="Program|Asset|Role|Headers|Expiry (UTC)|Status|Action"><tbody id="sess-body"></tbody></table></section></div>
+<div class="br"><input id="lane-search" class="txt" placeholder="Filter targets..."></div>
+<div class="grid2"><section><div class="sh"><h2>Lane 1: Unauth</h2><span id="l1-pill" class="p ok"></span></div><table data-pg="l1" data-h="Program|Asset|Surface|EPs|EV $"><tbody id="l1-body"></tbody></table></section><section><div class="sh"><h2>Lane 2: Ready Cred</h2><span id="l2-pill" class="p acc"></span></div><table data-pg="l2" data-h="Program|Asset|Surface|Roles|EV $"><tbody id="l2-body"></tbody></table></section><section><div class="sh"><h2>Lane 3: Self-Service</h2><span id="l3-pill" class="p warn"></span></div><table data-pg="l3" data-h="Program|Asset|Need|Rule|EV $|Provision"><tbody id="l3-body"></tbody></table></section><section><div class="sh"><h2>Lane 4: Provisioned Wait</h2><span id="l4-pill" class="p warn"></span></div><table data-pg="l4" data-h="Program|Asset|Need|Rule|EV $|Provision"><tbody id="l4-body"></tbody></table></section></div>
+<div class="grid2"><section><div class="sh"><h2>Test-Account ROI</h2><span class="p acc">EIG</span></div><table data-h="Target|Roles|Next Tier|Unlock EV|ROI|EIG"><tbody id="pol-roi-body"></tbody></table></section><section><div class="sh"><h2>Policy Anomalies</h2><span class="p ok">PASSIVE</span></div><table data-h="Target|Anomaly|Resource|Roles|Conf|Probe"><tbody id="pol-anom-body"></tbody></table></section></div>
 </div>
-<div id="view-4" class="stack hidden">
-<div class="grid">
-<section><div class="sec-head"><h2>Batch Partition Summary</h2></div><div id="lane-kv" class="kv"></div></section>
-<section><div class="sec-head"><h2>Provisioned Session Slots (Non-Secret)</h2></div><div class="tbl-wrap"><table><thead><tr><th>Program</th><th>Asset</th><th>Role</th><th>Headers</th><th>Status</th><th>Action</th></tr></thead><tbody id="sess-body"></tbody></table></div></section>
+<div id="view-5" class="stack hidden" hidden>
+<section><div class="sh"><h2>6-Engine Signals</h2><span class="p ok">PASSIVE &bull; FIDES</span></div><div id="sota-kpi" class="ks"></div></section>
+<div class="grid2"><section><div class="sh"><h2>Duplicate Race &amp; SLA</h2><span id="race-pill"></span></div><table data-h="Program|HL(h)|1st-M|Urg|SLA|Tri/Pay|Thr"><tbody id="race-body"></tbody></table></section><section><div class="sh"><h2>EIG-ROI Next Actions</h2><span class="m">program_id join</span></div><table data-h="Target|Decision|Action|EIG|ROI|Race|Reason"><tbody id="eig-body"></tbody></table></section></div>
+<div class="grid2"><section><div class="sh"><h2>Posture Regressions</h2><span id="drift-pill"></span></div><div id="drift-kv" class="kv"></div><table data-h="Program|Origin|Order|Delta|Regressions|Probe"><tbody id="drift-body"></tbody></table></section><section><div class="sh"><h2>Vendors &amp; Blast Radius</h2><span id="blast-pill"></span></div><div id="blast-kv" class="kv"></div><table data-h="Program|Asset|Class|Sim|EV|Gates"><tbody id="blast-body"></tbody></table></section></div>
+<div class="grid"><section><div class="sh"><h2>LeJEPA / Calibration</h2><span id="cal-pill"></span></div><div id="score-kv" class="kv"></div></section><section><div class="sh"><h2>Fleet e-BH FDR</h2><span id="fdr-pill"></span></div><div id="fdr-kv" class="kv"></div><table data-h="Rank|Program|Hypothesis|e-Val|p<=1/E"><tbody id="fdr-body"></tbody></table></section><section><div class="sh"><h2>Compliance Stress</h2><span id="stress-pill"></span></div><table data-h="Origin|Level|e-Val/Ville|RPS|Reason"><tbody id="stress-body"></tbody></table></section></div>
 </div>
-<div class="grid2">
-<section><div class="sec-head"><h2>Lane 1: Immediate Unauth</h2></div><div class="tbl-wrap"><table><thead><tr><th>Program</th><th>Asset</th><th>Surface</th><th>Endpoints</th><th>EV $</th></tr></thead><tbody id="l1-body"></tbody></table></div></section>
-<section><div class="sec-head"><h2>Lane 2: Immediate Credentialed</h2></div><div class="tbl-wrap"><table><thead><tr><th>Program</th><th>Asset</th><th>Surface</th><th>Roles</th><th>EV $</th></tr></thead><tbody id="l2-body"></tbody></table></div></section>
-<section><div class="sec-head"><h2>Lane 3: Self-Service Account Queue</h2></div><div class="tbl-wrap"><table><thead><tr><th>Program</th><th>Asset</th><th>Need</th><th>Email Rule</th><th>Uplift $</th><th>Provision</th></tr></thead><tbody id="l3-body"></tbody></table></div></section>
-<section><div class="sec-head"><h2>Lane 4: Provisioned Wait Queue</h2></div><div class="tbl-wrap"><table><thead><tr><th>Program</th><th>Asset</th><th>Need</th><th>Email Rule</th><th>Uplift $</th><th>Provision</th></tr></thead><tbody id="l4-body"></tbody></table></div></section>
-</div>
-<div class="grid2">
-<section><div class="sec-head"><h2>Marginal Test-Account ROI Planner</h2><span class="pill acc">EIG UPLIFT</span></div><div class="tbl-wrap"><table><thead><tr><th>Target</th><th>Roles</th><th>Next Tier</th><th>Unlock EV $</th><th>Top Tier ROI</th><th>EIG Gain</th></tr></thead><tbody id="pol-roi-body"></tbody></table></div></section>
-<section><div class="sec-head"><h2>Algebraic Role-Policy Anomalies (Passive)</h2><span class="pill ok">PASSIVE &bull; HUMAN REVIEW</span></div><div class="tbl-wrap"><table><thead><tr><th>Target</th><th>Anomaly</th><th>Resource / Verb</th><th>Roles</th><th>Conf</th><th>Safe Probe</th></tr></thead><tbody id="pol-anom-body"></tbody></table></div></section>
-</div>
-</div>
-<div id="view-5" class="stack hidden">
-<div class="zero-bar">ZERO-AUTO-SUBMISSION ENFORCED: All corroborated findings halt strictly at pending_human_review for manual researcher verification via bounty-report-studio.</div>
-<div class="grid">
-<section><div class="sec-head"><h2>ChainGraph, Noisy-OR &amp; Dinic Min-Cut</h2></div><div id="chain-kv" class="kv"></div></section>
-<section><div class="sec-head"><h2>Prior-Art Collision Avoidance &amp; Non-Colliding Pivots</h2></div><div class="tbl-wrap"><table><thead><tr><th>Source</th><th>Program</th><th>Collision</th><th>Top Pivot</th><th>Action</th></tr></thead><tbody id="piv-body"></tbody></table></div></section>
-</div>
-<section>
-<div class="sec-head"><h2>Posture Lattice Regressions &amp; Boiling-Frog Drift</h2><span id="drift-pill" class="pill acc">DRIFT --</span></div>
-<div id="drift-kv" class="kv"></div>
-<div class="tbl-wrap"><table><thead><tr><th>Program</th><th>Origin</th><th>Lattice</th><th>Score &Delta;</th><th>Regressions &amp; Boiling-Frog</th><th>Passive Probe</th></tr></thead><tbody id="drift-body"></tbody></table></div>
-</section>
-<section>
-<div class="sec-head"><h2>FIDES Cross-Program Blast-Radius &amp; Portfolio HHI</h2><span id="blast-pill" class="pill ok">FIDES PUBLIC+DECLASSIFIED</span></div>
-<div id="blast-kv" class="kv"></div>
-<div class="tbl-wrap"><table><thead><tr><th>Target Program</th><th>Target Asset</th><th>Class</th><th>IDF Sim</th><th>1st-Mover / Coll</th><th>Blast EV $</th><th>Mandatory Safety Gates</th></tr></thead><tbody id="blast-body"></tbody></table></div>
-</section>
-<section>
-<div class="sec-head"><h2>Shapley Root-Cause Consolidated CVD Bundles</h2><span id="shapley-pill" class="pill ok">SELF-DUPS 0</span></div>
-<div id="shapley-kv" class="kv"></div>
-<div class="tbl-wrap"><table><thead><tr><th>Program</th><th>Primary Root Cause</th><th>Subsumed Symptoms</th><th>Prevented</th><th>Shapley / Synergy</th><th>Causal Signals</th></tr></thead><tbody id="shapley-body"></tbody></table></div>
-</section>
-<section><div class="sec-head"><h2>Human-Review Findings Queue</h2><span id="cvd-pill" class="pill">CVD --</span></div><div class="tbl-wrap"><table><thead><tr><th>Severity</th><th>Rule</th><th>CWE</th><th>Program</th><th>Target</th><th>Title</th><th>Status</th></tr></thead><tbody id="find-body"></tbody></table></div></section>
-<section><div class="sec-head"><h2>Hypothesis FSM Ledger</h2></div><div class="tbl-wrap"><table><thead><tr><th>ID</th><th>Program</th><th>Target</th><th>Class</th><th>State</th><th>P(H)</th><th>Budget</th></tr></thead><tbody id="hyp-body"></tbody></table></div></section>
-</div>
-<div id="view-6" class="stack hidden">
-<div class="grid">
-<section><div class="sec-head"><h2>BehavioralGatekeeper Telemetry &amp; Policy</h2></div><div id="gk-kv" class="kv"></div></section>
-<section><div class="sec-head"><h2>LeJEPA / Venn-Abers / CRC Scorecard</h2></div><div id="score-kv" class="kv"></div></section>
-<section><div class="sec-head"><h2>DependencyDoctor Summary</h2></div><div id="doc-kv" class="kv"></div></section>
-</div>
-<div class="grid2">
-<section>
-<div class="sec-head"><h2>Fleet e-BH Finite-Sample FDR Certificate</h2><span id="fdr-pill" class="pill ok">FDR --</span></div>
-<div id="fdr-kv" class="kv"></div>
-<div class="tbl-wrap"><table><thead><tr><th>Rank</th><th>Program</th><th>Hypothesis</th><th>e-Value</th><th>p &le; 1/E</th></tr></thead><tbody id="fdr-body"></tbody></table></div>
-</section>
-<section>
-<div class="sec-head"><h2>Page e-CUSUM Compliance Stress Martingale</h2><span id="stress-pill" class="pill ok">STRESS 0</span></div>
-<div class="tbl-wrap"><table><thead><tr><th>Origin</th><th>Level</th><th>e-Value / Ville</th><th>EWMA</th><th>RPS Scale</th><th>Obs</th><th>Reason</th></tr></thead><tbody id="stress-body"></tbody></table></div>
-</section>
-</div>
-<section><div class="sec-head"><h2>BLAKE3 Hash-Chained Gatekeeper Receipts</h2><span id="gk-chain-pill" class="pill ok">CHAIN VERIFIED</span></div><div class="tbl-wrap"><table><thead><tr><th>Seq</th><th>Verdict</th><th>Proposal BLAKE3</th><th>Receipt BLAKE3</th><th>Prev BLAKE3</th><th>Unix</th></tr></thead><tbody id="rcpt-body"></tbody></table></div></section>
-<section><div class="sec-head"><h2>Degraded Dependencies &amp; Non-Destructive Fix Hints</h2></div><div class="tbl-wrap"><table><thead><tr><th>Name</th><th>Category</th><th>Status</th><th>Non-Destructive Fix Hint</th></tr></thead><tbody id="doc-body"></tbody></table></div></section>
+<div id="view-6" class="stack hidden" hidden>
+<div class="grid"><section><div class="sh"><h2>RAM &amp; CRDT Shard</h2></div><div id="pod-kv" class="kv"></div></section><section><div class="sh"><h2>Work Queue</h2></div><div id="wq-kv" class="kv"></div></section><section><div class="sh"><h2>BehavioralGatekeeper</h2></div><div id="gk-kv" class="kv"></div></section></div>
+<section><div class="sh"><h2>Tool Readiness</h2><span id="doc-pill"></span></div><div id="doc-probe-banner" class="pb hidden"></div><div id="doc-kv" class="kv"></div><table data-h="Tool|Category|Status|Fix Hint"><tbody id="doc-body"></tbody></table></section>
+<section><div class="sh"><h2>Gatekeeper Receipt Log</h2><span id="gk-chain-pill"></span></div><table data-h="Seq|Verdict|Proposal|Receipt|Prev|Time (UTC)"><tbody id="rcpt-body"></tbody></table></section>
 </div>
 </main>
 <script nonce="__LODESTONE_CSP_NONCE__">
 const CSRF="__LODESTONE_CSRF_TOKEN__";
-const $=id=>document.getElementById(id);
-let activeTab="1",sevFilter="all",lastSnap=null,readOnly=false,refreshTimer=null;
-const rpsDrafts={};
-
-function el(tag,cls,txt){
-  const n=document.createElement(tag);
-  if(cls)n.className=cls;
-  if(txt!==undefined&&txt!==null)n.textContent=String(txt);
-  return n;
+const READ_ONLY=__LODESTONE_READ_ONLY__;
+const INITIAL_BOOT_ID="__LODESTONE_BOOT_ID__";
+const $=id=>document.getElementById(id),D=document,M=Math,W=Date.now,E=encodeURIComponent,A=x=>x||[],L=s=>String(s||"").toLowerCase(),
+rpsDrafts=Object.create(null),hC=Object.create(null),busy=new Set(),actM=new Map(),pg={prog:1,rank:1,find:1,l1:1,l2:1,l3:1,l4:1},pE={},
+PM={normal:"Normal",throttle:"Throttled",preemptlowestev:"Preempt Low-EV",pauseandcheckpoint:"Paused (RAM)"},
+FM={candidate:"Candidate",corroborated:"Corroborated",disputed_needs_human_review:"Disputed (Human Review)",pending_human_review:"Pending Human Review",transient_or_false_positive:"False Positive",suppressed_noise:"Suppressed Noise"},
+CM={stage:"STAGE",scope:"SCOPE",chaos:"CHAOS",bridge:"BRIDGE",gatekeeper:"GK",oracle:"ORACLE",steer:"STEER",system:"SYS"},
+el=(t,c,x)=>{const n=D.createElement(t);if(c)n.className=c;if(x!=null)n.textContent=String(x);return n;},
+dv=(c,x)=>el("div",c,x),sp=(c,x)=>el("span",c,x),td=(c,x)=>el("td",c,x),
+add=(p,...ks)=>{for(const k of ks)if(k)p.appendChild(k);return p;},
+S=(id,t,c)=>{const e=$(id);e.textContent=t;if(c!==undefined)e.className=c;},
+mkB=(c,t,fn,d)=>{const b=el("button",c,t);b.type="button";if(d)b.disabled=true;if(fn)b.onclick=fn;return b;},
+opt=(s,v,t)=>{const o=el("option","",t??v);o.value=v;add(s,o);},
+tg=(c,t)=>sp("t "+c,t),pl=(c,t)=>sp("p "+c,t),pTd=(c,t)=>add(td("nw"),pl(c,t)),N=(x,c)=>td((c?c+" ":"")+"nw",x),
+okN=v=>typeof v==="number"&&isFinite(v),fN=(v,d)=>okN(v)?v.toFixed(d):"-",f1=v=>fN(v,1),f2=v=>fN(v,2),f3=v=>fN(v,3),f4=v=>fN(v,4),fx=v=>v.toFixed(1),
+pct=v=>fN((v||0)*100,0)+"%",usd=v=>"$"+fN(v,0),hlC=v=>okN(v)?(v<12?"e":v<48?"w":"g"):"m",rC=u=>u>=85?"e":u>=75?"w":"g",rP=u=>u>=85?"err":u>=75?"warn":"ok",
+pLbl=p=>PM[L(p).replace(/_/g,"")]||String(p||"-"),sH=h=>typeof h==="string"&&h.length>16?h.slice(0,16)+"..":(h||"-"),
+tdH=(c,h)=>{const t=N(sH(h),c);if(h)t.title=h;return t;},
+fIso=ts=>okN(ts)&&ts>0?new Date(ts*1000).toISOString().slice(0,19)+"Z":"-",
+fHms=ts=>{const s=fIso(ts);return s.length>=19?s.slice(11,19):"--:--:--";},
+fRel=d=>{const a=M.abs(d),u=a>=86400?fx(a/86400)+"d":a>=3600?fx(a/3600)+"h":M.max(1,M.round(a/60))+"m";return d<0?`expired ${u} ago`:`in ${u}`;},
+vLbl=v=>!v?"-":typeof v==="string"?v:v.verdict?(v.reason?`${v.verdict} (${v.reason})`:v.verdict):String(v),
+fVerb=v=>!v?"-":typeof v==="string"?v.toUpperCase():(v.other?String(v.other).toUpperCase():String(v)),
+row=cs=>{const tr=el("tr");for(const x of cs)add(tr,x&&x.nodeType?x:Array.isArray(x)?td(x[0],x[1]):td("",x));return tr;},
+eRow=(c,m)=>{const n=td("em",m);n.colSpan=c;return add(el("tr"),n);},
+rKv=(id,rs)=>{const b=$(id);b.textContent="";for(const[k,v,c]of rs)add(b,dv("k",k),dv(c?"v "+c:"v",v));},
+fillT=(id,xs,fn,msg="None.")=>{const tb=$(id);tb.textContent="";if(!xs.length){add(tb,eRow(tb.parentNode.rows[0]?.cells.length||9,msg));return;}for(const x of xs)add(tb,fn(x));},
+kpi=(id,xs)=>{const b=$(id);b.textContent="";for(const[l,v,sub,c,tb]of xs)add(b,add(tb?mkB("kc","",()=>setTab(tb)):dv("kc"),sp("kl",l),sp("kvv "+c,v),sp("ksb",sub)));},
+initPg=(k,fn)=>{const inf=sp("",0),p=mkB("sm","Prev",()=>{pg[k]--;if(sn)fn(sn);}),lbl=sp("","1/1"),n=mkB("sm","Next",()=>{pg[k]++;if(sn)fn(sn);});add($("pg-"+k),inf,add(dv("ar"),p,lbl,n));pE[k]={inf,p,lbl,n};},
+pageOf=(k,xs,sz,ex)=>{const tp=M.max(1,M.ceil(xs.length/sz));pg[k]=M.min(tp,M.max(1,pg[k]));const st=(pg[k]-1)*sz,sl=xs.slice(st,st+sz),txt=(xs.length?`Showing ${st+1}–${st+sl.length} of ${xs.length}`:"Showing 0 of 0")+(ex||""),r=pE[k];r.inf.textContent=txt;r.lbl.textContent=`${pg[k]}/${tp}`;r.p.disabled=pg[k]<=1;r.n.disabled=pg[k]>=tp;return{sl,txt};},
+toast=(m,t)=>{S("toast-msg",m);$("toast").className="toast "+(t||"");},clearToast=()=>{$("toast").className="toast hidden";},showBoot=m=>{S("boot-msg",m);$("boot-banner").className="bn";},
+actB=(p,s,k,v,c)=>{for(const b of $(p).querySelectorAll(s))b.className=b.dataset[k]===v?c+" active":c;},
+setTab=t=>{tab=String(t);actB("tab-bar",".tab","tab",tab,"tab");for(let i=1;i<=6;i++){const v=$("view-"+i),on=i==tab;v.className=on?"stack":"stack hidden";v.hidden=!on;}if(tab==="3"&&eP)lEgo(false);},
+setSev=s=>{sF=s;actB("alert-filters",".fb","sev",sF,"sm fb");if(sn)rAl(sn);},setCat=c=>{aC=c;actB("act-filters",".fb","cat",aC,"sm fb");rAct(true);},
+chkCsrf=(st,b)=>{if(st===403&&!ro&&L(b?.error).includes("csrf"))showBoot("Session CSRF expired — reload session.");},
+platOf=id=>{const i=String(id||"").indexOf(":");return i>0?L(id.slice(0,i)):"other";},
+aTab=k=>k==="finding_pending_human_review"||k==="collision_pivot_available"?"3":k==="high_ev_test_account_needed"?"4":k==="stuck_program"||k==="waf_backoff_storm"?"2":"6";
+let tab="1",sF="actionable",aC="all",aP=false,aN=0,sn=null,ro=READ_ONLY,b0=INITIAL_BOOT_ID,disc=false,bRf=false,qRf=false,rSeq=0,aSeq=0,rTmr=null,sSeq=0,eP="",eSd="",eRq=0,eK="",eG="0";
+function syncCtls(s){const pa=!!s?.meta?.paused;$("p-ro").className=ro?"p warn":"p warn hidden";$("btn-pause").disabled=ro||!s||pa||busy.has("btn-pause");$("btn-resume").disabled=ro||!s||!pa||busy.has("btn-resume");for(const id of ["btn-sync","btn-sync-off","btn-mute","btn-unmute"])$(id).disabled=ro||busy.has(id);$("mute-prog").disabled=$("mute-asset").disabled=ro;}
+async function apiP(url,body,btn,cb){
+if(ro){toast("UI is in --read-only mode.","warn");return false;}const id=btn?.id;if(id)busy.add(id);if(btn){btn._b=true;btn.disabled=true;}
+try{const o={method:"POST",headers:{"X-Lodestone-Csrf":CSRF}};if(body!=null){o.headers["Content-Type"]="application/json";o.body=JSON.stringify(body);}const r=await fetch(url,o),b=await r.json().catch(()=>({}));return await cb(r,b);}
+catch(e){toast("Network error: "+e,"err");return false;}
+finally{if(id)busy.delete(id);if(btn){btn._b=false;btn.disabled=ro;}syncCtls(sn);}
 }
-function fmtNum(v,d){return(typeof v==="number"&&isFinite(v))?v.toFixed(d):"-";}
-function shortHash(h){return typeof h==="string"&&h.length>16?h.slice(0,16)+"..":(h||"-");}
-function tdH(cls,h){const t=el("td",cls,shortHash(h));if(h)t.title=h;return t;}
-function setSev(s){sevFilter=s;for(const x of $("alert-filters").querySelectorAll(".fbtn"))x.className=x.dataset.sev===sevFilter?"sm fbtn active":"sm fbtn";if(lastSnap)renderAlerts(lastSnap);}
-function verdictLabel(v){
-  if(!v)return"-";
-  if(typeof v==="string")return v;
-  if(typeof v==="object"&&v.verdict){
-    return v.reason?v.verdict+" ("+v.reason+")":v.verdict;
-  }
-  return String(v);
+const postAct=(p,body,btn,okFn)=>apiP(p,body,btn,async(r,b)=>{if(!r.ok){chkCsrf(r.status,b);toast(`${p} (${r.status}): ${b.error||"denied"}`,"err");return false;}toast(okFn?okFn(b):p+" ok","ok");await refresh();return true;}),
+steer=(action,reason,btn)=>apiP("/api/steer",reason?{actor:"web-ui",action,reason}:{actor:"web-ui",action},btn,async(r,b)=>{const rh=b.receipt?sH(b.receipt.receipt_blake3):"-";if(r.status===200&&b.accepted){toast(`ALLOW [${vLbl(b.gatekeeper_verdict)}] ${b.message} | rcpt=${rh}`,"ok");await refresh();return true;}if(r.status===422){toast(`GK DENIED (422) [${vLbl(b.gatekeeper_verdict)}] ${b.message||""} | rcpt=${rh}`,"err");await refresh();return false;}chkCsrf(r.status,b);toast(`Steer (${r.status}): ${b.error||b.message||"forbidden"}`,"err");return false;}),
+setAcc=(pid,a,n,ls,ex,rs,b)=>steer({action:"mark_test_accounts_provisioned",program_id:pid,asset_canonical:a,role_count:n,role_labels:ls,expires_at_unix:ex},rs,b);
+function addAct(xs){
+let n=0;for(const it of A(xs)){if(!it||typeof it!=="object")continue;const k=typeof it.seq==="number"&&it.seq>0?"s:"+it.seq:"e:"+(++sSeq);if(!actM.has(k))n++;actM.set(k,it);}
+if(actM.size>250){const s=[...actM.entries()].sort((a,b)=>(b[1].ts_unix||0)-(a[1].ts_unix||0)||(b[1].seq||0)-(a[1].seq||0));actM.clear();for(const[k,v]of s.slice(0,220))actM.set(k,v);}
+if(aP&&n>0){aN+=n;S("btn-act-pause",`Resume (+${aN})`);}else rAct(false);
 }
-function showToast(msg,tone){
-  const t=$("toast");
-  t.className="toast "+(tone||"");
-  $("toast-msg").textContent=msg;
+function rAct(force){
+if(aP&&!force)return;const all=[...actM.values()].sort((a,b)=>(b.ts_unix||0)-(a.ts_unix||0)||(b.seq||0)-(a.seq||0)),xs=aC==="all"?all:all.filter(x=>L(x.category||"system")===aC),bx=$("activity-list");
+S("act-count",`Showing ${M.min(xs.length,120)} of ${all.length}`);bx.textContent="";
+if(!xs.length){add(bx,dv("em",aC==="all"?"Waiting for live daemon activity...":`No activity in ${CM[aC]||aC}.`));return;}
+for(const it of xs.slice(0,120)){const ts=sp("ats",fHms(it.ts_unix)),lv=L(it.level||"info"),lc=lv==="ok"?"ok":lv==="warn"?"warn":(lv==="err"||lv==="block")?"err":"acc";if(it.ts_unix)ts.title=fIso(it.ts_unix);add(bx,add(dv("al"),ts,tg(lc,lv.toUpperCase()),tg("m",CM[L(it.category||"system")]||"SYS"),it.program_id?tg("acc",it.program_id):null,it.target?tg("",it.target):null,sp("asm",it.summary||"-")));}
 }
-function setTab(t){
-  activeTab=String(t);
-  for(const b of $("tab-bar").querySelectorAll(".tab")){
-    b.className=b.dataset.tab===activeTab?"tab active":"tab";
-  }
-  for(let i=1;i<=6;i++){
-    $("view-"+i).className=String(i)===activeTab?"stack":"stack hidden";
-  }
+function rTop(s){
+const{meta:m,watchdog:w,alert_counts:ac,overview:ov}=s,gk=s.gatekeeper_and_health.gatekeeper,t=gk.telemetry,trip=t.blocked_auto_submit>0||t.denied_scope>0||t.denied_taint>0||ov.tarpit_blocks>0||!gk.receipt_chain_valid;ro=READ_ONLY||!!m.read_only;
+S("p-meta",`${m.profile} • ${m.shard_index}/${m.shard_total} • v${m.version}`);S("p-state",m.paused?"PAUSED":"ACTIVE","p "+(m.paused?"warn":"ok"));
+S("p-ram",`RAM ${f1(w.usage_pct)}% (${pLbl(w.pressure)})`,"p "+rP(w.usage_pct));S("p-crit","CRIT "+ac.critical,"p btn "+(ac.critical?"err":""));S("p-warn","WARN "+ac.warn,"p btn "+(ac.warn?"warn":""));
+S("p-rev","REVIEW "+ov.findings_pending_review,"p btn "+(ov.findings_pending_review?"err":"ok"));S("p-gk",!gk.receipt_chain_valid?"GK CHAIN ERR":trip?"GK TRIP":`GK OK (${t.total_evaluated})`,"p btn "+(trip?"err":"ok"));syncCtls(s);
 }
-function renderKv(id,rows){
-  const box=$(id);box.textContent="";
-  for(const[k,v,cls]of rows){
-    box.appendChild(el("div","k",k));
-    box.appendChild(el("div","v"+(cls?" "+cls:""),v));
-  }
+function rOps(s){
+const{overview:ov,watchdog:w,alert_counts:ac}=s,wq=ov.work_queue,pn=s.auth_lanes?.plan||{},tp=ov.total_programs_in_db||ov.programs_total||0,tf=ov.total_findings_in_db||ov.findings_pending_review||0,uN=A(pn.immediate_unauth).length,cN=A(pn.immediate_credentialed).length,rt=uN+cN,st=(wq.paused_backoff||0)+(wq.dead_letter||0);
+S("ops-ts","Updated "+fIso(s.meta.generated_at_unix));
+kpi("ops-kpi",[["Programs",tp,`${ov.programs_active} act • ${ov.programs_paused} pau`,tp?"a":"m","2"],["Active Targets",rt,`${uN} unauth • ${cN} cred • ${A(s.rankings).length} rnk`,rt?"g":"m","4"],["Queue R/F/S",`${wq.queued}/${wq.leased_or_running}/${st}`,`${wq.dead_letter} DL • ${wq.completed} done`,st?"w":"a","2"],["Pending Review",ov.findings_pending_review,`of ${tf} in DB • 0 auto`,ov.findings_pending_review?"e":"g","3"],["Alerts",ac.critical+ac.warn,`${ac.critical} crit • ${ac.warn} warn • ${ac.info} info`,ac.critical?"e":ac.warn?"w":"g","1"],["RAM %",f1(w.usage_pct)+"%",`${pLbl(w.pressure)} • ${w.active_children} child`,rC(w.usage_pct),"6"]]);
 }
-function emptyRow(cols,msg){
-  const tr=el("tr");
-  const td=el("td","empty",msg);
-  td.colSpan=cols;
-  tr.appendChild(td);
-  return tr;
+function rAl(s){
+const list=$("alert-list"),xs=A(s.alerts).filter(a=>sF==="all"||(sF==="actionable"?(a.severity==="critical"||a.severity==="warn"):a.severity===sF));
+list.textContent="";if(!xs.length){add(list,dv("em",`No ${sF} alerts.${sF==="actionable"&&s.alert_counts.info?` (${s.alert_counts.info} info hidden)`:""}`));return;}
+for(const a of xs){const sv=a.severity,sc=sv==="critical"?"err":sv==="warn"?"warn":"acc",rw=dv("ai "+sv),rm=a.remediation;add(rw,add(dv("am"),add(dv("ar"),pl(sc,sv.toUpperCase()),pl("",a.kind),a.program_id?pl("acc",a.program_id):null,sp("at",a.title)),dv("ad",a.detail),rm?.cli_hint?dv("ac","$ "+rm.cli_hint):null));if(rm){const b=mkB("sm "+(sv==="critical"?"err":"acc"),rm.label);if(rm.steering_action){b.disabled=ro;b.onclick=()=>steer(rm.steering_action,"alert: "+a.kind,b);}else if(rm.key_hint==="p"){b.disabled=ro;b.onclick=()=>postAct("/api/pause",null,b,()=>"Daemon paused");}else b.onclick=()=>setTab(aTab(a.kind));add(rw,b);}add(list,rw);}
 }
-
-async function postSimple(path){
-  try{
-    const r=await fetch(path,{method:"POST",headers:{"X-Lodestone-Csrf":CSRF}});
-    let body={};
-    try{body=await r.json();}catch(_){}
-    if(!r.ok){showToast(path+" rejected (HTTP "+r.status+"): "+(body.error||"denied"),"err");return;}
-    showToast(path+" succeeded","ok");
-    await refresh();
-  }catch(e){showToast("Network error: "+e,"err");}
+function mkPRow(p){
+const tr=el("tr"),ns=dv("sub",""),mw=dv("cw"),sp0=pl("",""),hs=dv("e sub",""),fs=el("select"),ri=el("input","num"),rp=sp("m",""),tb=N(""),tq=N(""),tr0=N(""),te=N("");
+tr.dataset.programId=p.program_id;for(const fm of "all|rare_corners_first|fresh_deltas_only|credentialed_only".split("|"))opt(fs,fm);
+fs.onchange=()=>steer({action:"set_focus_mode",program_id:tr._p.program_id,mode:fs.value},null,fs);
+ri.type="text";ri.inputMode="decimal";ri.dataset.rpsProg=p.program_id;ri.oninput=()=>{rpsDrafts[tr._p.program_id]=ri.value;};
+const rb=mkB("sm","Set",async()=>{const pid=tr._p.program_id,raw=ri.value.trim(),v=Number(raw);if(!raw||!okN(v)||v<=0){toast("RPS cap must be > 0.","warn");return;}if(await steer({action:"set_rps_cap",program_id:pid,max_rps:v},null,rb))delete rpsDrafts[pid];}),
+bp=mkB("sm","",()=>{const x=tr._p;steer({action:(x.paused||x.emergency_halted)?"resume_program":"pause_program",program_id:x.program_id},null,bp);}),
+bb=mkB("sm acc","",()=>{const x=tr._p,on=x.priority_multiplier>=1.99&&x.pin_fast_lane;steer({action:"boost_priority",program_id:x.program_id,multiplier:on?1:2,pin_fast_lane:!on},null,bb);}),
+bu=mkB("sm","Unstick",()=>steer({action:"unstick_program",program_id:tr._p.program_id,requeue_dead_letters:true,reset_backoff:true},null,bu)),
+ba=mkB("sm ok","2R Ready",()=>setAcc(tr._p.program_id,null,2,["role_user_a","role_user_b"],null,null,ba)),
+bh=mkB("sm err","Halt",()=>{const pid=tr._p.program_id,hc=hC[pid];if(hc&&W()<hc.u){clearTimeout(hc.t);delete hC[pid];bh.textContent="Halt";bh.className="sm err";steer({action:"emergency_halt_program",program_id:pid,reason:"operator halt"},null,bh);}else{if(hc)clearTimeout(hc.t);bh.textContent="Confirm Halt?";bh.className="sm err cf";hC[pid]={u:W()+4000,t:setTimeout(()=>{delete hC[pid];if(bh.isConnected){bh.textContent="Halt";bh.className="sm err";}},4000)};toast(`Click 'Confirm Halt?' within 4s to halt ${pid}.`,"warn");}});
+add(tr,add(td(),dv("",p.program_id),ns,mw),add(td("nw"),sp0,hs),add(td(),fs),tb,add(td("nw"),add(dv("ar"),ri,rb,rp)),tq,tr0,te,add(td(),add(dv("ar"),bp,bb,bu,ba,bh)));
+tr._r={ns,mw,sp0,hs,fs,tb,ri,rb,rp,tq,tr0,te,bp,bb,bu,ba,bh};return tr;
 }
-
-async function sendSteer(actionObj,reason){
-  const payload={actor:"web-ui",action:actionObj};
-  if(reason)payload.reason=reason;
-  try{
-    const r=await fetch("/api/steer",{
-      method:"POST",
-      headers:{"Content-Type":"application/json","X-Lodestone-Csrf":CSRF},
-      body:JSON.stringify(payload)
-    });
-    let body={};
-    try{body=await r.json();}catch(_){}
-    if(r.status===200&&body.accepted){
-      const rh=body.receipt?shortHash(body.receipt.receipt_blake3):"-";
-      showToast("ALLOW ["+verdictLabel(body.gatekeeper_verdict)+"] "+body.message+" | receipt="+rh,"ok");
-      await refresh();
-    }else if(r.status===422){
-      const rh=body.receipt?shortHash(body.receipt.receipt_blake3):"-";
-      showToast("GATEKEEPER DENIED (422) ["+verdictLabel(body.gatekeeper_verdict)+"] "+(body.message||"")+" | receipt="+rh,"err");
-      await refresh();
-    }else{
-      showToast("Steering rejected (HTTP "+r.status+"): "+(body.error||body.message||"forbidden"),"err");
-    }
-  }catch(e){showToast("Steering error: "+e,"err");}
+function patchPRow(tr,p){
+tr._p=p;const r=tr._r,pid=p.program_id,ml=A(p.muted_assets),mk=(ro?"1:":"0:")+ml.join("|"),ae=D.activeElement,st=p.paused||p.emergency_halted,bst=p.priority_multiplier>=1.99&&p.pin_fast_lane,cf=hC[pid]&&W()<hC[pid].u;
+r.ns.textContent=p.name+(p.offers_bounty?" [BOUNTY]":" [VDP]");
+if(r.mw._k!==mk){r.mw._k=mk;r.mw.textContent="";for(const a of ml){const ch=mkB("ch",a+" ×",()=>steer({action:"mute_asset",program_id:pid,asset_canonical:a,muted:false},"unmute",ch),ro);ch.title="Unmute "+a;add(r.mw,ch);}}
+r.sp0.textContent=p.emergency_halted?"HALTED":p.paused?"PAUSED":p.active?"ACTIVE":"INACTIVE";r.sp0.className="p "+(p.emergency_halted?"err":p.paused?"warn":p.active?"ok":"");
+r.hs.textContent=p.halt_reason||"";r.hs.className=p.halt_reason?"e sub":"e sub hidden";r.fs.disabled=ro||!!r.fs._b;if(ae!==r.fs&&r.fs.value!==p.focus_mode)r.fs.value=p.focus_mode;
+r.tb.textContent=`${f2(p.priority_multiplier)}x${p.pin_fast_lane?" [FL]":""}`;r.ri.disabled=r.rb.disabled=ro||!!r.rb._b;if(ae!==r.ri&&!(pid in rpsDrafts)){const w=f2(p.effective_rps_cap);if(r.ri.value!==w)r.ri.value=w;}
+r.rp.textContent="/"+f1(p.policy_max_rps);r.tq.textContent=`${p.queued_count}/${p.backoff_count}/${p.dead_letter_count}${p.waf_throttled_hosts?` (WAF:${p.waf_throttled_hosts})`:""}`;r.tq.className="nw "+(p.dead_letter_count?"e":p.backoff_count?"w":"");
+r.tr0.textContent=`${p.available_role_count}R${p.muted_asset_count?` (${p.muted_asset_count}m)`:""}`;r.te.textContent=f2(p.top_ev_per_pod_sec);
+r.bp.textContent=st?"Resume":"Pause";r.bp.className="sm "+(st?"ok":"warn");r.bb.textContent=bst?"Reset 1x":"Boost 2x";
+r.bh.textContent=cf?"Confirm Halt?":"Halt";r.bh.className=cf?"sm err cf":"sm err";for(const b of [r.bp,r.bb,r.bu,r.ba,r.bh])b.disabled=ro||!!b._b;
 }
-
-function renderTop(snap){
-  const m=snap.meta,w=snap.watchdog,ac=snap.alert_counts,gk=snap.gatekeeper_and_health.gatekeeper;
-  readOnly=Boolean(m.read_only);
-  $("p-meta").textContent=m.profile+" • shard "+m.shard_index+"/"+m.shard_total+" • v"+m.version;
-  const st=$("p-state");
-  st.textContent=m.paused?"PAUSED":"ACTIVE";
-  st.className="pill "+(m.paused?"warn":"ok");
-  const ram=$("p-ram");
-  ram.textContent="RAM "+fmtNum(w.usage_pct,1)+"% ("+w.pressure+")";
-  ram.className="pill "+(w.usage_pct>=85?"err":w.usage_pct>=75?"warn":"ok");
-  $("p-crit").textContent="CRIT "+ac.critical;
-  $("p-crit").className="pill btn "+(ac.critical>0?"err":"");
-  $("p-warn").textContent="WARN "+ac.warn;
-  $("p-warn").className="pill btn "+(ac.warn>0?"warn":"");
-  $("p-info").textContent="INFO "+ac.info;
-  $("p-info").className="pill btn "+(ac.info>0?"acc":"");
-  const rev=$("p-rev");
-  rev.textContent="REVIEW "+snap.overview.findings_pending_review;
-  rev.className="pill btn "+(snap.overview.findings_pending_review>0?"err":"ok");
-  const pgk=$("p-gk");
-  pgk.textContent=gk.receipt_chain_valid?"GK CHAIN OK ("+gk.telemetry.total_evaluated+")":"GK CHAIN INVALID";
-  pgk.className="pill btn "+(gk.receipt_chain_valid?"ok":"err");
-  $("p-ro").className=readOnly?"pill warn":"pill warn hidden";
-  $("btn-pause").disabled=readOnly;
-  $("btn-resume").disabled=readOnly;
-  $("btn-sync").disabled=readOnly;
-  $("btn-mute").disabled=readOnly;
-  $("btn-unmute").disabled=readOnly;
+function rPg(s){
+const ps=A(s.programs),pSel=$("prog-plat"),mSel=$("mute-prog"),pls=[...new Set(ps.map(p=>platOf(p.program_id)))].sort(),pk=pls.join("|"),ok=ps.map(p=>p.program_id).join("\n"),ae=D.activeElement;
+if(pSel._k!==pk&&ae!==pSel){const c=pSel.value;pSel._k=pk;pSel.textContent="";opt(pSel,"all","All Platforms");for(const x of pls)opt(pSel,x);pSel.value=pls.includes(c)?c:"all";}
+if(mSel._k!==ok&&ae!==mSel){const c=mSel.value;mSel._k=ok;mSel.textContent="";for(const p of ps)opt(mSel,p.program_id);if(c&&ps.some(p=>p.program_id===c))mSel.value=c;}
+const q=L($("prog-search").value.trim()),pf=pSel.value,sf=$("prog-state").value,bf=$("prog-bounty").value,
+filt=ps.filter(p=>(pf==="all"||platOf(p.program_id)===pf)&&(bf==="all"||(bf==="bounty"?p.offers_bounty:!p.offers_bounty))&&(sf==="all"||(sf==="active"?!p.paused&&!p.emergency_halted&&p.active:sf==="paused"?p.paused:sf==="halted"?p.emergency_halted:sf==="stuck"?(p.dead_letter_count||p.backoff_count):(p.priority_multiplier>=1.99||p.pin_fast_lane)))&&(!q||L(`${p.program_id} ${p.name} ${A(p.muted_assets).join(" ")}`).includes(q))),
+{sl}=pageOf("prog",filt,25,` (${s.overview.total_programs_in_db||s.overview.programs_total||ps.length} total in DB)`),tb=$("prog-body");
+if(!sl.length){tb.textContent="";add(tb,eRow(9,ps.length?"No matching programs.":"No programs loaded. Click Sync Scopes."));return;}
+const ex=new Map(),keep=new Set(sl.map(p=>p.program_id));
+for(const ch of [...tb.children]){const id=ch.dataset?.programId;if(id)ex.set(id,ch);else ch.remove();}
+for(const[id,r]of ex)if(!keep.has(id))r.remove();
+sl.forEach((p,i)=>{const tr=ex.get(p.program_id)||mkPRow(p);patchPRow(tr,p);if(tb.children[i]!==tr)tb.insertBefore(tr,tb.children[i]||null);});
 }
-
-function renderAlerts(snap){
-  const list=$("alert-list");list.textContent="";
-  const items=(snap.alerts||[]).filter(a=>sevFilter==="all"||a.severity===sevFilter);
-  if(!items.length){
-    list.appendChild(el("div","empty","No active alerts matching filter ("+sevFilter+")."));
-    return;
-  }
-  for(const a of items){
-    const row=el("div","alert-item "+a.severity);
-    const meta=el("div","alert-meta");
-    const head=el("div","act-row");
-    head.appendChild(el("span","pill "+(a.severity==="critical"?"err":a.severity==="warn"?"warn":"acc"),a.severity.toUpperCase()));
-    head.appendChild(el("span","pill",a.kind));
-    if(a.program_id)head.appendChild(el("span","pill acc",a.program_id));
-    head.appendChild(el("span","alert-title",a.title));
-    meta.appendChild(head);
-    meta.appendChild(el("div","alert-detail",a.detail));
-    if(a.remediation&&a.remediation.cli_hint){
-      meta.appendChild(el("div","alert-cli","$ "+a.remediation.cli_hint));
-    }
-    row.appendChild(meta);
-    if(a.remediation){
-      const rem=a.remediation;
-      const btn=el("button","sm "+(a.severity==="critical"?"err":"acc"),rem.label);
-      if(rem.steering_action){
-        btn.disabled=readOnly;
-        btn.onclick=()=>sendSteer(rem.steering_action,"alert remediation: "+a.kind);
-      }else if(rem.key_hint==="p"){
-        btn.disabled=readOnly;
-        btn.onclick=()=>postSimple("/api/pause");
-      }else if(["1","2","3","4","5","6"].includes(rem.key_hint)){
-        btn.onclick=()=>setTab(rem.key_hint);
-      }else{
-        btn.onclick=()=>setTab("6");
-      }
-      row.appendChild(btn);
-    }
-    list.appendChild(row);
-  }
+function rR(s){
+const xs=A(s.rankings);S("rank-cap",xs.length+" ranked");
+fillT("rank-body",pageOf("rank",xs,15,"").sl,r=>{const{entry:e,rarity:ra}=r,tdR=add(td(),sp("v",f2(ra.rarity_multiplier)+"x "));for(const t of A(ra.rare_corner_reasons).slice(0,2))add(tdR,tg("",t));return row([e.program_id,e.asset_id,N(e.stage,"m"),N(f2(e.bandit_utility_per_pod_sec),"a"),tdR,N(`${f1(r.expected_steps)}/${pct(r.reachability_prob)}`),N("$"+f1(r.value_per_step_usd),"g"),N(e.allocation_slice,"m"),N(`${r.collision_verdict} (${pct(r.collision_prob)})`,r.collision_verdict==="high_collision_duplicate"?"e":r.collision_verdict==="partial_overlap"?"w":"g")]);});
 }
-
-function renderOverview(snap){
-  const m=snap.meta,w=snap.watchdog,ov=snap.overview,wq=ov.work_queue;
-  renderKv("pod-kv",[
-    ["Profile",m.profile],["Shard",m.shard_index+"/"+m.shard_total],
-    ["RAM Usage",fmtNum(w.usage_pct,1)+"% ("+w.pressure+")",w.usage_pct>=85?"err-t":w.usage_pct>=75?"warn-t":"ok-t"],
-    ["Spawns Paused",w.spawns_paused],["WAL Truncated",w.wal_truncated],
-    ["Active Children",w.active_children],["Tarpit Blocks",ov.tarpit_blocks,ov.tarpit_blocks>0?"err-t":""],
-    ["Read-Only UI",m.read_only]
-  ]);
-  renderKv("wq-kv",[
-    ["Queued",wq.queued],["Leased / Running",wq.leased_or_running],
-    ["Paused / Backoff",wq.paused_backoff,wq.paused_backoff>0?"warn-t":""],
-    ["Dead-Letters",wq.dead_letter,wq.dead_letter>0?"err-t":"ok-t"],
-    ["Completed",wq.completed]
-  ]);
-  renderKv("ov-kv",[
-    ["Programs (Active / Total)",ov.programs_active+" / "+ov.programs_total],
-    ["Programs Paused / Halted",ov.programs_paused,ov.programs_paused>0?"warn-t":""],
-    ["Findings Pending Review",ov.findings_pending_review,ov.findings_pending_review>0?"err-t":"ok-t"],
-    ["Chaos Tracked Programs",ov.chaos.tracked_programs],
-    ["Chaos Hashed Subdomains",ov.chaos.total_tracked_hashes],
-    ["STADS Pod-Hours Saved",fmtNum(ov.pod_hours_saved,2)]
-  ]);
+const se=(t,a,x)=>{const n=D.createElementNS($("ego-svg").namespaceURI,t);for(const k in a)n.setAttribute(k,a[k]);if(x!=null)n.textContent=x;return n;},
+sc=(x,y,r,s,w,f,d)=>se("circle",{cx:x,cy:y,r,fill:f||"none",stroke:s,"stroke-width":w,"stroke-dasharray":d||"none"}),
+tx=(x,y,c,s)=>se("text",{x,y,class:c},s);
+function rEgo(d){
+const s=$("ego-svg"),ns=d.not_shown||{},N0=A(d.nodes),E0=A(d.edges),C="#38bdf8",K="#f87171",Y="#fbbf24",cp=[],cM={edges_clipped:"edges",frontier_clipped:"nodes",dangling_nodes:"dangling",temporal_filtered_edges:"temporal"};
+S("ego-meta",`${N0.length}/${d.total_program_nodes}n ${E0.length}/${d.total_program_edges}e ${d.hops}h${eSd?" "+sH(eSd):""}`);
+for(const k in cM)if(ns[k])cp.push(ns[k]+" "+cM[k]);
+S("ego-clip",cp.length?"not_shown: "+cp.join(", "):"0 clipped","p "+(cp.length?"warn":"ok"));s.textContent="";
+if(!N0.length){s.setAttribute("class","eg hidden");S("ego-empty",`No chain graph for ${d.program_id} yet.`,"em");return;}
+S("ego-empty",E0.length?"":`No edges yet (${N0.length} node${N0.length>1?"s":""}).`,E0.length?"em hidden":"em");
+s.setAttribute("class","eg");add(s,add(se("defs"),add(se("marker",{id:"ea",viewBox:"0 0 8 8",refX:7,refY:4,markerWidth:6,markerHeight:6,orient:"auto"}),se("path",{d:"M0,1L7,4L0,7Z",fill:C}))));
+const R=[[42,32],[168,86],[268,114]],H=[[],[],[]],pos=new Map(),gE=se("g");for(const n of N0)H[M.min(2,n.hop||0)].push(n);
+H.forEach((a,h)=>{const[rx,ry]=R[h],k=a.length,z=!h&&k<2;a.forEach((n,i)=>{const t=6.283*(i+(h>1?.5:0))/k-1.571;pos.set(n.node_id,[z?320:320+rx*M.cos(t),z?140:140+ry*M.sin(t)]);});});
+for(const e of E0){const a=pos.get(e.source_id),b=pos.get(e.target_id);if(!a||!b)continue;const dx=b[0]-a[0],dy=b[1]-a[1],ds=M.hypot(dx,dy)||1,ux=dx/ds,uy=dy/ds,p=e.probability??.3;add(gE,add(se("line",{x1:fx(a[0]+ux*14),y1:fx(a[1]+uy*14),x2:fx(b[0]-ux*17),y2:fx(b[1]-uy*17),stroke:C,"stroke-width":fx(1+p*2.2),"stroke-opacity":f2(.35+p*.6),"marker-end":"url(#ea)"}),se("title",0,`${e.source_id}->${e.target_id} [${e.kind}] p=${f2(p)}`)));}
+add(s,gE);
+for(const n of N0){const[px,py]=pos.get(n.node_id),x=fx(px),y=fx(py),g=se("g",{class:"en"}),lb=n.label||n.canonical_key||n.node_id,rk=pct(n.marginal_risk),{is_seed:sd,is_sink:sk,is_choke_point:ck}=n;g.onclick=()=>{eSd=n.node_id;lEgo(1);};add(g,sk?sc(x,y,18,K,2):0,ck?sc(x,y,15,Y,1.8,0,"3 2"):0,sc(x,y,12,sd?C:sk?K:ck?Y:"#2c4469",sd?2.4:1.6,"#101929"),tx(x,fx(py+3),"ed",rk),tx(x,fx(py+26),"el",lb.length>20?lb.slice(0,19)+"..":lb),se("title",0,`${lb} [${n.kind}] h${n.hop}\nmarginal_risk=${rk} shapley_share=${pct(n.shapley_share)}${sd?" SEED":""}${ck?" CHOKE":""}${sk?" SINK":""}`));add(s,g);}
 }
-
-function renderPrograms(snap){
-  const ae=document.activeElement;
-  const fProg=ae&&ae.dataset?ae.dataset.rpsProg:"";
-  const fSel=fProg?[ae.selectionStart,ae.selectionEnd]:null;
-  const tb=$("prog-body");tb.textContent="";
-  const sel=$("mute-prog");const prevSel=sel.value;sel.textContent="";
-  const progs=snap.programs||[];
-  if(!progs.length){
-    tb.appendChild(emptyRow(9,"No programs loaded yet. Run scope sync to ingest authorized targets."));
-    return;
-  }
-  const focusOpts=["all","rare_corners_first","fresh_deltas_only","credentialed_only"];
-  let toFocus=null;
-  for(const p of progs){
-    const opt=el("option","",p.program_id);opt.value=p.program_id;sel.appendChild(opt);
-    const tr=el("tr");
-    const tdName=el("td");
-    tdName.appendChild(el("div","",p.program_id));
-    tdName.appendChild(el("div","muted",p.name+(p.offers_bounty?" [BOUNTY]":" [VDP]")));
-    tr.appendChild(tdName);
-
-    const stateTxt=p.emergency_halted?"HALTED":p.paused?"PAUSED":p.active?"ACTIVE":"INACTIVE";
-    const stateCls=p.emergency_halted?"err":p.paused?"warn":p.active?"ok":"";
-    const tdSt=el("td");
-    tdSt.appendChild(el("span","pill "+stateCls,stateTxt));
-    if(p.halt_reason)tdSt.appendChild(el("div","err-t",p.halt_reason));
-    tr.appendChild(tdSt);
-
-    const tdFoc=el("td");
-    const fSelEl=el("select");
-    for(const fm of focusOpts){
-      const o=el("option","",fm);o.value=fm;if(fm===p.focus_mode)o.selected=true;fSelEl.appendChild(o);
-    }
-    fSelEl.disabled=readOnly;
-    fSelEl.onchange=()=>sendSteer({action:"set_focus_mode",program_id:p.program_id,mode:fSelEl.value});
-    tdFoc.appendChild(fSelEl);
-    tr.appendChild(tdFoc);
-
-    tr.appendChild(el("td","",fmtNum(p.priority_multiplier,2)+"x"+(p.pin_fast_lane?" [FL]":"")));
-
-    const tdRps=el("td");
-    const rBox=el("div","act-row");
-    const rIn=el("input","num");rIn.type="number";rIn.step="0.5";rIn.min="0.1";rIn.max=String(p.policy_max_rps);rIn.dataset.rpsProg=p.program_id;
-    rIn.value=Object.prototype.hasOwnProperty.call(rpsDrafts,p.program_id)?rpsDrafts[p.program_id]:fmtNum(p.effective_rps_cap,2);
-    rIn.disabled=readOnly;
-    rIn.oninput=()=>{rpsDrafts[p.program_id]=rIn.value;};
-    if(fProg&&fProg===p.program_id)toFocus=rIn;
-    const rBtn=el("button","sm","Set");rBtn.disabled=readOnly;
-    rBtn.onclick=()=>{delete rpsDrafts[p.program_id];sendSteer({action:"set_rps_cap",program_id:p.program_id,max_rps:parseFloat(rIn.value)||0.5});};
-    rBox.appendChild(rIn);rBox.appendChild(rBtn);rBox.appendChild(el("span","muted","/"+fmtNum(p.policy_max_rps,1)));
-    tdRps.appendChild(rBox);
-    tr.appendChild(tdRps);
-
-    const qTxt=p.queued_count+"/"+p.backoff_count+"/"+p.dead_letter_count+(p.waf_throttled_hosts>0?" (WAF:"+p.waf_throttled_hosts+")":"");
-    tr.appendChild(el("td",p.dead_letter_count>0?"err-t":p.backoff_count>0?"warn-t":"",qTxt));
-    tr.appendChild(el("td","",p.available_role_count+"R"+(p.muted_asset_count>0?" ("+p.muted_asset_count+" muted)":"")));
-    tr.appendChild(el("td","",fmtNum(p.top_ev_per_pod_sec,2)));
-
-    const tdCtl=el("td");
-    const row=el("div","act-row");
-    const bPR=el("button","sm "+(p.paused||p.emergency_halted?"ok":"warn"),p.paused||p.emergency_halted?"Resume":"Pause");
-    bPR.disabled=readOnly;
-    bPR.onclick=()=>sendSteer({action:(p.paused||p.emergency_halted)?"resume_program":"pause_program",program_id:p.program_id});
-    const boosted=p.priority_multiplier>=1.9&&p.pin_fast_lane;
-    const bBoost=el("button","sm acc",boosted?"Reset 1x":"Boost 2x");
-    bBoost.disabled=readOnly;
-    bBoost.onclick=()=>sendSteer({action:"boost_priority",program_id:p.program_id,multiplier:boosted?1.0:2.0,pin_fast_lane:!boosted});
-    const bUn=el("button","sm","Unstick");
-    bUn.disabled=readOnly;
-    bUn.onclick=()=>sendSteer({action:"unstick_program",program_id:p.program_id,requeue_dead_letters:true,reset_backoff:true});
-    const bAcc=el("button","sm ok","2R Ready");
-    bAcc.disabled=readOnly;
-    bAcc.onclick=()=>sendSteer({action:"mark_test_accounts_provisioned",program_id:p.program_id,asset_canonical:null,role_count:2,role_labels:["user_a","user_b"],expires_at_unix:null});
-    const bHalt=el("button","sm err","Halt");
-    bHalt.disabled=readOnly;
-    bHalt.onclick=()=>sendSteer({action:"emergency_halt_program",program_id:p.program_id,reason:"operator emergency halt from web-ui"});
-    row.appendChild(bPR);row.appendChild(bBoost);row.appendChild(bUn);row.appendChild(bAcc);row.appendChild(bHalt);
-    tdCtl.appendChild(row);
-    tr.appendChild(tdCtl);
-    tb.appendChild(tr);
-  }
-  if(prevSel&&progs.some(p=>p.program_id===prevSel))sel.value=prevSel;
-  if(toFocus){toFocus.focus();if(fSel&&fSel[0]!=null)try{toFocus.setSelectionRange(fSel[0],fSel[1]);}catch(_){}}
+async function lEgo(f){
+const pid=eP||$("ego-prog").value,h=$("ego-hops").value,dr=$("ego-dir").value,k=`${pid}|${h}|${dr}|${eSd}|${eG}`;
+if(!pid){S("ego-meta","-");S("ego-clip","","p hidden");$("ego-svg").setAttribute("class","eg hidden");S("ego-empty","No programs loaded.","em");return;}
+if(!f&&k===eK)return;eK=k;const seq=++eRq;S("ego-meta","Loading...");
+try{const r=await fetch(`/api/graph/ego?program_id=${E(pid)}&hops=${h}&direction=${dr}${eSd?"&seeds="+E(eSd):""}`,{cache:"no-store"});if(seq!==eRq)return;r.ok?rEgo(await r.json()):S("ego-meta","HTTP "+r.status);}catch(_){if(seq===eRq)S("ego-meta","Unavailable");}
 }
-
-function renderRankings(snap){
-  const tb=$("rank-body");tb.textContent="";
-  const rows=snap.rankings||[];
-  if(!rows.length){tb.appendChild(emptyRow(12,"No ranked targets available."));return;}
-  for(const r of rows.slice(0,40)){
-    const e=r.entry,rar=r.rarity,tr=el("tr");
-    tr.appendChild(el("td","",e.program_id));
-    tr.appendChild(el("td","",e.asset_id));
-    tr.appendChild(el("td","muted",e.stage));
-    tr.appendChild(el("td","",fmtNum(e.breakdown.ev_per_pod_sec,2)));
-    tr.appendChild(el("td","acc-t",fmtNum(e.bandit_utility_per_pod_sec,2)));
-    const tdR=el("td");
-    tdR.appendChild(el("span","vio-t",fmtNum(rar.rarity_multiplier,2)+"x "));
-    for(const tag of (rar.rare_corner_reasons||[]).slice(0,2))tdR.appendChild(el("span","tag",tag));
-    tr.appendChild(tdR);
-    tr.appendChild(el("td","",fmtNum(r.expected_steps,1)));
-    tr.appendChild(el("td","",fmtNum(r.reachability_prob*100,0)+"%"));
-    tr.appendChild(el("td","ok-t",fmtNum(r.value_per_step_usd,1)));
-    tr.appendChild(el("td","",fmtNum(e.whittle_urgency,2)+"x"));
-    tr.appendChild(el("td","muted",e.allocation_slice));
-    const cCls=r.collision_verdict==="high_collision_duplicate"?"err-t":r.collision_verdict==="partial_overlap"?"warn-t":"ok-t";
-    tr.appendChild(el("td",cCls,r.collision_verdict+" ("+fmtNum(r.collision_prob*100,0)+"%)"));
-    tb.appendChild(tr);
-  }
+function rF(s){
+const{hypotheses_and_collisions:hc,findings_review:fr,overview:ov}=s,cs=hc.chains_summary,sh=s.frontiers?.shapley_clusters||{},bnds=A(sh.root_cause_clusters?.bundles),cM=new Map(),all=A(fr.findings),q=L($("find-search").value.trim()),sf=$("find-sev").value;
+for(const b of bnds){cM.set(b.primary_root_cause_finding_key,`Root (${f2(b.cluster_total_shapley_risk)})`);for(const x of A(b.subsumed_symptom_keys))cM.set(x,"Subsumed");}
+S("cvd-pill",fr.cvd_ready?"CVD READY":"CVD DEGRADED","p "+(fr.cvd_ready?"ok":"warn"));
+const filt=all.filter(f=>(sf==="all"||f.severity===sf)&&(!q||L(`${f.program_id} ${f.cwe_id||""} ${f.rule_id} ${f.target_url} ${f.title}`).includes(q))),{sl,txt}=pageOf("find",filt,25,` (${ov.total_findings_in_db||all.length} total in DB, ${ov.findings_pending_review} pending)`);
+S("find-cap",txt);
+fillT("find-body",sl,f=>{const sv=f.severity,or=f.oracle_receipt,dr=f.duplicate_risk,st=f.status,im=[];if(okN(f.cvss_score))im.push("CVSS "+fx(f.cvss_score));if(cM.has(f.finding_key))im.push(cM.get(f.finding_key));return row([pTd(sv==="critical"||sv==="high"?"err":sv==="medium"?"warn":"acc",sv.toUpperCase()),add(td(),dv("nw",f.cwe_id||"-"),dv("sub",f.rule_id)),add(td(),dv("",f.title),dv("sub",`${f.program_id} • ${f.target_url}`)),N(or?`${or.positive_passes}/${or.total_positive_attempts||3}${or.negative_control_rejected?" + Neg OK":" !Neg"}`:"Unverified",or?(or.positive_passes>=3&&or.negative_control_rejected&&or.scope_allowed?"g":"w"):"m"),N(dr?`${pct(dr.risk)} (${dr.prior_art_matches||0} prior)`:"Clear",dr?(dr.risk>=.7?"e":dr.risk>=.35?"w":"g"):"m"),im.join(" • ")||"-",N(FM[st]||st,st==="pending_human_review"||st==="disputed_needs_human_review"?"w":st==="corroborated"?"g":"m")]);},all.length?"No matching findings.":"No findings in review queue.");
+const eSel=$("ego-prog"),ePs=[...new Set([...all.map(f=>f.program_id),...A(s.programs).map(p=>p.program_id),...A(hc.hypotheses).map(h=>h.program_id)].filter(Boolean))],ek=ePs.join("\n");
+eG=`${all.length}:${cs.total_chains}`;
+if(eSel._k!==ek&&D.activeElement!==eSel){eSel._k=ek;eSel.textContent="";if(!ePs.length)opt(eSel,"","No programs");else for(const p of ePs)opt(eSel,p);}
+if(!ePs.includes(eP)){eP=ePs[0]||"";eSd="";eK="";}if(D.activeElement!==eSel&&eSel.value!==eP)eSel.value=eP;if(tab==="3")lEgo(false);
+const pv=A(hc.collision_pivots),hy=A(hc.hypotheses);S("piv-count",pv.length+" collisions");
+fillT("piv-body",pv,c=>{const ok=!!c.accepted_pivots?.length,top=ok?c.accepted_pivots[0]:null,b=mkB("sm acc","Force Pivot",()=>steer({action:"force_non_colliding_pivot",program_id:c.program_id,source_id:c.source_id},null,b),ro||!ok);if(!ok)b.title="No accepted non-colliding pivots available";return row([c.source_id,c.program_id,N(`${c.verdict} (${pct(c.collision_prob)})`,"w"),top?`${top.title} (${top.target_cwe||"-"})`:"none",add(td("nw"),b)]);});
+S("shapley-pill",`${sh.total_self_duplicates_prevented||0} DUPS • ${bnds.length} BUNDLES`);
+rKv("chain-kv",[["Chains",cs.total_chains],["Max Sink Risk",f1(cs.max_bayesian_sink_risk*100)+"%"],["Min-Cut Chokes",cs.min_cut_node_count],["Zero Auto-Submit",fr.zero_auto_submission_enforced,"g"]]);
+fillT("shapley-body",bnds,b=>row([b.program_id,["a",b.primary_root_cause_finding_key],["m",A(b.subsumed_symptom_keys).join(", ")||"none"],N(b.self_duplicate_reports_prevented||0,b.self_duplicate_reports_prevented?"g":"m"),N(`${f3(b.cluster_total_shapley_risk)}/${f3(b.max_pair_synergy)}`)]));
+S("hyp-cap",`Showing ${M.min(hy.length,50)} of ${hy.length}`);
+fillT("hyp-body",hy.slice(0,50),h=>row([["m",h.id],h.program_id,h.target,N(h.vuln_class,"a"),N(h.state),N(f2(1/(1+M.exp(-h.log_odds)))),N(h.probe_budget_remaining)]));
 }
-
-function renderAuthLanes(snap){
-  const al=snap.auth_lanes,p=al.plan,wa=p.worker_allocation;
-  renderKv("lane-kv",[
-    ["Targets Owned / Seen",p.targets_owned_by_shard+" / "+p.targets_seen],
-    ["Skipped (Other Shards)",p.targets_skipped_other_shards],
-    ["Workers (Unauth / Cred / Total)",wa.unauth_workers+" / "+wa.credentialed_workers+" / "+wa.total_workers],
-    ["Wasted Auth-Wall Probes Avoided",p.wasted_auth_wall_probes_avoided,"ok-t"],
-    ["Unlocked EV if Provisioned","$"+fmtNum(p.total_unlocked_ev_if_provisioned_usd,0),"acc-t"]
-  ]);
-  const sb=$("sess-body");sb.textContent="";
-  if(!(al.sessions||[]).length){sb.appendChild(emptyRow(6,"No provisioned test-account slots recorded."));}
-  else{
-    for(const s of al.sessions){
-      const tr=el("tr");
-      tr.appendChild(el("td","",s.program_id));
-      tr.appendChild(el("td","",s.asset_canonical||"* (program-wide)"));
-      tr.appendChild(el("td","acc-t",s.role_name));
-      tr.appendChild(el("td","muted",(s.header_names||[]).join(", ")));
-      tr.appendChild(el("td",s.verified_healthy?"ok-t":"warn-t",s.verified_healthy?"healthy":"unverified"));
-      const tdA=el("td");
-      const bClr=el("button","sm warn","Clear");bClr.disabled=readOnly;
-      bClr.onclick=()=>sendSteer({action:"mark_test_accounts_provisioned",program_id:s.program_id,asset_canonical:s.asset_canonical,role_count:0,role_labels:[],expires_at_unix:null});
-      tdA.appendChild(bClr);tr.appendChild(tdA);
-      sb.appendChild(tr);
-    }
-  }
-  const fillRun=(id,items,cred)=>{
-    const tb=$(id);tb.textContent="";
-    if(!items.length){tb.appendChild(emptyRow(5,"Empty lane."));return;}
-    for(const x of items){
-      const tr=el("tr");
-      tr.appendChild(el("td","",x.program_id));
-      tr.appendChild(el("td","",x.asset_canonical));
-      tr.appendChild(el("td","muted",x.surface_kind));
-      if(cred){
-        tr.appendChild(el("td",x.dual_role_ready?"ok-t":"warn-t",x.available_auth_profiles+"/"+x.accounts_needed+(x.dual_role_ready?" [2R]":"")));
-      }else{
-        tr.appendChild(el("td","",String((x.endpoints||[]).length)));
-      }
-      tr.appendChild(el("td","",fmtNum(x.expected_ev_usd,0)));
-      tb.appendChild(tr);
-    }
-  };
-  fillRun("l1-body",p.immediate_unauth||[],false);
-  fillRun("l2-body",p.immediate_credentialed||[],true);
-
-  const fillQueue=(id,items)=>{
-    const tb=$(id);tb.textContent="";
-    if(!items.length){tb.appendChild(emptyRow(6,"No accounts queued."));return;}
-    for(const q of items){
-      const tr=el("tr");
-      tr.appendChild(el("td","",q.program_id));
-      tr.appendChild(el("td","",q.asset_canonical));
-      tr.appendChild(el("td","",q.accounts_needed+"R"));
-      tr.appendChild(el("td","muted",q.program_email_rule||"-"));
-      tr.appendChild(el("td","ok-t","$"+fmtNum(q.estimated_auth_ev_uplift_usd,0)));
-      const tdB=el("td");const row=el("div","act-row");
-      const b1=el("button","sm acc","1R Ready");b1.disabled=readOnly;
-      b1.onclick=()=>sendSteer({action:"mark_test_accounts_provisioned",program_id:q.program_id,asset_canonical:q.asset_canonical,role_count:1,role_labels:["user_a"],expires_at_unix:null});
-      const b2=el("button","sm ok","2R Ready");b2.disabled=readOnly;
-      b2.onclick=()=>sendSteer({action:"mark_test_accounts_provisioned",program_id:q.program_id,asset_canonical:q.asset_canonical,role_count:2,role_labels:["user_a","user_b"],expires_at_unix:null});
-      row.appendChild(b1);row.appendChild(b2);tdB.appendChild(row);tr.appendChild(tdB);
-      tb.appendChild(tr);
-    }
-  };
-  fillQueue("l3-body",p.self_service_account_queue||[]);
-  fillQueue("l4-body",p.provisioned_account_wait_queue||[]);
+function rS(s){
+const{auth_lanes:al,overview:ov}=s,p=al.plan,wa=p.worker_allocation,now=s.meta?.generated_at_unix||M.floor(W()/1000),ss=A(al.sessions),q=L($("lane-search").value.trim()),fL=xs=>q?xs.filter(x=>L(`${x.program_id} ${x.asset_canonical} ${x.surface_kind||x.program_email_rule||""}`).includes(q)):xs,eigs=A(s.frontiers?.eig_policy_summary),anoms=[];
+rKv("lane-kv",[["Owned/Seen",`${p.targets_owned_by_shard}/${p.targets_seen}`],["Other Shards",p.targets_skipped_other_shards],["Workers U/C/T",`${wa.unauth_workers}/${wa.credentialed_workers}/${wa.total_workers}`],["Auth-Wall Saved",p.wasted_auth_wall_probes_avoided,"g"],["Unlocked EV",usd(p.total_unlocked_ev_if_provisioned_usd),"a"],["Chaos Progs/Hash",`${ov.chaos.tracked_programs}/${ov.chaos.total_tracked_hashes}`]]);
+S("sess-count",ss.length+" slots");
+fillT("sess-body",ss,x=>{const exp=x.expires_at_unix,isE=exp!=null&&exp<=now,soon=!isE&&exp!=null&&(exp-now)<=86400,vh=x.verified_healthy,bR=mkB("sm warn","Remove",()=>{const na=L(x.asset_canonical?.trim()),sibs=ss.filter(y=>y.program_id===x.program_id&&L(y.asset_canonical?.trim())===na&&L(y.role_name)!==L(x.role_name)),rem=[],seen=new Set();for(const y of sibs){const k=L(y.role_name);if(!seen.has(k)){seen.add(k);rem.push(y.role_name);}}const re=sibs.find(y=>y.expires_at_unix!=null);setAcc(x.program_id,x.asset_canonical,rem.length,rem,re?.expires_at_unix??null,"remove "+x.role_name,bR);},ro);return row([x.program_id,x.asset_canonical||"*",N(x.role_name,"a"),["m",A(x.header_names).join(", ")||"-"],[exp==null?"m":isE?"e":soon?"w":"m",exp==null?"No expiry":`${fIso(exp)} (${fRel(exp-now)})`],N(isE?"EXPIRED":!vh?"UNVERIFIED":soon?"EXPIRING":"healthy",isE?"e":(!vh||soon)?"w":"g"),add(td("nw"),bR)]);});
+const qR=x=>{const b1=mkB("sm acc","1R",()=>setAcc(x.program_id,x.asset_canonical,1,["role_user_a"],null,null,b1),ro),b2=mkB("sm ok","2R",()=>setAcc(x.program_id,x.asset_canonical,2,["role_user_a","role_user_b"],null,null,b2),ro);return row([x.program_id,x.asset_canonical,N(x.accounts_needed+"R"),["m",x.program_email_rule||"-"],N(usd(x.estimated_auth_ev_uplift_usd),"g"),add(td("nw"),add(dv("ar"),b1,b2))]);};
+for(const[k,xs,lb,fn]of[["l1",A(p.immediate_unauth),"READY",x=>row([x.program_id,x.asset_canonical,["m",x.surface_kind],N(A(x.endpoints).length),N(usd(x.expected_ev_usd))])],["l2",A(p.immediate_credentialed),"READY",x=>row([x.program_id,x.asset_canonical,["m",x.surface_kind],N(`${x.available_auth_profiles}/${x.accounts_needed}${x.dual_role_ready?" [2R]":""}`,x.dual_role_ready?"g":"w"),N(usd(x.expected_ev_usd))])],["l3",A(p.self_service_account_queue),"QUEUED",qR],["l4",A(p.provisioned_account_wait_queue),"WAITING",qR]]){S(k+"-pill",`${xs.length} ${lb}`);fillT(k+"-body",pageOf(k,fL(xs),15,"").sl,fn);}
+fillT("pol-roi-body",eigs,ep=>{const r=ep.test_account_roi||{},ts=A(r.tier_rankings),top=ts.find(t=>!t.already_provisioned)||ts[0]||null;for(const an of A(ep.anomalies))anoms.push([ep.target_id,an]);return row([ep.target_id,N(`${r.current_provisioned_roles||0}R${r.has_privileged_role?"+A":""}`),["a",r.recommended_next_tier||"none"],N(usd(r.total_unlockable_ev_usd),"g"),N(top?`${f1(top.marginal_roi_score)} (${top.unlocked_surface_count}s)`:"-"),N(top?f2(top.estimated_eig_bits_gain)+"b":"-","v")]);});
+fillT("pol-anom-body",anoms,([tid,an])=>row([tid,pTd(an.kind==="privilege_inversion"?"err":"warn",an.kind),`${an.resource_template} [${fVerb(an.verb)}]`,["m",A(an.involved_roles).join(", ")],N(pct(an.confidence)),["a",an.recommended_action]]));
 }
-
-function renderHypAndFindings(snap){
-  const hc=snap.hypotheses_and_collisions,cs=hc.chains_summary,fr=snap.findings_review;
-  renderKv("chain-kv",[
-    ["Compound Attack Chains",cs.total_chains],
-    ["Max Bayesian Noisy-OR Sink Risk",fmtNum(cs.max_bayesian_sink_risk*100,1)+"%"],
-    ["Dinic Min-Cut Choke Points",cs.min_cut_node_count],
-    ["CVD Studio Ready",fr.cvd_ready,fr.cvd_ready?"ok-t":"warn-t"],
-    ["Zero Auto-Submission Enforced",fr.zero_auto_submission_enforced,"ok-t"]
-  ]);
-  const cvd=$("cvd-pill");
-  cvd.textContent=fr.cvd_ready?"CVD READY":"CVD DEGRADED";
-  cvd.className="pill "+(fr.cvd_ready?"ok":"warn");
-
-  const pb=$("piv-body");pb.textContent="";
-  if(!(hc.collision_pivots||[]).length){pb.appendChild(emptyRow(5,"No prior-art collisions requiring pivot."));}
-  else{
-    for(const c of hc.collision_pivots){
-      const tr=el("tr");
-      tr.appendChild(el("td","",c.source_id));
-      tr.appendChild(el("td","",c.program_id));
-      tr.appendChild(el("td","warn-t",c.verdict+" ("+fmtNum(c.collision_prob*100,0)+"%)"));
-      const top=(c.accepted_pivots||[])[0];
-      tr.appendChild(el("td","",top?top.title+" ("+(top.target_cwe||"-")+")":"none"));
-      const tdA=el("td");
-      const b=el("button","sm acc","Force Pivot");b.disabled=readOnly;
-      b.onclick=()=>sendSteer({action:"force_non_colliding_pivot",program_id:c.program_id,source_id:c.source_id});
-      tdA.appendChild(b);tr.appendChild(tdA);
-      pb.appendChild(tr);
-    }
-  }
-
-  const fb=$("find-body");fb.textContent="";
-  if(!(fr.findings||[]).length){fb.appendChild(emptyRow(7,"No findings in human-review queue."));}
-  else{
-    for(const f of fr.findings.slice(0,50)){
-      const tr=el("tr");
-      const sCls=f.severity==="critical"||f.severity==="high"?"err":f.severity==="medium"?"warn":"acc";
-      const tdS=el("td");tdS.appendChild(el("span","pill "+sCls,f.severity));tr.appendChild(tdS);
-      tr.appendChild(el("td","",f.rule_id));
-      tr.appendChild(el("td","muted",f.cwe_id||"-"));
-      tr.appendChild(el("td","",f.program_id));
-      tr.appendChild(el("td","",f.target_url));
-      tr.appendChild(el("td","",f.title));
-      tr.appendChild(el("td","warn-t",f.status));
-      fb.appendChild(tr);
-    }
-  }
-
-  const hb=$("hyp-body");hb.textContent="";
-  if(!(hc.hypotheses||[]).length){hb.appendChild(emptyRow(7,"No active hypotheses."));}
-  else{
-    for(const h of hc.hypotheses.slice(0,50)){
-      const tr=el("tr");
-      const prob=1/(1+Math.exp(-h.log_odds));
-      tr.appendChild(el("td","muted",h.id));
-      tr.appendChild(el("td","",h.program_id));
-      tr.appendChild(el("td","",h.target));
-      tr.appendChild(el("td","acc-t",h.vuln_class));
-      tr.appendChild(el("td","",h.state));
-      tr.appendChild(el("td","",fmtNum(prob,2)));
-      tr.appendChild(el("td","",String(h.probe_budget_remaining)));
-      hb.appendChild(tr);
-    }
-  }
+function rI(s){
+const{race_summary:rc={},posture_regressions:dr={},blast_radius:bl={},eig_policy_summary:eigs=[],fdr_certificate:fdr=null,compliance_stress:st={}}=s.frontiers||{},
+{scorecard:sc,lejepa_train_steps:lj}=s.gatekeeper_and_health,opps=A(bl.top_opportunities),ph=bl.portfolio_hhi||{},advs=A(st.active_advisories),mHl=rc.shortest_half_life_hours,hlT=okN(mHl)?f1(mHl)+"h":"-",nR=dr.total_regressions_detected||0,nB=dr.total_boiling_frog_alerts||0,nZ=rc.zombie_program_count||0,rMap={},rRows=[];
+kpi("sota-kpi",[["Duplicate Race",hlT,`${rc.programs_evaluated||0} progs • ${nZ} zmb`,hlC(mHl)],["Posture Drift",nR+" regr",`${nB} bf • ${dr.tracked_origins||0} orig`,nB?"e":nR?"w":"g"],["Shared Vendors",opps.length+" opps",`HHI ${f3(ph.hhi)} • ${ph.distinct_vendors||0} vnd`,opps.length?"a":"m"],["EIG-ROI Plans",eigs.length,eigs.filter(x=>x.eig_decision?.decision==="execute_action").length+" exec • passive","a"],["e-BH / Stress",fdr?`${fdr.discovered_count}/${fdr.total_hypotheses}`:"0/0",advs.length+" adv",advs.length?"e":"g"],["Calibration",sc.auto_demoted?"DEMOTED":"HEALTHY",`LeJEPA ${lj} • ECE ${f3(sc.ece)}`,sc.auto_demoted?"w":"g"]]);
+for(const a of A(rc.assessments)){rMap[a.program_id]=a;rRows.push([0,a]);}for(const z of A(rc.zombie_alerts))if(!rMap[z.program_id])rRows.push([1,z]);
+S("race-pill",`${rc.programs_evaluated||0} PROGS • ${nZ} ZMB • HL ${hlT}`,"p "+(nZ?"warn":"acc"));
+fillT("race-body",rRows,([z,x])=>{const lq=z?x:(x.liquidity||{}),v=lq.verdict||(z?"zombie_unresponsive":"active_responsive"),tdV=pTd(v==="zombie_unresponsive"?"err":v==="slow_sla_degraded"?"warn":"ok",v),tp=N(`${fN(lq.expected_triage_hours,0)}/${fN(lq.expected_payout_hours,0)}`,"m"),tf=lq.recommended_throttle_factor||1,th=N(pct(tf),tf<.99?"w":"g");if(lq.rationale)tdV.title=lq.rationale;return z?row([x.program_id,N("-","m"),N("-","m"),N("-","m"),tdV,tp,th]):row([x.program_id,N(f1(x.first_mover_half_life_hours),hlC(x.first_mover_half_life_hours)),N(pct(x.first_mover_survival)),N(f2(x.race_urgency_multiplier)+"x",x.race_urgency_multiplier>=1.8?"w":"a"),tdV,tp,th]);});
+fillT("eig-body",eigs,({target_id:tid,program_id:pi,eig_decision:d={},top_action_rankings:ta})=>{const dt=d.decision||"optimal_stop",ex=dt==="execute_action",b=ex?(d.best||A(ta)[0]||null):null,rm=(pi&&rMap[pi])||rMap[tid]||null,rHl=rm&&okN(rm.first_mover_half_life_hours)?f1(rm.first_mover_half_life_hours)+"h":"-";return row([tid+(pi?` (${pi})`:""),pTd(ex?"ok":"m",dt),[b?"a":"m",b?b.action:"stop"],N(b?f3(b.eig_bits):f3(d.remaining_entropy_bits)),N(b?f1(b.eig_roi_usd_bits_per_step):f1(d.max_eig_roi),"g"),N(rm?`${f2(rm.race_urgency_multiplier)}x (${rHl})`:"-",rm?.race_urgency_multiplier>=1.8?"w":"m"),["m",d.reason||"-"]]);});
+S("drift-pill",`${nR} REGR • ${nB} BF`,"p "+(nB?"err":nR?"warn":"ok"));rKv("drift-kv",[["Origins/Snaps",`${dr.tracked_origins||0}/${dr.total_snapshots_ingested||0}`],["Regr/BF",`${nR}/${nB}`,nB?"e":nR?"w":"g"]]);
+fillT("drift-body",A(dr.recent_reports),r=>{const p0=r.previous_posture_score||0,p1=r.current_posture_score||0,dl=p1-p0,tdR=td();for(const g of A(r.regressions).slice(0,3))add(tdR,tg("warn",`${g.axis}:${g.code}`));if(r.boiling_frog_alert)add(tdR,tg("err","BF="+f2(r.boiling_frog_alert.ph_statistic)));if(!tdR.childNodes.length)tdR.textContent="none";return row([r.program_id,r.origin_key,pTd(r.lattice_order==="weaker"?"err":r.lattice_order==="incomparable"?"warn":"ok",r.lattice_order),N(`${f2(p0)}->${f2(p1)}`,dl<0?"e":dl>0?"g":"m"),tdR,["a",A(r.recommended_probes).slice(0,2).join(", ")||"-"]]);});
+S("blast-pill",`${opps.length} OPPS • HHI ${f3(ph.hhi)}`,"p "+(bl.auto_submit_prohibited!==false?"ok":"err"));
+rKv("blast-kv",[["Assets/Vendors",`${ph.total_assets||0}/${ph.distinct_vendors||0}`],["HHI/Eff",`${f4(ph.hhi)}/${f2(ph.effective_vendor_count)}`],["Top Vendors",A(ph.top_vendor_shares).slice(0,3).map(v=>`${v.vendor_key} (${pct(v.share)})`).join(", ")||"-"]]);
+fillT("blast-body",opps,o=>{const tdG=td();for(const[ok,lb]of[[o.requires_target_scope_recheck,"SCOPE"],[o.requires_gatekeeper_approval,"GK"],[o.independent_oracle_required,"3x+1"],[o.auto_submit_prohibited,"0 AUTO"]])add(tdG,tg(ok?"ok":"err",lb));return row([o.target_program_id,o.target_asset_canonical,["a",o.finding_class],N(pct(o.idf_similarity)),N(usd(o.blast_ev_usd),"g"),tdG]);});
+S("cal-pill",sc.auto_demoted?"AUTO-DEMOTED":"CALIBRATED","p "+(sc.auto_demoted?"warn":"ok"));
+rKv("score-kv",[["Samples",sc.sample_count],["Brier/BSS",`${f4(sc.brier_score)}/${f4(sc.brier_skill_score)}`],["ECE",f4(sc.ece)],["CRC Threshold",sc.crc_threshold==null?"warmup":f4(sc.crc_threshold)],["CRC Alpha/Risk",`${f3(sc.crc_target_alpha)}/${f4(sc.crc_empirical_risk)}`],["LeJEPA Steps",lj],["STADS Saved(h)",f2(sc.pod_hours_saved)]]);
+if(!fdr){S("fdr-pill","FDR IDLE","p");rKv("fdr-kv",[["Status","No e-BH runs"]]);fillT("fdr-body",[],x=>x);}
+else{S("fdr-pill",`${fdr.discovered_count}/${fdr.total_hypotheses} @ <=${f3(fdr.guaranteed_fdr_upper_bound)}`,"p ok");rKv("fdr-kv",[["Alpha/Bound",`${f3(fdr.alpha_fdr)}/${f3(fdr.guaranteed_fdr_upper_bound)}`,"g"],["Found/E*",`${fdr.discovered_count}/${fdr.total_hypotheses} • ${f2(fdr.rejection_threshold_e)}`,"a"]]);fillT("fdr-body",A(fdr.selected_hypotheses).slice(0,25),d=>row([N(d.rank),d.program_id,["a",d.hypothesis_id],N(f2(d.e_value),"g"),N(f4(d.implied_p_upper_bound),"m")]));}
+S("stress-pill",`${st.tracked_origins||0} ORIG • ${advs.length} ADV`,"p "+(advs.length?"err":"ok"));
+fillT("stress-body",advs,a=>{const c=a.level==="throttle_required"?"err":a.level==="elevated_warn"?"warn":"ok";return row([a.origin_key,pTd(c,a.level),N(`${f1(a.e_value)}/${f1(a.ville_threshold)}`,c==="err"?"e":c==="warn"?"w":"g"),N(pct(a.recommended_rps_scale||1),"w"),["m",a.reason||"-"]]);},"All origins healthy.");
 }
-
-function renderGatekeeperAndHealth(snap){
-  const gh=snap.gatekeeper_and_health,gk=gh.gatekeeper,t=gk.telemetry,sc=gh.scorecard,doc=gh.doctor;
-  renderKv("gk-kv",[
-    ["Receipt Chain",gk.receipt_chain_valid?"VERIFIED":"INVALID",gk.receipt_chain_valid?"ok-t":"err-t"],
-    ["Total Evaluated / Allowed",t.total_evaluated+" / "+t.allowed],
-    ["Denied Scope / Taint",t.denied_scope+" / "+t.denied_taint,(t.denied_scope+t.denied_taint)>0?"err-t":"ok-t"],
-    ["Rerouted Loops / Halted Budget",t.rerouted_loops+" / "+t.halted_budget],
-    ["Blocked Auto-Submit",t.blocked_auto_submit,t.blocked_auto_submit>0?"err-t":"ok-t"],
-    ["Zero Auto-Submit Policy",gk.policy.enforce_zero_auto_submit,"ok-t"],
-    ["LLM Override Allowed",gk.policy.allow_llm_override,gk.policy.allow_llm_override?"err-t":"ok-t"],
-    ["Tracked History Keys",gk.tracked_history_keys],
-    ["Chain Head BLAKE3",shortHash(t.chain_head_blake3)]
-  ]);
-  renderKv("score-kv",[
-    ["Samples",sc.sample_count],["Brier Score",fmtNum(sc.brier_score,4)],
-    ["Brier Skill (BSS)",fmtNum(sc.brier_skill_score,4)],["ECE (10-bin)",fmtNum(sc.ece,4)],
-    ["CRC Threshold",sc.crc_threshold==null?"warmup":fmtNum(sc.crc_threshold,4)],
-    ["CRC Target Alpha",sc.crc_target_alpha==null?"-":fmtNum(sc.crc_target_alpha,3)],
-    ["CRC Empirical Risk",sc.crc_empirical_risk==null?"-":fmtNum(sc.crc_empirical_risk,4)],
-    ["STADS Pod-Hours Saved",fmtNum(sc.pod_hours_saved,2)],
-    ["Auto-Demoted",sc.auto_demoted,sc.auto_demoted?"warn-t":"ok-t"],
-    ["LeJEPA Steps",gh.lejepa_train_steps]
-  ]);
-  renderKv("doc-kv",[
-    ["Recon Binaries Ready",doc.recon_ready+" / "+doc.recon_total],
-    ["Ecosystem Siblings Ready",doc.ecosystem_ready+" / "+doc.ecosystem_total],
-    ["bounty-report-studio CVD",doc.cvd_ready?"ready":"degraded",doc.cvd_ready?"ok-t":"warn-t"],
-    ["Degraded Items",(doc.degraded_items||[]).length],
-    ["Cached At (Unix)",doc.cached_at_unix]
-  ]);
-
-  const cp=$("gk-chain-pill");
-  cp.textContent=gk.receipt_chain_valid?"BLAKE3 CHAIN VERIFIED":"BLAKE3 CHAIN INVALID";
-  cp.className="pill "+(gk.receipt_chain_valid?"ok":"err");
-
-  const rb=$("rcpt-body");rb.textContent="";
-  const rcpts=(gk.recent_receipts||[]).slice().reverse();
-  if(!rcpts.length){rb.appendChild(emptyRow(6,"No Gatekeeper receipts emitted yet."));}
-  else{
-    for(const r of rcpts){
-      const tr=el("tr");
-      const vl=verdictLabel(r.verdict);
-      tr.appendChild(el("td","",String(r.seq)));
-      tr.appendChild(el("td",vl==="allow"?"ok-t":"err-t",vl));
-      tr.appendChild(tdH("muted",r.proposal_blake3));
-      tr.appendChild(tdH("acc-t",r.receipt_blake3));
-      tr.appendChild(tdH("muted",r.prev_receipt_blake3));
-      tr.appendChild(el("td","muted",String(r.timestamp_unix)));
-      rb.appendChild(tr);
-    }
-  }
-
-  const db=$("doc-body");db.textContent="";
-  if(!(doc.degraded_items||[]).length){db.appendChild(emptyRow(4,"All probed recon binaries, siblings, and CVD pipeline ready."));}
-  else{
-    for(const d of doc.degraded_items){
-      const tr=el("tr");
-      tr.appendChild(el("td","",d.name));
-      tr.appendChild(el("td","muted",d.category));
-      tr.appendChild(el("td","warn-t",d.status));
-      tr.appendChild(el("td","acc-t",d.remediation_hint));
-      db.appendChild(tr);
-    }
-  }
+function rY(s){
+const{meta:m,watchdog:w,overview:ov,gatekeeper_and_health:gh}=s,wq=ov.work_queue,gk=gh.gatekeeper,t=gk.telemetry,d=gh.doctor,
+prb=!!d.probing,deg=A(d.degraded_items),rr=d.recon_ready,rt0=d.recon_total,er=d.ecosystem_ready,et0=d.ecosystem_total,cr=d.cvd_ready,cu=d.cached_at_unix,rt=rt0||17,et=et0||11,allOk=!prb&&!deg.length&&cr&&rr===rt0&&er===et0,pMsg=`Probing ${rt} recon & ${et} sibling tools in background...`,
+oa=A(d.optional_adapters),oaT=oa.length?oa.map(a=>`${a.name}: ${a.installed?"installed":(a.note||"optional — offline HAR 1.2 ready")}`).join(" • "):"blood-browser: optional — offline HAR 1.2 ready";
+rKv("pod-kv",[["Profile/Shard",`${m.profile} • ${m.shard_index}/${m.shard_total}`],["RAM",`${f1(w.usage_pct)}% (${pLbl(w.pressure)})`,rC(w.usage_pct)],["Paused/WAL",`${w.spawns_paused}/${w.wal_truncated}`],["Active Children",w.active_children],["Tarpit Blocks",ov.tarpit_blocks,ov.tarpit_blocks?"e":"g"],["RO/Boot ID",`${m.read_only}/${sH(m.boot_id)}`]]);
+rKv("wq-kv",[["Queued/Leased",`${wq.queued}/${wq.leased_or_running}`],["Backoff/Dead",`${wq.paused_backoff}/${wq.dead_letter}`,wq.dead_letter?"e":wq.paused_backoff?"w":"g"],["Completed",wq.completed],["Programs DB/A/P",`${ov.total_programs_in_db||ov.programs_total}/${ov.programs_active}/${ov.programs_paused}`],["Findings DB/P",`${ov.total_findings_in_db||ov.findings_pending_review}/${ov.findings_pending_review}`],["STADS Saved(h)",f2(ov.pod_hours_saved)]]);
+rKv("gk-kv",[["Chain",gk.receipt_chain_valid?"VERIFIED":"INVALID",gk.receipt_chain_valid?"g":"e"],["Eval/Allow",`${t.total_evaluated}/${t.allowed}`],["Denied S/T",`${t.denied_scope}/${t.denied_taint}`,(t.denied_scope+t.denied_taint)?"e":"g"],["Loops/Budget",`${t.rerouted_loops}/${t.halted_budget}`],["Blocked Auto",t.blocked_auto_submit,t.blocked_auto_submit?"e":"g"],["ZeroAuto/LLM",`${gk.policy.enforce_zero_auto_submit}/${gk.policy.allow_llm_override}`,"g"],["Head",sH(t.chain_head_blake3)]]);
+S("doc-pill",prb?"PROBING":allOk?"ALL READY":deg.length+" DEGRADED","p "+(prb?"acc":allOk?"ok":"warn"));S("doc-probe-banner",pMsg,prb?"pb":"pb hidden");
+rKv("doc-kv",[["Recon",prb?`Probing (${rr}/${rt})`:`${rr}/${rt}`],["Siblings",prb?`Probing (${er}/${et})`:`${er}/${et}`],["CVD",prb?"probing...":cr?"ready":"degraded",prb?"a":cr?"g":"w"],["Optional SPA Engine",oaT,oa.some(a=>a.installed)?"g":"m"],["Degraded",prb?"probing...":deg.length],["Last Checked (UTC)",prb||!cu?"Probing...":fIso(cu)]]);
+fillT("doc-body",prb?[]:deg,d=>row([N(d.name),N(d.category,"m"),["w",d.status],["a",d.remediation_hint]]),prb?pMsg:allOk?"All recon, siblings, and CVD tools ready.":`0 degraded (${rr}/${rt} recon, ${er}/${et} siblings).`);
+S("gk-chain-pill",gk.receipt_chain_valid?"BLAKE3 CHAIN VERIFIED":"BLAKE3 CHAIN INVALID","p "+(gk.receipt_chain_valid?"ok":"err"));
+fillT("rcpt-body",A(gk.recent_receipts).slice().reverse(),r=>{const vl=vLbl(r.verdict);return row([N(r.seq),N(vl,vl==="allow"?"g":"e"),tdH("m",r.proposal_blake3),tdH("a",r.receipt_blake3),tdH("m",r.prev_receipt_blake3),N(fIso(r.timestamp_unix),"m")]);});
 }
-
-function fmtVerb(v){return !v?"-":typeof v==="string"?v.toUpperCase():(v.other?String(v.other).toUpperCase():String(v));}
-function pillTd(c,t){const d=el("td");d.appendChild(el("span","pill "+c,t));return d;}
-function mkRow(cells){const tr=el("tr");for(const x of cells)tr.appendChild(Array.isArray(x)?el("td",x[0],x[1]):x);return tr;}
-
-function renderFrontiers(snap){
-  const f=snap.frontiers||{},race=f.race_summary||{},drift=f.posture_regressions||{},blast=f.blast_radius||{},eigs=f.eig_policy_summary||[],shap=f.shapley_clusters||{},fdr=f.fdr_certificate||null,stress=f.compliance_stress||{};
-  const anomN=eigs.reduce((s,x)=>s+(x.anomalies||[]).length,0);
-  const unlEv=eigs.reduce((s,x)=>s+((x.test_account_roi&&x.test_account_roi.total_unlockable_ev_usd)||0),0);
-  const opps=blast.top_opportunities||[],ph=blast.portfolio_hhi||{},sDups=shap.total_self_duplicates_prevented||0;
-  const bCnt=(shap.root_cause_clusters&&shap.root_cause_clusters.consolidated_bundle_count)||0;
-  const advs=stress.active_advisories||[],hlT=race.shortest_half_life_hours==null?"-":fmtNum(race.shortest_half_life_hours,1)+"h";
-
-  const kb=$("sota-kpi");kb.textContent="";
-  for(const[l,v,s,c,t]of[
-    ["Zombie SLAs / Race",(race.zombie_program_count||0)+" zombie","min HL "+hlT+" • "+(race.programs_evaluated||0)+" progs",(race.zombie_program_count||0)>0?"warn-t":"ok-t","2"],
-    ["Posture Regressions",String(drift.total_regressions_detected||0),(drift.total_boiling_frog_alerts||0)+" boiling-frog • "+(drift.tracked_origins||0)+" orig",(drift.total_boiling_frog_alerts||0)>0?"err-t":(drift.total_regressions_detected||0)>0?"warn-t":"ok-t","5"],
-    ["Blast-Radius Opps",String(opps.length),"HHI "+fmtNum(ph.hhi,2)+" • FIDES Public",opps.length>0?"acc-t":"ok-t","5"],
-    ["EIG / Role Anomalies",anomN+" anom","+$"+fmtNum(unlEv,0)+" acct EV • "+eigs.length+" tgt",anomN>0?"warn-t":"ok-t","4"],
-    ["Self-Dups Prevented",String(sDups),bCnt+" CVD bundles • 0 auto-submit",sDups>0?"ok-t":"acc-t","5"],
-    ["e-BH FDR / Stress",fdr?fdr.discovered_count+"/"+fdr.total_hypotheses:"0/0",advs.length+" stress adv • "+(stress.tracked_origins||0)+" orig",advs.length>0?"err-t":"ok-t","6"]
-  ]){
-    const cd=el("button","kpi-card");cd.type="button";
-    cd.appendChild(el("span","kpi-lbl",l));cd.appendChild(el("span","kpi-val "+c,v));cd.appendChild(el("span","kpi-sub",s));
-    cd.onclick=()=>setTab(t);kb.appendChild(cd);
-  }
-
-  const rp=$("race-pill"),asses=race.assessments||[],zAl=race.zombie_alerts||[],rMap={},rb=$("race-body");
-  rp.textContent=(race.programs_evaluated||0)+" PROGS • "+(race.zombie_program_count||0)+" ZOMBIE • MIN HL "+hlT;
-  rp.className="pill "+((race.zombie_program_count||0)>0?"warn":"acc");
-  rb.textContent="";
-  if(!asses.length&&!zAl.length)rb.appendChild(emptyRow(8,"No competition race assessments recorded yet."));
-  else{
-    for(const a of asses){
-      rMap[a.program_id]=a;const lq=a.liquidity||{},v=lq.verdict||"active_responsive";
-      const tdV=pillTd(v==="zombie_unresponsive"?"err":v==="slow_sla_degraded"?"warn":"ok",v);
-      if(lq.rationale)tdV.title=lq.rationale;
-      rb.appendChild(mkRow([
-        ["",a.program_id],
-        [a.first_mover_half_life_hours<12?"err-t":a.first_mover_half_life_hours<48?"warn-t":"ok-t",fmtNum(a.first_mover_half_life_hours,1)],
-        ["",fmtNum((a.first_mover_survival||0)*100,0)+"%"],
-        ["muted",fmtNum(a.total_crowd_intensity,3)+" ("+fmtNum(a.hawkes_burst_intensity,3)+")"],
-        [a.race_urgency_multiplier>=1.8?"warn-t":"acc-t",fmtNum(a.race_urgency_multiplier,2)+"x"],
-        tdV,
-        ["muted",fmtNum(lq.expected_triage_hours,0)+" / "+fmtNum(lq.expected_payout_hours,0)],
-        [(lq.recommended_throttle_factor||1)<0.99?"warn-t":"ok-t",fmtNum((lq.recommended_throttle_factor||1)*100,0)+"%"]
-      ]));
-    }
-    for(const z of zAl){
-      if(rMap[z.program_id])continue;
-      const v=z.verdict||"zombie_unresponsive",tdV=pillTd(v==="zombie_unresponsive"?"err":"warn",v);
-      if(z.rationale)tdV.title=z.rationale;
-      rb.appendChild(mkRow([
-        ["",z.program_id],["muted","-"],["muted","-"],["muted","-"],["muted","-"],tdV,
-        ["muted",fmtNum(z.expected_triage_hours,0)+" / "+fmtNum(z.expected_payout_hours,0)],
-        ["warn-t",fmtNum((z.recommended_throttle_factor||1)*100,0)+"%"]
-      ]));
-    }
-  }
-
-  const eb=$("eig-body");eb.textContent="";
-  if(!eigs.length)eb.appendChild(emptyRow(8,"No EIG-ROI passive policy plans computed yet."));
-  else for(const ep of eigs){
-    const d=ep.eig_decision||{},b=d.best||(ep.top_action_rankings||[])[0]||null,dt=d.decision||"optimal_stop";
-    const rm=rMap[ep.target_id]||asses.find(x=>ep.target_id&&ep.target_id.includes(x.program_id))||null;
-    eb.appendChild(mkRow([
-      ["",ep.target_id],
-      pillTd(dt==="execute_action"?"ok":"muted",dt),
-      ["acc-t",b?b.action:"stop"],
-      ["",b?fmtNum(b.eig_bits,3):fmtNum(d.remaining_entropy_bits,3)],
-      ["ok-t",b?fmtNum(b.eig_roi_usd_bits_per_step,1):fmtNum(d.max_eig_roi,1)],
-      ["muted",b?fmtNum(b.step_cost,1)+" / "+fmtNum(b.compliance_risk,2):"-"],
-      [rm&&rm.race_urgency_multiplier>=1.8?"warn-t":"muted",rm?fmtNum(rm.race_urgency_multiplier,2)+"x ("+fmtNum(rm.first_mover_half_life_hours,1)+"h)":"-"],
-      ["muted",d.reason||"-"]
-    ]));
-  }
-
-  const prb=$("pol-roi-body"),pab=$("pol-anom-body");prb.textContent="";pab.textContent="";let aRows=0;
-  if(!eigs.length)prb.appendChild(emptyRow(6,"No test-account ROI tiers evaluated yet."));
-  else for(const ep of eigs){
-    const r=ep.test_account_roi||{},top=(r.tier_rankings||[]).find(t=>!t.already_provisioned)||(r.tier_rankings||[])[0]||null;
-    prb.appendChild(mkRow([
-      ["",ep.target_id],
-      ["",String(r.current_provisioned_roles||0)+"R"+(r.has_privileged_role?"+Admin":"")],
-      ["acc-t",r.recommended_next_tier||"none"],
-      ["ok-t","$"+fmtNum(r.total_unlockable_ev_usd,0)],
-      ["",top?fmtNum(top.marginal_roi_score,1)+" ("+top.unlocked_surface_count+" surf)":"-"],
-      ["vio-t",top?fmtNum(top.estimated_eig_bits_gain,2)+" b":"-"]
-    ]));
-    for(const an of (ep.anomalies||[])){
-      aRows++;
-      pab.appendChild(mkRow([
-        ["",ep.target_id],
-        pillTd(an.kind==="privilege_inversion"?"err":"warn",an.kind),
-        ["",an.resource_template+" ["+fmtVerb(an.verb)+"]"],
-        ["muted",(an.involved_roles||[]).join(", ")],
-        ["",fmtNum((an.confidence||0)*100,0)+"%"],
-        ["acc-t",an.recommended_action]
-      ]));
-    }
-  }
-  if(!aRows)pab.appendChild(emptyRow(6,"No passive role-policy anomalies detected."));
-
-  const dp=$("drift-pill"),db=$("drift-body"),reps=drift.recent_reports||[];
-  dp.textContent=(drift.total_regressions_detected||0)+" REGR • "+(drift.total_boiling_frog_alerts||0)+" BOILING-FROG";
-  dp.className="pill "+((drift.total_boiling_frog_alerts||0)>0?"err":(drift.total_regressions_detected||0)>0?"warn":"ok");
-  renderKv("drift-kv",[
-    ["Tracked Origins / Snapshots",(drift.tracked_origins||0)+" / "+(drift.total_snapshots_ingested||0)],
-    ["Lattice Regressions / Dist Drifts",(drift.total_regressions_detected||0)+" / "+(drift.total_distribution_drifts||0),(drift.total_regressions_detected||0)>0?"warn-t":"ok-t"],
-    ["Page-Hinkley Boiling-Frog Alerts",drift.total_boiling_frog_alerts||0,(drift.total_boiling_frog_alerts||0)>0?"err-t":"ok-t"]
-  ]);
-  db.textContent="";
-  if(!reps.length)db.appendChild(emptyRow(6,"No posture lattice drift reports captured yet."));
-  else for(const r of reps){
-    const dl=(r.current_posture_score||0)-(r.previous_posture_score||0),tdR=el("td");
-    for(const g of (r.regressions||[]).slice(0,3))tdR.appendChild(el("span","tag warn",g.axis+":"+g.code));
-    if(r.boiling_frog_alert)tdR.appendChild(el("span","tag err","BOILING-FROG PH="+fmtNum(r.boiling_frog_alert.ph_statistic,2)));
-    if(!tdR.childNodes.length)tdR.textContent="none";
-    db.appendChild(mkRow([
-      ["",r.program_id],["",r.origin_key],
-      pillTd(r.lattice_order==="weaker"?"err":r.lattice_order==="incomparable"?"warn":"ok",r.lattice_order),
-      [dl<0?"err-t":dl>0?"ok-t":"muted",fmtNum(r.previous_posture_score,2)+" -> "+fmtNum(r.current_posture_score,2)],
-      tdR,["acc-t",(r.recommended_probes||[]).slice(0,2).join(", ")||"-"]
-    ]));
-  }
-
-  const topV=(ph.top_vendor_shares||[]).slice(0,3).map(v=>v.vendor_key+" ("+fmtNum((v.share||0)*100,0)+"%)").join(", ")||"-";
-  const bp=$("blast-pill"),bb=$("blast-body");
-  bp.textContent=opps.length+" OPPS • HHI "+fmtNum(ph.hhi,3)+" • "+(blast.auto_submit_prohibited!==false?"0 AUTO-SUBMIT":"CHECK");
-  bp.className="pill "+(blast.auto_submit_prohibited!==false?"ok":"err");
-  renderKv("blast-kv",[
-    ["Assets / Distinct Vendors",(ph.total_assets||0)+" / "+(ph.distinct_vendors||0)],
-    ["Portfolio HHI / Eff Vendors",fmtNum(ph.hhi,4)+" / "+fmtNum(ph.effective_vendor_count,2)],
-    ["Top Vendor Shares",topV],
-    ["Zero Auto-Submit",blast.auto_submit_prohibited!==false,"ok-t"]
-  ]);
-  bb.textContent="";
-  if(!opps.length)bb.appendChild(emptyRow(7,"No cross-program FIDES blast-radius opportunities matched."));
-  else for(const o of opps){
-    const tdG=el("td");
-    for(const[ok,lbl]of[[o.requires_target_scope_recheck,"SCOPE RECHECK"],[o.requires_gatekeeper_approval,"GATEKEEPER"],[o.independent_oracle_required,"3x+1 ORACLE"],[o.auto_submit_prohibited,"0 AUTO-SUBMIT"]])tdG.appendChild(el("span","tag "+(ok?"ok":"err"),lbl));
-    bb.appendChild(mkRow([
-      ["",o.target_program_id],["",o.target_asset_canonical],["acc-t",o.finding_class],
-      ["",fmtNum((o.idf_similarity||0)*100,0)+"%"],
-      ["muted",fmtNum((o.first_mover_prob||0)*100,0)+"% / "+fmtNum((o.collision_prob||0)*100,0)+"%"],
-      ["ok-t","$"+fmtNum(o.blast_ev_usd,0)],tdG
-    ]));
-  }
-
-  const sp=$("shapley-pill"),shb=$("shapley-body"),sReps=shap.shapley_reports||[];
-  const mErr=sReps.reduce((m,r)=>Math.max(m,r.efficiency_error||0),0),mGr=sReps.reduce((m,r)=>Math.max(m,r.grand_coalition_value||0),0);
-  sp.textContent=sDups+" SELF-DUPS PREVENTED • "+bCnt+" BUNDLES • 0 AUTO-SUBMIT";
-  sp.className="pill "+(shap.auto_submit_prohibited!==false?"ok":"err");
-  renderKv("shapley-kv",[
-    ["Shapley Games / Max Grand Risk",sReps.length+" / "+fmtNum(mGr*100,1)+"%"],
-    ["Max Efficiency Error",mErr.toExponential(1),"ok-t"],
-    ["Self-Dups Prevented / Auto-Submit",sDups+" / "+(shap.auto_submit_prohibited!==false?"PROHIBITED":"CHECK"),"ok-t"]
-  ]);
-  shb.textContent="";
-  const bnds=(shap.root_cause_clusters&&shap.root_cause_clusters.bundles)||[];
-  if(!bnds.length)shb.appendChild(emptyRow(6,"No consolidated root-cause CVD bundles active yet."));
-  else for(const b of bnds){
-    const tdS=el("td");
-    for(const sg of (b.causal_signals||[]).slice(0,3))tdS.appendChild(el("span","tag acc",sg));
-    tdS.appendChild(el("span","tag "+(b.auto_submit_prohibited?"ok":"err"),"0 AUTO-SUBMIT"));
-    shb.appendChild(mkRow([
-      ["",b.program_id],["acc-t",b.primary_root_cause_finding_key],
-      ["muted",(b.subsumed_symptom_keys||[]).join(", ")||"none"],
-      [b.self_duplicate_reports_prevented>0?"ok-t":"muted",String(b.self_duplicate_reports_prevented||0)],
-      ["",fmtNum(b.cluster_total_shapley_risk,3)+" / syn "+fmtNum(b.max_pair_synergy,3)],tdS
-    ]));
-  }
-
-  const fp=$("fdr-pill"),fb=$("fdr-body");fb.textContent="";
-  if(!fdr){
-    fp.textContent="FDR IDLE";fp.className="pill";
-    renderKv("fdr-kv",[["Status","No hypotheses evaluated for e-BH FDR yet"]]);
-    fb.appendChild(emptyRow(5,"No e-BH FDR discoveries yet."));
-  }else{
-    fp.textContent=fdr.discovered_count+"/"+fdr.total_hypotheses+" @ FDR<="+fmtNum(fdr.guaranteed_fdr_upper_bound,3);
-    fp.className="pill ok";
-    renderKv("fdr-kv",[
-      ["Alpha / Guaranteed FDR",fmtNum(fdr.alpha_fdr,3)+" / "+fmtNum(fdr.guaranteed_fdr_upper_bound,3),"ok-t"],
-      ["Discoveries (k* / M)",fdr.discovered_count+" / "+fdr.total_hypotheses,"acc-t"],
-      ["Cutoff E* / Max / Mean",fmtNum(fdr.rejection_threshold_e,2)+" / "+fmtNum(fdr.max_e_value,2)+" / "+fmtNum(fdr.mean_e_value,2)]
-    ]);
-    const sels=fdr.selected_hypotheses||[];
-    if(!sels.length)fb.appendChild(emptyRow(5,"No hypotheses cleared the e-BH threshold."));
-    else for(const d of sels.slice(0,25))fb.appendChild(mkRow([["",String(d.rank)],["",d.program_id],["acc-t",d.hypothesis_id],["ok-t",fmtNum(d.e_value,2)],["muted",fmtNum(d.implied_p_upper_bound,4)]]));
-  }
-
-  const stp=$("stress-pill"),stb=$("stress-body");
-  stp.textContent=(stress.tracked_origins||0)+" ORIGINS • "+advs.length+" ADVISORIES";
-  stp.className="pill "+(advs.length>0?"err":"ok");
-  stb.textContent="";
-  if(!advs.length)stb.appendChild(emptyRow(7,"All tracked origins within healthy compliance martingale envelope."));
-  else for(const a of advs){
-    const lc=a.level==="throttle_required"?"err":a.level==="elevated_warn"?"warn":"ok";
-    stb.appendChild(mkRow([
-      ["",a.origin_key],pillTd(lc,a.level),
-      [lc+"-t",fmtNum(a.e_value,1)+" / "+fmtNum(a.ville_threshold,1)],
-      ["",fmtNum(a.ewma_stress,2)],["warn-t",fmtNum((a.recommended_rps_scale||1)*100,0)+"%"],
-      ["muted",String(a.observations||0)],["muted",a.reason||"-"]
-    ]));
-  }
-}
-
 async function refresh(){
-  try{
-    const r=await fetch("/api/control-plane");
-    if(!r.ok){showToast("Failed to fetch /api/control-plane: HTTP "+r.status,"err");return;}
-    const snap=await r.json();
-    lastSnap=snap;
-    renderTop(snap);
-    renderAlerts(snap);
-    renderOverview(snap);
-    renderPrograms(snap);
-    renderRankings(snap);
-    renderAuthLanes(snap);
-    renderHypAndFindings(snap);
-    renderGatekeeperAndHealth(snap);
-    renderFrontiers(snap);
-  }catch(e){showToast("Control-plane refresh failed: "+e,"err");}
+if(bRf){qRf=true;return;}bRf=true;const seq=++rSeq;
+try{const r=await fetch("/api/control-plane",{cache:"no-store"});if(!r.ok){disc=true;S("p-state","DISCONNECTED","p err");toast("Control-plane HTTP "+r.status,"err");return;}const s=await r.json();if(seq<aSeq)return;aSeq=seq;if(s.meta?.boot_id){if(b0&&s.meta.boot_id!==b0)showBoot("Server restarted — reload session to refresh CSRF.");else if(!b0)b0=s.meta.boot_id;}if(disc){disc=false;clearToast();}sn=s;addAct(s.recent_activity);rTop(s);rOps(s);rAl(s);rPg(s);rR(s);rF(s);rS(s);rI(s);rY(s);}
+catch(_){disc=true;S("p-state","DISCONNECTED","p err");toast("Backend disconnected — retrying...","err");}
+finally{bRf=false;if(qRf){qRf=false;refresh();}}
 }
-
-$("btn-pause").onclick=()=>postSimple("/api/pause");
-$("btn-resume").onclick=()=>postSimple("/api/resume");
-$("btn-sync").onclick=()=>postSimple("/api/sync/trigger");
-$("btn-refresh").onclick=()=>refresh();
-$("toast-x").onclick=()=>{$("toast").className="toast hidden";};
-$("p-crit").onclick=()=>{setTab("1");setSev("critical");};
-$("p-warn").onclick=()=>{setTab("1");setSev("warn");};
-$("p-info").onclick=()=>{setTab("1");setSev("info");};
-$("p-rev").onclick=()=>setTab("5");
-$("p-gk").onclick=()=>setTab("6");
-$("btn-mute").onclick=()=>{const pid=$("mute-prog").value,a=$("mute-asset").value.trim();if(!pid||!a){showToast("Select a program and enter an asset to mute.","warn");return;}sendSteer({action:"mute_asset",program_id:pid,asset_canonical:a,muted:true});};
-$("btn-unmute").onclick=()=>{const pid=$("mute-prog").value,a=$("mute-asset").value.trim();if(!pid||!a){showToast("Select a program and enter an asset to unmute.","warn");return;}sendSteer({action:"mute_asset",program_id:pid,asset_canonical:a,muted:false});};
+const sRf=ms=>{if(!rTmr)rTmr=setTimeout(()=>{rTmr=null;refresh();},ms);},tabId=M.random().toString(36).slice(2)+"-"+W(),bc=typeof BroadcastChannel!=="undefined"?new BroadcastChannel("lodestone_sse_"+location.host):null,bcP=m=>bc&&bc.postMessage(Object.assign({id:tabId},m)),setSse=(l,c)=>{sseSt=l;S("sse-pill",l,"p "+c);S("p-sse",l,"p btn "+c);},cSse=()=>{if(reT){clearTimeout(reT);reT=null;}if(es){try{es.close();}catch(_){}es=null;}};
+let lead=false,es=null,sseSt="CONNECTING",beat=0,bk=1500,reT=null;
+function onSse(raw){try{const o=JSON.parse(raw);if(o.kind==="activity"&&o.payload&&typeof o.payload==="object"){addAct([o.payload]);sRf(1200);return;}if(["steer","status","scope_sync","chaos_sync","fast_track","cycle","doctor_ready"].includes(o.kind)){sRf(350);return;}addAct([{seq:0,ts_unix:o.timestamp_unix||M.floor(W()/1000),level:"info",category:"system",summary:`[${o.kind||"event"}] ${o.message||""}`}]);}catch(_){}}
+function oSse(){
+if(D.hidden||!lead||es)return;setSse("CONNECTING","acc");const s=new EventSource("/api/events");es=s;
+s.onopen=()=>{if(es!==s)return;bk=1500;setSse("LIVE SSE","ok");bcP({t:"hb",s:"LIVE SSE"});};
+s.onmessage=e=>{if(es!==s)return;onSse(e.data);bcP({t:"ev",d:e.data});};
+s.onerror=()=>{if(es!==s)return;if(s.readyState===EventSource.CLOSED){cSse();setSse("SSE DISCONNECTED","err");bcP({t:"hb",s:"SSE DISCONNECTED"});const w=bk;bk=M.min(30000,M.round(bk*1.8));if(!D.hidden&&lead)reT=setTimeout(()=>{reT=null;oSse();},w);}else setSse("RECONNECTING","warn");};
+}
+const claim=()=>{if(!D.hidden){lead=true;bcP({t:"cl"});oSse();}},resign=()=>{const w=lead;lead=false;cSse();if(w)bcP({t:"rs"});};
+if(bc){bc.onmessage=e=>{const m=e.data,t=m?.t;if(!t||m.id===tabId)return;if(t==="who"&&lead)bcP({t:"hb",s:sseSt});else if(t==="hb"){beat=W();if(lead&&m.id<tabId){lead=false;cSse();}if(!lead)setSse(m.s==="LIVE SSE"?"SSE SHARED":m.s,m.s==="LIVE SSE"?"ok":"warn");}else if(t==="cl"){beat=W();if(lead&&m.id<tabId){lead=false;cSse();setSse("SSE SHARED","ok");}}else if(t==="ev"){beat=W();onSse(m.d);}else if(t==="rs"){beat=0;if(!D.hidden)setTimeout(()=>{if(!lead&&W()-beat>250)claim();},80+M.floor(M.random()*120));}};if(!D.hidden)bcP({t:"who"});}
+setInterval(()=>{if(D.hidden)return;if(lead){bcP({t:"hb",s:sseSt});if(!es&&!reT)oSse();}else if(W()-beat>3500)claim();},2000);
+D.addEventListener("visibilitychange",()=>{if(D.hidden){resign();setSse("SSE PAUSED","m");}else{refresh();setTimeout(()=>{if(!D.hidden&&!lead&&W()-beat>800)claim();},250);}});
+window.addEventListener("pagehide",resign);window.addEventListener("beforeunload",resign);
+if(!D.hidden)setTimeout(()=>{if(!D.hidden&&!lead&&W()-beat>350)claim();},380);
+for(const tb of D.querySelectorAll("table[data-h]")){const w=dv("table-wrap"),th=el("thead"),tr=el("tr"),pk=tb.dataset.pg;for(const h of tb.dataset.h.split("|"))add(tr,el("th","",h));tb.insertBefore(add(th,tr),tb.firstChild);tb.parentNode.insertBefore(w,tb);add(w,tb);if(pk){const d=dv("pg");d.id="pg-"+pk;w.after(d);}}
+for(const sl of D.querySelectorAll("select[data-o]"))for(const it of sl.dataset.o.split("|")){const[v,l]=it.split(":");opt(sl,v,l);}
+const mkF=(p,k,s,fn)=>{let i=0;for(const it of s.split("|")){const[v,l]=it.split(":"),b=mkB("sm fb"+(!i++?" active":""),l,()=>fn(v));b.dataset[k]=v;add($(p),b);}};
+mkF("act-filters","cat","all:All|stage:STAGE|scope:SCOPE|chaos:CHAOS|bridge:BRIDGE|gatekeeper:GK|oracle:ORACLE|steer:STEER|system:SYS",setCat);
+mkF("alert-filters","sev","actionable:Actionable|critical:Critical|warn:Warn|all:All",setSev);
+initPg("prog",rPg);initPg("rank",rR);initPg("find",rF);for(const k of ["l1","l2","l3","l4"])initPg(k,rS);
+const fSync=(m,b)=>`${m} sync: ${b.programs_synced||0} programs, ${b.delta_events_emitted||0} deltas, ${b.work_units_cancelled||0} cancelled (${A(b.connectors_used).join(", ")||"none"})`,doMute=(muted,btn)=>{const pid=$("mute-prog").value,a=$("mute-asset").value.trim();if(!pid||!a){toast("Select program & asset.","warn");return;}steer({action:"mute_asset",program_id:pid,asset_canonical:a,muted},null,btn);};
+for(const[id,f]of[["btn-pause",b=>postAct("/api/pause",null,b,()=>"Daemon paused")],["btn-resume",b=>postAct("/api/resume",null,b,()=>"Daemon resumed")],["btn-sync",b=>postAct("/api/sync/trigger",{offline_only:false},b,x=>fSync("Online",x))],["btn-sync-off",b=>postAct("/api/sync/trigger",{offline_only:true},b,x=>fSync("Offline",x))],["btn-refresh",()=>{refresh();if(tab==="3"&&eP)lEgo(true);}],["btn-reload-session",()=>location.reload()],["toast-x",clearToast],["p-crit",()=>{setTab("1");setSev("critical");}],["p-warn",()=>{setTab("1");setSev("warn");}],["p-rev",()=>setTab("3")],["p-gk",()=>setTab("6")],["p-sse",()=>{if(!D.hidden){bk=1500;cSse();claim();}}],["btn-act-pause",()=>{aP=!aP;if(!aP){aN=0;S("btn-act-pause","Pause Scroll");rAct(true);}else S("btn-act-pause","Resume Scroll");}],["btn-mute",b=>doMute(true,b)],["btn-unmute",b=>doMute(false,b)],["btn-ego-reset",()=>{eSd="";$("ego-hops").value="1";$("ego-dir").value="both";lEgo(true);}]]){const b=$(id);b.onclick=()=>f(b);}
+$("ego-prog").onchange=()=>{eP=$("ego-prog").value;eSd="";lEgo(true);};$("ego-hops").onchange=$("ego-dir").onchange=()=>lEgo(true);
 for(const b of $("tab-bar").querySelectorAll(".tab"))b.onclick=()=>setTab(b.dataset.tab);
-for(const b of $("alert-filters").querySelectorAll(".fbtn"))b.onclick=()=>setSev(b.dataset.sev);
-document.addEventListener("keydown",e=>{
-  if(e.target&&["INPUT","SELECT","TEXTAREA"].includes(e.target.tagName))return;
-  if(["1","2","3","4","5","6"].includes(e.key))setTab(e.key);
-  else if(e.key==="r")refresh();
-});
-
-const evBox=$("events"),ssePill=$("sse-pill");
-const es=new EventSource("/api/events");
-es.onopen=()=>{ssePill.textContent="LIVE SSE";ssePill.className="pill ok";};
-es.onerror=()=>{ssePill.textContent="RECONNECTING";ssePill.className="pill warn";};
-es.onmessage=e=>{
-  let txt=e.data;
-  try{
-    const obj=JSON.parse(e.data);
-    txt="["+(obj.kind||"event")+"] "+(obj.message||"")+" ("+(obj.timestamp_unix||"")+")";
-    if(["steer","status","scope_sync","cycle"].includes(obj.kind)){
-      if(!refreshTimer){refreshTimer=setTimeout(()=>{refreshTimer=null;refresh();},350);}
-    }
-  }catch(_){}
-  const line=el("div","ev-line",txt);
-  evBox.prepend(line);
-  if(evBox.children.length>80)evBox.lastChild.remove();
-};
-refresh();
-setInterval(refresh,5000);
+for(const id of ["prog-search","prog-plat","prog-state","prog-bounty"])$(id).addEventListener(id==="prog-search"?"input":"change",()=>{pg.prog=1;if(sn)rPg(sn);});
+$("find-search").oninput=$("find-sev").onchange=()=>{pg.find=1;if(sn)rF(sn);};
+$("lane-search").oninput=()=>{pg.l1=pg.l2=pg.l3=pg.l4=1;if(sn)rS(sn);};
+D.addEventListener("keydown",e=>{if(e.ctrlKey||e.metaKey||e.altKey)return;if(e.key==="Escape"){clearToast();return;}if(["INPUT","SELECT","TEXTAREA"].includes(e.target?.tagName))return;if(["1","2","3","4","5","6"].includes(e.key))setTab(e.key);else if(e.key==="r"||e.key==="R"){refresh();if(tab==="3"&&eP)lEgo(true);}});
+syncCtls(null);refresh();setInterval(()=>{if(!D.hidden)refresh();},5000);
 </script>
 </body>
-</html>"#;
+</html>"##;
 
 /// Shared state for Axum handlers.
 #[derive(Clone)]
@@ -1079,11 +452,9 @@ impl SessionCsrfFileGuard {
         if self.cleaned.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Ok(contents) = crate::config::read_regular_file_utf8_bounded(
-            &self.path,
-            256,
-            "ui-session.csrf",
-        ) else {
+        let Ok(contents) =
+            crate::config::read_regular_file_utf8_bounded(&self.path, 256, "ui-session.csrf")
+        else {
             return;
         };
         let contents = Zeroizing::new(contents);
@@ -1297,7 +668,8 @@ fn is_allowed_loopback_origin_for_bind(raw_origin: &str, bound_addr: SocketAddr)
     else {
         return false;
     };
-    let Some((_, port_opt)) = parse_allowed_loopback_host_for_ip(rest, Some(bound_addr.ip())) else {
+    let Some((_, port_opt)) = parse_allowed_loopback_host_for_ip(rest, Some(bound_addr.ip()))
+    else {
         return false;
     };
     is_matching_bound_port(port_opt, bound_addr.port())
@@ -1403,9 +775,7 @@ fn parse_allowed_loopback_host_for_ip(
     let matches_bound_v4 = matches!(bound_ip, Some(IpAddr::V4(v4)) if v4.is_loopback()
         && host.parse::<Ipv4Addr>().ok() == Some(v4)
         && host == v4.to_string());
-    let host_ok = host == "127.0.0.1"
-        || host.eq_ignore_ascii_case("localhost")
-        || matches_bound_v4;
+    let host_ok = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || matches_bound_v4;
     if !host_ok {
         return None;
     }
@@ -1492,6 +862,47 @@ struct AlertsQuery {
     program_id: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct EgoGraphQueryParams {
+    #[serde(default)]
+    program_id: Option<String>,
+    #[serde(default)]
+    seeds: Option<String>,
+    #[serde(default)]
+    hops: Option<u8>,
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    edge_kinds: Option<String>,
+    #[serde(default)]
+    limit_nodes: Option<usize>,
+    #[serde(default)]
+    limit_edges: Option<usize>,
+    #[serde(default)]
+    as_of_unix: Option<i64>,
+}
+
+fn parse_ego_direction(raw: &str) -> Result<EgoDirection, &'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "both" => Ok(EgoDirection::Both),
+        "out" => Ok(EgoDirection::Out),
+        "in" => Ok(EgoDirection::In),
+        _ => Err("invalid direction (expected both, out, or in)"),
+    }
+}
+
+fn parse_csv_bounded(raw: Option<&str>, max_items: usize) -> Vec<String> {
+    raw.map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .take(max_items)
+            .map(str::to_owned)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 fn parse_alert_severity_filter(raw: &str) -> Result<AlertSeverity, &'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "critical" | "crit" => Ok(AlertSeverity::Critical),
@@ -1564,11 +975,28 @@ async fn handle_index(State(ui): State<UiAppState>) -> Response {
     } else {
         ui.csrf_token.as_str()
     };
+    let boot_id_safe: String = ui
+        .daemon
+        .boot_id()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
     let body = DASHBOARD_HTML_TEMPLATE
         .replace("__LODESTONE_CSP_NONCE__", &nonce)
-        .replace("__LODESTONE_CSRF_TOKEN__", embedded_csrf);
+        .replace("__LODESTONE_CSRF_TOKEN__", embedded_csrf)
+        .replace(
+            "__LODESTONE_READ_ONLY__",
+            if ui.read_only { "true" } else { "false" },
+        )
+        .replace("__LODESTONE_BOOT_ID__", &boot_id_safe);
     let mut resp = Html(body).into_response();
     apply_security_headers(resp.headers_mut(), Some(&nonce));
+    resp
+}
+
+async fn handle_favicon() -> Response {
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    apply_security_headers(resp.headers_mut(), None);
     resp
 }
 
@@ -1592,6 +1020,7 @@ async fn handle_status(State(ui): State<UiAppState>) -> Response {
         "shard_total": ui.daemon.config.shard.total,
         "paused": ui.daemon.is_paused(),
         "read_only": ui.read_only,
+        "boot_id": ui.daemon.boot_id(),
         "tarpit_blocks": ui.daemon.tarpit_blocks.load(std::sync::atomic::Ordering::Relaxed),
         "program_count": program_count,
         "watchdog": wd,
@@ -1654,6 +1083,64 @@ async fn handle_control_plane(State(ui): State<UiAppState>) -> Response {
 async fn handle_frontiers(State(ui): State<UiAppState>) -> Response {
     match ui.daemon.frontiers_snapshot().await {
         Ok(frontiers) => json_with_headers(StatusCode::OK, &frontiers),
+        Err(err) => scrubbed_error_json(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+async fn handle_graph_ego(
+    State(ui): State<UiAppState>,
+    query: Result<Query<EgoGraphQueryParams>, QueryRejection>,
+) -> Response {
+    let params = match query {
+        Ok(Query(q)) => q,
+        Err(err) => {
+            return scrubbed_error_json(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid graph ego query: {err}"),
+            );
+        }
+    };
+    let Some(program_id) = params
+        .program_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return json_with_headers(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({"error": "missing required query parameter `program_id`"}),
+        );
+    };
+    let direction = match params
+        .direction
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match parse_ego_direction(raw) {
+            Ok(dir) => dir,
+            Err(msg) => {
+                return json_with_headers(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({"error": msg}),
+                );
+            }
+        },
+        None => EgoDirection::Both,
+    };
+    let ego_query = EgoQuery {
+        program_id,
+        seeds: parse_csv_bounded(params.seeds.as_deref(), 64),
+        hops: params.hops.unwrap_or(1).clamp(1, 2),
+        direction,
+        edge_kinds: parse_csv_bounded(params.edge_kinds.as_deref(), 32),
+        limit_nodes: params.limit_nodes.unwrap_or(32).clamp(1, 128),
+        limit_edges: params.limit_edges.unwrap_or(64).clamp(1, 256),
+        as_of_unix: params.as_of_unix,
+    };
+    match ui.daemon.chain_ego_neighborhood(&ego_query).await {
+        Ok(graph) => json_with_headers(StatusCode::OK, &graph),
         Err(err) => scrubbed_error_json(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
@@ -1754,6 +1241,10 @@ async fn handle_sse(State(ui): State<UiAppState>) -> Response {
         )
         .into_response();
     apply_security_headers(resp.headers_mut(), None);
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
     resp
 }
 
@@ -1895,6 +1386,7 @@ pub async fn start_ui_server(
 
     let router = Router::new()
         .route("/", get(handle_index))
+        .route("/favicon.ico", get(handle_favicon))
         .route("/api/status", get(handle_status))
         .route("/api/scorecard", get(handle_scorecard))
         .route("/api/rankings", get(handle_rankings))
@@ -1902,6 +1394,7 @@ pub async fn start_ui_server(
         .route("/api/findings", get(handle_findings))
         .route("/api/control-plane", get(handle_control_plane))
         .route("/api/frontiers", get(handle_frontiers))
+        .route("/api/graph/ego", get(handle_graph_ego))
         .route("/api/alerts", get(handle_alerts))
         .route("/api/events", get(handle_sse))
         .route("/api/pause", post(handle_pause))
@@ -2057,22 +1550,48 @@ mod tests {
             );
         }
         assert!(DASHBOARD_HTML_TEMPLATE.contains("CRC Threshold"));
+        assert!(DASHBOARD_HTML_TEMPLATE.contains("<link rel=\"icon\" href=\"data:,\">"));
         assert!(DASHBOARD_HTML_TEMPLATE.contains("<style nonce=\"__LODESTONE_CSP_NONCE__\">"));
         assert!(DASHBOARD_HTML_TEMPLATE.contains("<script nonce=\"__LODESTONE_CSP_NONCE__\">"));
+        assert!(DASHBOARD_HTML_TEMPLATE.contains("const READ_ONLY=__LODESTONE_READ_ONLY__;"));
+        assert!(
+            DASHBOARD_HTML_TEMPLATE.contains("const INITIAL_BOOT_ID=\"__LODESTONE_BOOT_ID__\";")
+        );
+        // #385 #1: `.hidden{display:none!important}` MUST appear AFTER `.stack{` so tab switching works!
+        let stack_pos = DASHBOARD_HTML_TEMPLATE
+            .find(".stack{")
+            .expect("missing .stack CSS rule");
+        let hidden_pos = DASHBOARD_HTML_TEMPLATE
+            .find(".hidden{display:none!important}")
+            .expect("missing .hidden{display:none!important} CSS rule");
+        assert!(
+            hidden_pos > stack_pos,
+            ".hidden{{display:none!important}} must appear after .stack in CSS"
+        );
+        assert!(DASHBOARD_HTML_TEMPLATE.contains("[hidden]{display:none!important}"));
         for tab in [
-            "1 Overview &amp; Alerts",
-            "2 Programs &amp; Steering",
-            "3 EV / Rarity / VoS",
-            "4 Auth Lanes &amp; Accounts",
-            "5 Hypotheses &amp; Findings",
-            "6 Gatekeeper &amp; Health",
+            "1 Live Ops",
+            "2 Targets &amp; Steer",
+            "3 Findings &amp; Proof",
+            "4 Scope &amp; Recon",
+            "5 Intel &amp; Scoring",
+            "6 System &amp; Tools",
         ] {
             assert!(
                 DASHBOARD_HTML_TEMPLATE.contains(tab),
                 "missing expected tab `{tab}`"
             );
         }
-        for sota_marker in [
+        for marker in [
+            "id=\"ops-kpi\"",
+            "id=\"activity-list\"",
+            "id=\"act-filters\"",
+            "id=\"btn-act-pause\"",
+            "id=\"boot-banner\"",
+            "id=\"prog-search\"",
+            "id=\"prog-plat\"",
+            "id=\"prog-state\"",
+            "id=\"prog-bounty\"",
             "id=\"sota-kpi\"",
             "id=\"race-body\"",
             "id=\"eig-body\"",
@@ -2083,13 +1602,326 @@ mod tests {
             "id=\"shapley-body\"",
             "id=\"fdr-kv\"",
             "id=\"stress-body\"",
-            "renderFrontiers(snap)",
+            "id=\"doc-probe-banner\"",
+            "id=\"ego-svg\"",
+            "id=\"ego-prog\"",
+            "id=\"ego-hops\"",
+            "id=\"ego-dir\"",
+            "id=\"btn-ego-reset\"",
+            "id=\"ego-clip\"",
+            "/api/graph/ego",
+            "createElementNS",
+            "optional_adapters",
+            "blood-browser",
+            "BroadcastChannel",
+            "inputMode=\"decimal\"",
+            "Confirm Halt?",
+            "rpsDrafts",
+            "dataset.rpsProg",
         ] {
             assert!(
-                DASHBOARD_HTML_TEMPLATE.contains(sota_marker),
-                "missing expected SOTA frontier UI marker `{sota_marker}`"
+                DASHBOARD_HTML_TEMPLATE.contains(marker),
+                "missing expected Live Ops UI marker `{marker}`"
             );
         }
+        // #385 #13: never silently coerce 0/empty RPS to 0.5
+        assert!(!DASHBOARD_HTML_TEMPLATE.contains("parseFloat(rIn.value)||0.5"));
+        // #426 P0: SVGElement.className is a read-only SVGAnimatedString; #ego-svg must use setAttribute("class", ...)
+        assert!(!DASHBOARD_HTML_TEMPLATE.contains("$(\"ego-svg\").className="));
+        assert!(!DASHBOARD_HTML_TEMPLATE.contains("s.className=\"eg"));
+        assert!(DASHBOARD_HTML_TEMPLATE.contains("setAttribute(\"class\",\"eg\")"));
+        assert!(DASHBOARD_HTML_TEMPLATE.contains("setAttribute(\"class\",\"eg hidden\")"));
+    }
+
+    #[tokio::test]
+    async fn ui_graph_ego_endpoint_isolation_validation_and_schema() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().to_path_buf();
+        let daemon = DaemonState::open(cfg).await.expect("open");
+
+        let prog_a = sample_program("hackerone:ego-alpha", "egoalpha.example");
+        let prog_b = sample_program("hackerone:ego-beta", "egobeta.example");
+        daemon
+            .store
+            .scope_snapshot_swap(prog_a, vec![], vec![])
+            .await
+            .expect("swap a");
+        daemon
+            .store
+            .scope_snapshot_swap(prog_b, vec![], vec![])
+            .await
+            .expect("swap b");
+
+        let now = now_unix_secs();
+        let mk_finding = |key: &str, pid: &str, url: &str, title: &str, cwe: &str| Finding {
+            finding_key: key.to_owned(),
+            program_id: pid.to_owned(),
+            platform: Platform::HackerOne,
+            target_url: url.to_owned(),
+            rule_id: "rule-ego".to_owned(),
+            matcher_name: "default".to_owned(),
+            title: title.to_owned(),
+            severity: FindingSeverity::High,
+            status: FindingStatus::PendingHumanReview,
+            cwe_id: Some(cwe.to_owned()),
+            cve_id: None,
+            cvss_vector: None,
+            cvss_score: Some(8.1),
+            redacted_evidence: "redacted".to_owned(),
+            oracle_receipt: None,
+            duplicate_risk: None,
+            first_seen_unix: now - 60,
+            last_seen_unix: now,
+        };
+        daemon
+            .store
+            .insert_finding_dedupe(mk_finding(
+                "fk_ego_a1",
+                "hackerone:ego-alpha",
+                "https://api.egoalpha.example/v1/users",
+                "Alpha IDOR Account Read",
+                "CWE-639",
+            ))
+            .await
+            .expect("insert a1");
+        daemon
+            .store
+            .insert_finding_dedupe(mk_finding(
+                "fk_ego_b1",
+                "hackerone:ego-beta",
+                "https://admin.egobeta.example/internal",
+                "Beta Isolated Admin SSRF",
+                "CWE-918",
+            ))
+            .await
+            .expect("insert b1");
+
+        let handle = start_ui_server(
+            daemon.clone(),
+            "127.0.0.1:0",
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("start ui");
+        let base = format!("http://127.0.0.1:{}", handle.local_addr().port());
+        let client = build_feed_http_client(
+            ["127.0.0.1"],
+            Duration::from_secs(10),
+            "lodestone-ui-ego-test/0.1",
+            true,
+        )
+        .expect("client");
+
+        // 1. Missing or blank program_id -> 400 BAD_REQUEST with security headers.
+        for bad_q in [
+            "",
+            "?program_id=%20%20",
+            "?program_id=hackerone:ego-alpha&direction=sideways",
+        ] {
+            let resp = client
+                .get(&format!("{base}/api/graph/ego{bad_q}"))
+                .unwrap()
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "query `{bad_q}`");
+            assert_eq!(
+                resp.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            assert_eq!(
+                resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff"
+            );
+        }
+
+        // 2. Valid program_id returns EgoGraphResponse JSON with security headers & zero cross-program leakage.
+        let resp_a = client
+            .get(&format!(
+                "{base}/api/graph/ego?program_id=hackerone:ego-alpha&hops=2&direction=both&limit_nodes=32&limit_edges=64"
+            ))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        assert_eq!(
+            resp_a.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            resp_a.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+            "DENY"
+        );
+        let ego_a: lodestone_evidence::EgoGraphResponse = resp_a.json().await.expect("ego_a json");
+        assert_eq!(ego_a.program_id, "hackerone:ego-alpha");
+        assert_eq!(ego_a.hops, 2);
+        assert!(!ego_a.nodes.is_empty(), "ego_a should contain nodes");
+        assert!(ego_a
+            .nodes
+            .iter()
+            .all(|n| !n.canonical_key.contains("egobeta") && !n.label.contains("egobeta")));
+
+        // 3. Fetch Program B node_id, then request Program A seeded with Program B's node -> strict isolation (`dangling_nodes == 1`, 0 nodes)!
+        let ego_b: lodestone_evidence::EgoGraphResponse = client
+            .get(&format!(
+                "{base}/api/graph/ego?program_id=hackerone:ego-beta&hops=1&direction=out"
+            ))
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .expect("ego_b json");
+        assert!(!ego_b.nodes.is_empty());
+        let beta_node_id = &ego_b.nodes[0].node_id;
+
+        let cross: lodestone_evidence::EgoGraphResponse = client
+            .get(&format!(
+                "{base}/api/graph/ego?program_id=hackerone:ego-alpha&seeds={beta_node_id}&hops=2&direction=in&as_of_unix={now}"
+            ))
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .expect("cross json");
+        assert_eq!(cross.program_id, "hackerone:ego-alpha");
+        assert_eq!(cross.as_of_unix, Some(now));
+        assert!(
+            cross.nodes.is_empty(),
+            "cross-program seed must yield 0 nodes"
+        );
+        assert_eq!(cross.not_shown.dangling_nodes, 1);
+
+        handle.shutdown().await;
+        daemon.graceful_shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn ui_favicon_boot_id_read_only_injection_and_sse_no_buffering() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = LodestoneConfig::for_profile(PodProfile::Small2Gb);
+        cfg.data_dir = dir.path().to_path_buf();
+        let daemon = DaemonState::open(cfg).await.expect("open");
+        let client = build_feed_http_client(
+            ["127.0.0.1"],
+            Duration::from_secs(10),
+            "lodestone-ui-zero-bs-test/0.1",
+            true,
+        )
+        .expect("client");
+
+        // 1. Read-write server: READ_ONLY=false, boot_id injected & exposed, /favicon.ico 204, SSE X-Accel-Buffering: no.
+        let rw = start_ui_server(
+            daemon.clone(),
+            "127.0.0.1:0",
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("start rw");
+        let base = format!("http://127.0.0.1:{}", rw.local_addr().port());
+
+        let idx_html = client
+            .get(&format!("{base}/"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(idx_html.contains("const READ_ONLY=false;"));
+        assert!(idx_html.contains(&format!("const INITIAL_BOOT_ID=\"{}\";", daemon.boot_id())));
+        assert!(!idx_html.contains("__LODESTONE_READ_ONLY__"));
+        assert!(!idx_html.contains("__LODESTONE_BOOT_ID__"));
+
+        let fav = client
+            .get(&format!("{base}/favicon.ico"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fav.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            fav.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(fav.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+
+        let status_json: serde_json::Value = client
+            .get(&format!("{base}/api/status"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            status_json["boot_id"].as_str(),
+            Some(daemon.boot_id()),
+            "/api/status must expose boot_id"
+        );
+
+        let cp_snap: ControlPlaneSnapshot = client
+            .get(&format!("{base}/api/control-plane"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cp_snap.meta.boot_id, daemon.boot_id());
+
+        let sse = client
+            .get(&format!("{base}/api/events"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse.status(), StatusCode::OK);
+        assert_eq!(
+            sse.headers()
+                .get("x-accel-buffering")
+                .and_then(|v| v.to_str().ok()),
+            Some("no"),
+            "SSE /api/events must set X-Accel-Buffering: no"
+        );
+        drop(sse);
+        rw.shutdown().await;
+
+        // 2. Read-only server: READ_ONLY=true injected at render time, empty CSRF.
+        let ro = start_ui_server(
+            daemon.clone(),
+            "127.0.0.1:0",
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("start ro");
+        let ro_base = format!("http://127.0.0.1:{}", ro.local_addr().port());
+        let ro_html = client
+            .get(&format!("{ro_base}/"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(ro_html.contains("const READ_ONLY=true;"));
+        assert!(ro_html.contains("const CSRF=\"\";"));
+        assert!(ro_html.contains(&format!("const INITIAL_BOOT_ID=\"{}\";", daemon.boot_id())));
+        ro.shutdown().await;
+
+        daemon.graceful_shutdown().await.expect("shutdown");
     }
 
     #[tokio::test]
@@ -2375,10 +2207,9 @@ mod tests {
         assert!(snap.alert_counts.critical >= 1);
         assert!(snap.gatekeeper_and_health.gatekeeper.receipt_chain_valid);
         assert!(
-            snap.findings_review
-                .findings
-                .iter()
-                .all(|f| !f.target_url.contains(&["AKIA", "IOSFODNN7EXAMPLE"].concat())),
+            snap.findings_review.findings.iter().all(|f| !f
+                .target_url
+                .contains(&["AKIA", "IOSFODNN7EXAMPLE"].concat())),
             "secrets must stay redacted in /api/control-plane"
         );
 
@@ -2970,9 +2801,16 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(html.contains("const CSRF = \"\";") || html.contains("CSRF=\"\"") || !html.contains(ro_handle.csrf_token()));
+        assert!(
+            html.contains("const CSRF = \"\";")
+                || html.contains("CSRF=\"\"")
+                || !html.contains(ro_handle.csrf_token())
+        );
         let sync_ro = client
-            .request(reqwest::Method::POST, &format!("{ro_base}/api/sync/trigger"))
+            .request(
+                reqwest::Method::POST,
+                &format!("{ro_base}/api/sync/trigger"),
+            )
             .unwrap()
             .body("{}")
             .send()
@@ -3026,7 +2864,10 @@ mod tests {
 
         // POST /api/sync/trigger missing CSRF -> 403; empty body -> 200; `{}` -> 200; malformed -> 400.
         let no_csrf = client
-            .request(reqwest::Method::POST, &format!("{rw_base}/api/sync/trigger"))
+            .request(
+                reqwest::Method::POST,
+                &format!("{rw_base}/api/sync/trigger"),
+            )
             .unwrap()
             .body("{}")
             .send()
@@ -3035,7 +2876,10 @@ mod tests {
         assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
 
         let ok_sync_empty = client
-            .request(reqwest::Method::POST, &format!("{rw_base}/api/sync/trigger"))
+            .request(
+                reqwest::Method::POST,
+                &format!("{rw_base}/api/sync/trigger"),
+            )
             .unwrap()
             .header(CSRF_HEADER_NAME, &csrf)
             .body("")
@@ -3045,7 +2889,10 @@ mod tests {
         assert_eq!(ok_sync_empty.status(), StatusCode::OK);
 
         let ok_sync_obj = client
-            .request(reqwest::Method::POST, &format!("{rw_base}/api/sync/trigger"))
+            .request(
+                reqwest::Method::POST,
+                &format!("{rw_base}/api/sync/trigger"),
+            )
             .unwrap()
             .header(CSRF_HEADER_NAME, &csrf)
             .body("{}")
@@ -3055,7 +2902,10 @@ mod tests {
         assert_eq!(ok_sync_obj.status(), StatusCode::OK);
 
         let bad_sync_json = client
-            .request(reqwest::Method::POST, &format!("{rw_base}/api/sync/trigger"))
+            .request(
+                reqwest::Method::POST,
+                &format!("{rw_base}/api/sync/trigger"),
+            )
             .unwrap()
             .header(CSRF_HEADER_NAME, &csrf)
             .body("{not-json")
@@ -3077,10 +2927,8 @@ mod tests {
         // Cover SessionCsrfFileGuard non-regular directory & non-existent guards.
         let dir_guard_path = dir.path().join("csrf-is-dir");
         std::fs::create_dir_all(&dir_guard_path).expect("mkdir");
-        let dir_guard = SessionCsrfFileGuard::new(
-            dir_guard_path.clone(),
-            Zeroizing::new("tok123".to_owned()),
-        );
+        let dir_guard =
+            SessionCsrfFileGuard::new(dir_guard_path.clone(), Zeroizing::new("tok123".to_owned()));
         dir_guard.cleanup();
         assert!(dir_guard_path.is_dir(), "directory must not be removed");
         let missing_guard = SessionCsrfFileGuard::new(
@@ -3092,7 +2940,9 @@ mod tests {
         // Cover write_session_csrf_atomic error when parent is an existing regular file.
         let file_as_parent = dir.path().join("not-a-dir");
         std::fs::write(&file_as_parent, "x").expect("write");
-        assert!(write_session_csrf_atomic(&file_as_parent.join("ui-session.csrf"), "tok123").is_err());
+        assert!(
+            write_session_csrf_atomic(&file_as_parent.join("ui-session.csrf"), "tok123").is_err()
+        );
 
         // 3. SSE RecvError::Lagged recovery (>256 broadcast events burst while connected).
         let sse_resp = client
@@ -3113,7 +2963,10 @@ mod tests {
             .expect("sse read ok")
             .expect("sse non-empty chunk");
         let chunk_str = String::from_utf8_lossy(&first_chunk);
-        assert!(chunk_str.contains("data:"), "SSE stream must recover after Lagged: {chunk_str}");
+        assert!(
+            chunk_str.contains("data:"),
+            "SSE stream must recover after Lagged: {chunk_str}"
+        );
 
         rw_handle.shutdown().await;
         daemon.graceful_shutdown().await.expect("shutdown");
@@ -3155,9 +3008,18 @@ mod tests {
         let addr_8420: SocketAddr = "127.0.0.2:8420".parse().unwrap();
         let addr_80: SocketAddr = "127.0.0.2:80".parse().unwrap();
 
-        assert!(is_allowed_loopback_host_for_bind("127.0.0.2:8420", addr_8420));
-        assert!(is_allowed_loopback_host_for_bind("127.0.0.1:8420", addr_8420));
-        assert!(is_allowed_loopback_host_for_bind("localhost:8420", addr_8420));
+        assert!(is_allowed_loopback_host_for_bind(
+            "127.0.0.2:8420",
+            addr_8420
+        ));
+        assert!(is_allowed_loopback_host_for_bind(
+            "127.0.0.1:8420",
+            addr_8420
+        ));
+        assert!(is_allowed_loopback_host_for_bind(
+            "localhost:8420",
+            addr_8420
+        ));
         assert!(is_allowed_loopback_host_for_bind("[::1]:8420", addr_8420));
         // Portless Host MUST be rejected whenever bound_port != 80!
         assert!(!is_allowed_loopback_host_for_bind("127.0.0.2", addr_8420));
@@ -3165,8 +3027,14 @@ mod tests {
         assert!(!is_allowed_loopback_host_for_bind("localhost", addr_8420));
         assert!(!is_allowed_loopback_host_for_bind("[::1]", addr_8420));
         // Unbound loopback IP 127.0.0.3 or non-loopback rejected.
-        assert!(!is_allowed_loopback_host_for_bind("127.0.0.3:8420", addr_8420));
-        assert!(!is_allowed_loopback_host_for_bind("evil.example:8420", addr_8420));
+        assert!(!is_allowed_loopback_host_for_bind(
+            "127.0.0.3:8420",
+            addr_8420
+        ));
+        assert!(!is_allowed_loopback_host_for_bind(
+            "evil.example:8420",
+            addr_8420
+        ));
 
         // On port 80, portless and :80 are accepted while :8420 is rejected.
         assert!(is_allowed_loopback_host_for_bind("127.0.0.2", addr_80));
@@ -3174,16 +3042,40 @@ mod tests {
         assert!(is_allowed_loopback_host_for_bind("127.0.0.1", addr_80));
         assert!(is_allowed_loopback_host_for_bind("localhost", addr_80));
         assert!(is_allowed_loopback_host_for_bind("[::1]", addr_80));
-        assert!(!is_allowed_loopback_host_for_bind("127.0.0.2:8420", addr_80));
+        assert!(!is_allowed_loopback_host_for_bind(
+            "127.0.0.2:8420",
+            addr_80
+        ));
 
         // Origin mirrors bound_addr.ip() + strict http:// + exact port rules.
-        assert!(is_allowed_loopback_origin_for_bind("http://127.0.0.2:8420", addr_8420));
-        assert!(!is_allowed_loopback_origin_for_bind("https://127.0.0.2:8420", addr_8420));
-        assert!(!is_allowed_loopback_origin_for_bind("http://127.0.0.2", addr_8420));
-        assert!(!is_allowed_loopback_origin_for_bind("http://127.0.0.2:9999", addr_8420));
-        assert!(!is_allowed_loopback_origin_for_bind("http://127.0.0.3:8420", addr_8420));
-        assert!(is_allowed_loopback_origin_for_bind("http://127.0.0.2", addr_80));
-        assert!(is_allowed_loopback_origin_for_bind("http://127.0.0.2:80", addr_80));
+        assert!(is_allowed_loopback_origin_for_bind(
+            "http://127.0.0.2:8420",
+            addr_8420
+        ));
+        assert!(!is_allowed_loopback_origin_for_bind(
+            "https://127.0.0.2:8420",
+            addr_8420
+        ));
+        assert!(!is_allowed_loopback_origin_for_bind(
+            "http://127.0.0.2",
+            addr_8420
+        ));
+        assert!(!is_allowed_loopback_origin_for_bind(
+            "http://127.0.0.2:9999",
+            addr_8420
+        ));
+        assert!(!is_allowed_loopback_origin_for_bind(
+            "http://127.0.0.3:8420",
+            addr_8420
+        ));
+        assert!(is_allowed_loopback_origin_for_bind(
+            "http://127.0.0.2",
+            addr_80
+        ));
+        assert!(is_allowed_loopback_origin_for_bind(
+            "http://127.0.0.2:80",
+            addr_80
+        ));
 
         // 2. Scrubbed error JSON helper never echoes raw secret tokens.
         let synth_gh = ["ghp", "1234567890abcdefghij1234567890abcd"].join("_");
@@ -3197,8 +3089,14 @@ mod tests {
             .await
             .expect("body bytes");
         let body_text = String::from_utf8(body_bytes.to_vec()).expect("utf8");
-        assert!(!body_text.contains(&synth_gh), "GH token leaked in error JSON");
-        assert!(!body_text.contains(&synth_aws), "AWS key leaked in error JSON");
+        assert!(
+            !body_text.contains(&synth_gh),
+            "GH token leaked in error JSON"
+        );
+        assert!(
+            !body_text.contains(&synth_aws),
+            "AWS key leaked in error JSON"
+        );
 
         // 3. End-to-end live server bound to 127.0.0.2:0 accepts 127.0.0.2:<port> on Host & Origin,
         //    rejects portless Host headers (127.0.0.1 / localhost / [::1] / 127.0.0.2), and scrubs
@@ -3217,7 +3115,10 @@ mod tests {
         .await
         .expect("start ui on 127.0.0.2");
         let port = handle.local_addr().port();
-        assert_eq!(handle.local_addr().ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+        assert_eq!(
+            handle.local_addr().ip(),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))
+        );
         let base = format!("http://127.0.0.2:{port}");
         let client = build_feed_http_client(
             ["127.0.0.2"],

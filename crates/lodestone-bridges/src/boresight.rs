@@ -776,6 +776,10 @@ impl BoresightBridge {
 
     /// Runs `boresight triage` offline against H1 prior-art & duplicate clusters.
     ///
+    /// Passes `--no-llm` by default so triage runs deterministically in seconds without loading a
+    /// multi-GiB local CPU LLM that would exceed the bridge timeout. Use [`Self::triage_with_llm`]
+    /// to explicitly opt in to local LLM synthesis.
+    ///
     /// # Errors
     /// Returns [`BridgeError`] if argument validation, execution, or JSON parsing fails.
     pub async fn triage(
@@ -784,6 +788,23 @@ impl BoresightBridge {
         description: &str,
         program: Option<&str>,
         severity: Option<&str>,
+    ) -> Result<serde_json::Value, BridgeError> {
+        self.triage_with_llm(title, description, program, severity, false)
+            .await
+    }
+
+    /// Runs `boresight triage` offline with explicit control over `--no-llm` (`use_llm = false`
+    /// passes `--no-llm` for fast deterministic scoring; `use_llm = true` omits `--no-llm`).
+    ///
+    /// # Errors
+    /// Returns [`BridgeError`] if argument validation, execution, or JSON parsing fails.
+    pub async fn triage_with_llm(
+        &self,
+        title: &str,
+        description: &str,
+        program: Option<&str>,
+        severity: Option<&str>,
+        use_llm: bool,
     ) -> Result<serde_json::Value, BridgeError> {
         validate_cli_arg("boresight triage title", title)?;
         validate_cli_arg_allow_empty("boresight triage description", description)?;
@@ -797,6 +818,9 @@ impl BoresightBridge {
             "--format".to_string(),
             "json".to_string(),
         ];
+        if !use_llm {
+            args.push("--no-llm".to_string());
+        }
         if let Some(p) = program {
             validate_cli_arg("boresight triage program", p)?;
             args.push("--program".to_string());
@@ -1052,8 +1076,7 @@ mod tests {
         {
             let outside = tmp.path().join("outside.txt.gz");
             std::fs::write(&outside, b"x").expect("write outside");
-            std::os::unix::fs::symlink(&outside, subs_dir.join("escape.txt.gz"))
-                .expect("symlink");
+            std::os::unix::fs::symlink(&outside, subs_dir.join("escape.txt.gz")).expect("symlink");
             assert!(matches!(
                 seeder.seed_handle("escape", None),
                 Err(BridgeError::InvalidInput(_))
@@ -1063,10 +1086,15 @@ mod tests {
         // 3. Uncompressed gzip cap exceeded -> CapExceeded.
         let mut enc_big = GzEncoder::new(Vec::new(), Compression::fast());
         enc_big
-            .write_all(b"a.acme.example\nb.acme.example\nc.acme.example\nd.acme.example\ne.acme.example\n")
+            .write_all(
+                b"a.acme.example\nb.acme.example\nc.acme.example\nd.acme.example\ne.acme.example\n",
+            )
             .expect("write big");
-        std::fs::write(subs_dir.join("bigcap.txt.gz"), enc_big.finish().expect("fin"))
-            .expect("write bigcap");
+        std::fs::write(
+            subs_dir.join("bigcap.txt.gz"),
+            enc_big.finish().expect("fin"),
+        )
+        .expect("write bigcap");
         assert!(matches!(
             seeder.seed_handle("bigcap", None),
             Err(BridgeError::CapExceeded(_))
@@ -1083,9 +1111,7 @@ mod tests {
             enc_dirty.finish().expect("fin"),
         )
         .expect("write dirty gz");
-        let res = seeder_ok
-            .seed_handle("dirty", None)
-            .expect("seed dirty");
+        let res = seeder_ok.seed_handle("dirty", None).expect("seed dirty");
         assert_eq!(res.accepted_count, 1);
         assert_eq!(res.dirty_lines_dropped, 2);
 

@@ -544,7 +544,7 @@ impl FrontierApiBackend {
         let client = build_feed_http_client(
             [pinned_host],
             timeout,
-            "lodestone-ai-frontier/0.1",
+            concat!("lodestone-ai-frontier/", env!("CARGO_PKG_VERSION")),
             is_loopback,
         )
         .map_err(|e| AiError::BackendUnavailable(format!("HTTP client setup failed: {e}")))?;
@@ -2695,8 +2695,7 @@ mod tests {
             FrontierApiConfig::loopback_broker(FrontierProvider::OpenAi, base_url, "gpt-4o-mini");
         cfg.strict_redact_egress = true;
         let egress_key = ["sk", "egress", "test"].join("-");
-        let backend =
-            FrontierApiBackend::with_api_key(cfg, Some(egress_key)).expect("backend");
+        let backend = FrontierApiBackend::with_api_key(cfg, Some(egress_key)).expect("backend");
 
         let sys_with_secret = "System rubric with accidental Cookie: session=topsecret_cookie_999";
         let openai_tok = ["sk", "proj", "1234567890abcdefghijklmnopqrstuvwxyz"].join("-");
@@ -3885,7 +3884,12 @@ mod tests {
     #[test]
     fn frontier_rejects_non_ascii_or_space_api_key_and_uncapped_voe_cost() {
         // #273 #42: FrontierApiBackend::with_api_key rejects non-ASCII, space, control, and DEL bytes.
-        for bad_key in ["key with space", "key-caf\u{00e9}", "key\x7fdel", "key\nline"] {
+        for bad_key in [
+            "key with space",
+            "key-caf\u{00e9}",
+            "key\x7fdel",
+            "key\nline",
+        ] {
             let cfg = FrontierApiConfig {
                 provider: FrontierProvider::OpenAi,
                 model: "gpt-4o-mini".into(),
@@ -3909,7 +3913,7 @@ mod tests {
             h_norm: 0.90,
             venn_abers_width: 0.50,
             ev_usd: 10_000_000.0,
-            expected_accuracy_lift: Some(0.25), // VoE = $2.5M
+            expected_accuracy_lift: Some(0.25),   // VoE = $2.5M
             estimated_call_cost_usd: 5_000_000.0, // Cost = $5M > $2.5M VoE AND > $2M budget!
         });
         assert_ne!(decision.selected_tier, AdaptiveTier::Tier3FrontierApi);
